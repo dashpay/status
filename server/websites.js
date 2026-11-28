@@ -57,7 +57,7 @@ const pagePath = (v) => typeof v === 'string' && /^\/[A-Za-z0-9/_.~%-]{0,200}$/.
 // The detail of a problem has the form the collector gives that problem, or it
 // is dropped: a count, a status, one of the collector's own sentences, a phrase
 // from its list. A code not named here has no detail.
-const PHRASE = /^[\p{L}\p{N} ,.'&!?|:()-]{1,80}$/u;
+const PHRASE = /^[^\p{C}<>]{1,80}$/u; // a phrase from the collector's list: one short line, no markup
 const DETAIL = { unreachable: /^[A-Za-z0-9 ().,-]{1,80}$/, status: /^HTTP \d{3}$/, moved: /^(?:the homepage|another page)$/, short: /^\d{1,7} characters$/,
   title: PHRASE, phrase: PHRASE, defaced: /^[a-z0-9 ]{1,20}$/, download_link: /^\d{1,4} of \d{1,4} download links$/, changed: /^similarity [01]\.\d\d$/ };
 function pageCheck(p) {
@@ -68,13 +68,18 @@ function pageCheck(p) {
   // A page with nothing wrong is in order; one that says it is not, and names nothing we know, is still not.
   const ok = p.ok === true && !problems.length;
   return { site: name, path, at, ok, reachable: p.reachable === true, status: integer(p.status),
-    similarity: finite(p.similarity) !== null && p.similarity <= 1 ? p.similarity : null, failures: integer(p.failures) ?? 0, since: timestamp(p.since),
+    similarity: finite(p.similarity) !== null && p.similarity <= 1 ? p.similarity : null,
+    // Readings in a row on which the page was not in order, and the last of those in a row on which it did not answer.
+    failures: integer(p.failures) ?? 0, unreachable: Math.min(integer(p.unreachable) ?? 0, integer(p.failures) ?? 0), since: timestamp(p.since),
     // In order because a change of most of its text was taken as it is after a day, said on that one reading.
     accepted: ok && p.accepted === true, problems };
 }
 // For monitoring and administrators: every page with what is wrong and the
 // collector's own detail (a phrase from its list, a number, a host name).
 // null where the collector writes no page checks at all.
+// Whether a report says that its collector checks no pages: it can be read and
+// has no such section. A report that is missing or cannot be read says nothing.
+export const withoutPageChecks = (report) => report?.schemaVersion === 1 && Array.isArray(report.sites) && report.shape === undefined;
 export function pageChecks(report) {
   const shape = report?.schemaVersion === 1 ? report.shape : null;
   if (!shape || typeof shape !== 'object' || !Array.isArray(shape.pages)) return null;

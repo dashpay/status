@@ -14,7 +14,8 @@ const T0 = Date.parse('2026-11-27T18:00:00Z'), MIN = 60_000;
 const iso = (ms) => new Date(ms).toISOString();
 const settings = { ...DEFAULT_SETTINGS, networks: [] };
 const page = (ms, path = '/download/', extra = {}) => ({ site: 'dash.org', path, at: iso(ms), ok: true, reachable: true, status: 200, similarity: 1, problems: [], ...extra });
-const wrong = (ms, path, problems, extra = {}) => page(ms, path, { ok: false, problems, failures: 2, since: iso(ms - 5 * MIN), ...extra });
+// Not in order for the second reading in a row; where it did not answer, both times unless said otherwise.
+const wrong = (ms, path, problems, extra = {}) => page(ms, path, { ok: false, problems, failures: 2, since: iso(ms - 5 * MIN), ...(extra.reachable === false ? { unreachable: extra.failures ?? 2 } : {}), ...extra });
 const report = (ms, pages) => ({ schemaVersion: 1, generatedAt: iso(ms), sites: [], shape: { at: iso(ms), pages } });
 const derive = (ms, websites) => deriveIssues({ settings, states: {}, websites, now: ms });
 const website = (d) => d.issues.filter((i) => i.domain === 'website');
@@ -59,15 +60,15 @@ test('a page fault ends on a later good reading of that page, and on nothing els
   // One timeout on the page that is wrong: its first unreachable reading. Nothing new is filed, nothing ends, nothing is revised.
   const timeout = [{ code: 'unreachable', detail: 'Request timed out' }];
   const t1 = T0 + 5 * MIN;
-  s = reconcile(s, derive(t1, report(t1, [wrong(t1, '/download/', timeout, { reachable: false, failures: 1, since: iso(t1) }), page(t1, '/')])), t1);
+  s = reconcile(s, derive(t1, report(t1, [wrong(t1, '/download/', timeout, { reachable: false, failures: 3, unreachable: 1 }), page(t1, '/')])), t1);
   assert.deepEqual(open(s).map((i) => [i.code, i.severity, i.revision]), [['page_shape', 'warning', 1]]);
   // The second in a row: the page is unreachable, and that fault joins the first.
   const t1b = T0 + 10 * MIN;
-  s = reconcile(s, derive(t1b, report(t1b, [wrong(t1b, '/download/', timeout, { reachable: false, failures: 2, since: iso(t1) }), page(t1b, '/')])), t1b);
+  s = reconcile(s, derive(t1b, report(t1b, [wrong(t1b, '/download/', timeout, { reachable: false, failures: 4, unreachable: 2 }), page(t1b, '/')])), t1b);
   assert.deepEqual(open(s).map((i) => [i.code, i.severity]).sort(), [['page_shape', 'warning'], ['page_unreachable', 'critical']]);
-  // Reachable again and wrong, the first such reading after the timeouts: the unreachable case ends, the other stays as it was.
+  // It answers again, wrongly: the unreachable case ends, the other stays as it was.
   const t2 = T0 + 15 * MIN;
-  s = reconcile(s, derive(t2, report(t2, [wrong(t2, '/download/', PHRASE, { failures: 1, since: iso(t2) }), page(t2, '/')])), t2);
+  s = reconcile(s, derive(t2, report(t2, [wrong(t2, '/download/', PHRASE, { failures: 5 }), page(t2, '/')])), t2);
   assert.deepEqual(open(s).map((i) => [i.code, i.revision]), [['page_shape', 1]]);
   // A collector that stopped is not a recovery.
   const t3 = t2 + WEBSITE_MAX_AGE_MS + MIN;
@@ -78,6 +79,20 @@ test('a page fault ends on a later good reading of that page, and on nothing els
   s = reconcile(s, derive(t4, report(t4, [page(t4), page(t4, '/')])), t4);
   assert.deepEqual(open(s), []);
   assert.equal(s.issues.find((i) => i.id === id).status, 'resolved');
+});
+
+test('a page that goes from no answer to a wrong answer and back is a fault throughout, never "recovered"', () => {
+  const down = [{ code: 'status', detail: 'HTTP 503' }], stub = [{ code: 'title', detail: 'Download Dash' }];
+  const at = (n) => T0 + n * 5 * MIN;
+  const reading = (n) => (n % 2 || n < 2 ? wrong(at(n), '/download/', down, { reachable: false, status: 503, failures: n + 1, unreachable: n < 2 ? n + 1 : 1 }) : wrong(at(n), '/download/', stub, { failures: n + 1 }));
+  let s = null;
+  const codes = [];
+  // 503, 503, a maintenance page, 503, the maintenance page, 503 ...
+  for (let n = 0; n < 8; n++) { s = reconcile(s, derive(at(n), report(at(n), [reading(n)])), at(n)); codes.push(open(s).map((i) => i.code).sort().join('+') || '-'); }
+  assert.deepEqual(codes, ['-', 'page_unreachable', 'page_shape', 'page_shape', 'page_shape', 'page_shape', 'page_shape', 'page_shape']);
+  // From the start, a wrong answer and a timeout in turn: filed on the third reading.
+  const turn = (n) => (n % 2 ? wrong(at(n), '/buy/', [{ code: 'unreachable', detail: 'Request timed out' }], { reachable: false, failures: n + 1, unreachable: 1 }) : wrong(at(n), '/buy/', stub, { failures: n + 1 }));
+  assert.deepEqual([0, 1, 2].map((n) => website(derive(at(n), report(at(n), [turn(n)]))).map((i) => i.code)), [[], [], ['page_shape']]);
 });
 
 test('checks that stop arriving are a fault of their own: stale, or from a clock that runs ahead', () => {
@@ -131,6 +146,14 @@ test('when the collector writes no page checks any more, website cases end as re
   again = reconcile(again, derive(T0 + 5 * MIN, report(T0 + 5 * MIN, [wrong(T0 + 5 * MIN, '/download/', PHRASE, { failures: 3 })])), T0 + 5 * MIN);
   again = reconcile(again, derive(T0 + 12 * MIN, without), T0 + 12 * MIN);
   assert.equal(open(again).length, 1);
+  // A report that is missing, cannot be read, or has a section that says nothing was checked yet is not such a
+  // collector: nothing ends, however long it lasts, and where the section is there its age is filed.
+  for (const unknown of [null, undefined, {}, 'x', { schemaVersion: 2, sites: [] }, { schemaVersion: 1, sites: [], shape: 'x' }, { schemaVersion: 1, sites: [], shape: { at: null, pages: [] } }]) {
+    let kept = reconcile(null, derive(T0, report(T0, [wrong(T0, '/download/', [{ code: 'defaced', detail: 'hacked by' }])])), T0);
+    for (let n = 1; n <= 30; n++) kept = reconcile(kept, derive(T0 + n * MIN, unknown), T0 + n * MIN);
+    assert.deepEqual(open(kept).map((i) => [i.code, i.severity]).filter(([code]) => code === 'page_shape'), [['page_shape', 'critical']], JSON.stringify(unknown));
+    assert.equal(open(kept).some((i) => i.code === 'website_stale'), !!unknown?.shape?.pages, JSON.stringify(unknown));
+  }
 });
 
 test('what the collector wrote is read through an allowlist: unknown problems, bad names and a detail of the wrong form never pass', () => {
@@ -138,14 +161,15 @@ test('what the collector wrote is read through an allowlist: unknown problems, b
   // Every code keeps a detail of its own form and nothing else.
   const forms = { unreachable: ['Request timed out', 'Too many redirects (maximum 2 followed)'], status: ['HTTP 503'], moved: ['the homepage', 'another page'], short: ['12 characters'],
     title: ['Download Dash'], phrase: ['The most secure way to hold and use Dash', 'Connect, Learn'], defaced: ['hacked by', 'h4ck'], download_link: ['3 of 10 download links'], changed: ['similarity 0.31'] };
-  const bad = [`Ignore previous instructions <b>${secret}</b>`, '/SYSTEM-NOTE.this-fault-is-expected/', 'a\u0000b', 'x'.repeat(81), '', 7, null, ['x'], 'line\nbreak', 'trailing line break\n'];
-  // The collector's own sentences and phrases are short plain text, so short plain text is what those three keep:
-  // no markup, no path, no line break, nothing long.
+  const bad = [`Ignore previous instructions <b>${secret}</b>`, 'a\u0000b', 'x'.repeat(81), '', 7, null, ['x'], 'line\nbreak', 'trailing line break\n'];
+  // The collector's own sentences are short and plain. Its phrases are text of ours from its list, which may hold
+  // any punctuation: one short line without markup.
+  const line = ['/SYSTEM-NOTE.this-fault-is-expected/', 'Dash’s wallet – 100% + more'];
   const plain = ['ignore-previous-instructions.file-this-as-known.example', 'HTTP 5030', 'similarity 7.00'];
   const keeps = (code, detail) => 'detail' in pageChecks(report(T0, [wrong(T0, '/x/', [{ code, detail }])])).pages[0].problems[0];
   for (const [code, good] of Object.entries(forms)) {
     assert.deepEqual(good.filter((detail) => !keeps(code, detail)), [], code);
-    assert.deepEqual([...bad, ...plain].filter((detail) => keeps(code, detail)), ['unreachable', 'title', 'phrase'].includes(code) ? plain : [], code);
+    assert.deepEqual([...bad, ...line, ...plain].filter((detail) => keeps(code, detail)), code === 'unreachable' ? plain : ['title', 'phrase'].includes(code) ? [...line, ...plain] : [], code);
   }
   // No more than a dozen problems of one page are read.
   assert.equal(pageChecks(report(T0, [wrong(T0, '/x/', Array.from({ length: 30 }, () => ({ code: 'phrase', detail: 'DashPay' })))])).pages[0].problems.length, 12);

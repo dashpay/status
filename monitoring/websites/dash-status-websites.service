@@ -20,7 +20,9 @@ RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 ReadWritePaths=/srv/dash-status/data/websites
-MemoryMax=256M
+MemoryMax=512M
+# A child that reads one page and is killed for memory is that page not read, not the end of the run.
+OOMPolicy=continue
 CPUWeight=10
 LimitFSIZE=16M
 UMask=0022

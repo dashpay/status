@@ -66,6 +66,23 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(p.probe('dash.dev', fetch)['ok'])
         self.assertEqual(len(calls), 5)
 
+    def test_a_homepage_is_never_parsed_in_the_collector_itself_and_one_that_cannot_be_read_goes_without_hints(self):
+        body = b'<html><script src="a"></script><img src="x"></html>'
+        real = p.PageHints.feed
+
+        def never(self, data):
+            raise AssertionError('parsed in the collector')
+        p.PageHints.feed = never
+        try:
+            s = p.probe('dash.org', lambda *_: (response(), {'content-type': 'text/html'}, body))
+            self.assertEqual((s['ok'], s['hints']['blockingScripts'], s['hints']['imagesWithoutDimensions']), (True, 1, 1))
+            # Too large, or a megabyte of one tag that costs the parser hundreds of megabytes: timed all the same.
+            for hostile in (b'x' * (p.JUDGE_BYTES + 1), b'<a ' + b'b ' * 500000 + b'>'):
+                s = p.probe('dash.org', lambda *_: (response(), {'content-type': 'text/html'}, hostile))
+                self.assertEqual((s['ok'], s['ttfbMs']), (True, 100))
+        finally:
+            p.PageHints.feed = real
+
 
 MENU = ' '.join('menu%d' % i for i in range(80))
 ASSET = 'https://github.com/dashpay/dash/releases/download/v1/dashcore-1-x86_64-linux-gnu.tar.gz'
@@ -135,7 +152,7 @@ class PageCheckTests(unittest.TestCase):
                      'https://github.com/dashpay/%2e%2e/attacker/dash/releases/download/v1/x.exe',
                      'https://github.com/dashpay/dash/releases/download/v1/../../../../../attacker/x.exe',
                      'https://github.com/dashpay/dash/releases/download//x.exe', 'https://github.com/dashpay/dash/releases/download/v1/x.exe?a=1/../..',
-                     'https://exa mple/<b>.exe', 'https://[broken/x.exe'):
+                     'https://exa mple/<b>.exe', 'https://[broken/x.exe', 'https://evil.example/setup.exe ', ' https://evil.example/setup.exe'):
             page, _ = self.check(body=html_page(links=(href,)))
             if href.endswith('?a=1/../..'):  # the query is no part of where the file is
                 self.assertTrue(page['ok'], href)
@@ -194,7 +211,7 @@ class PageCheckTests(unittest.TestCase):
         keep = None
         for n in (1, 2, 3):
             page, keep = self.check(previous=keep, now=T0 + n * 300, code=503)
-            self.assertEqual(page['failures'], n)
+            self.assertEqual((page['failures'], page['unreachable']), (n, n))
         self.assertEqual(p.seconds_since(page['since'], T0), -300)
         page, keep = self.check(previous=keep, now=T0 + 1200)
         self.assertTrue(page['ok'])
@@ -202,13 +219,16 @@ class PageCheckTests(unittest.TestCase):
         page, keep = self.check(previous=keep, now=T0 + 1500, code=503)
         self.assertEqual((page['failures'], p.seconds_since(page['since'], T0)), (1, -1500))
 
-    def test_a_row_is_of_one_kind_so_one_timeout_on_a_wrong_page_is_one_unreachable_reading(self):
+    def test_not_in_order_and_unreachable_are_counted_apart_so_one_timeout_on_a_wrong_page_is_one_unreachable_reading(self):
         wrong, keep, seen = html_page(body='DashPay only'), None, []
-        for n, kind in enumerate(['wrong', 'wrong', 'wrong', 'timeout', 'wrong', 'wrong', 'timeout', 'timeout']):
+        for n, kind in enumerate(['wrong', 'wrong', 'wrong', 'timeout', 'wrong', 'timeout', 'timeout', 'wrong', 'timeout']):
             fetch = refuse if kind == 'timeout' else serve(body=wrong)
             page, keep = p.check_page('dash.org', DOWNLOAD, keep, fetch, T0 + n * 300)
-            seen.append((page['reachable'], page['failures'], int(-p.seconds_since(page['since'], T0)) // 300))
-        self.assertEqual(seen, [(True, 1, 0), (True, 2, 0), (True, 3, 0), (False, 1, 3), (True, 1, 4), (True, 2, 4), (False, 1, 6), (False, 2, 6)])
+            self.assertEqual(p.seconds_since(page['since'], T0), 0)  # not in order since the first of these
+            seen.append((page['reachable'], page['failures'], page['unreachable']))
+        self.assertEqual(seen, [(True, 1, 0), (True, 2, 0), (True, 3, 0), (False, 4, 1), (True, 5, 0), (False, 6, 1), (False, 7, 2), (True, 8, 0), (False, 9, 1)])
+        page, keep = self.check(previous=keep, now=T0 + 3000)
+        self.assertEqual((page['ok'], [k for k in ('failures', 'since', 'unreachable') if k in keep]), (True, []))
 
     def test_a_page_that_changed_at_once_is_reported_for_a_day_then_taken_as_it_is(self):
         _, keep = self.check(now=T0)
@@ -252,12 +272,15 @@ class PageCheckTests(unittest.TestCase):
         self.assertIn('fresh1', keep['baseline'])
 
     def test_kept_state_of_the_wrong_type_is_no_state(self):
-        for previous in ({'baseline': 5, 'failures': 'x', 'since': 3, 'kind': 'wrong'}, {'baseline': [['a']], 'baselineAt': 7}, {'baseline': ['a'], 'baselineAt': 'never'},
-                         {'failures': True, 'kind': 'wrong', 'since': 'x'}, {'failures': 4, 'kind': 'other', 'since': 'x'}, {'failures': 4, 'kind': 'wrong'}, [1], 'x', 7):
+        for previous in ({'baseline': 5, 'failures': 'x', 'since': 3, 'unreachable': 'y'}, {'baseline': [['a']], 'baselineAt': 7}, {'baseline': ['a'], 'baselineAt': 'never'},
+                         {'failures': True, 'since': 'x'}, {'failures': 4, 'since': 7}, {'failures': 4}, {'failures': -2, 'since': 'x', 'unreachable': 3}, [1], 'x', 7):
             page, keep = self.check(previous=previous)
             self.assertEqual((page['ok'], 'similarity' in page), (True, False), previous)
             page, _ = self.check(previous=previous, code=503)
-            self.assertEqual(page['failures'], 1, previous)
+            self.assertEqual((page['failures'], page['unreachable']), (1, 1), previous)
+        # More unreachable readings than readings not in order cannot be.
+        page, _ = self.check(previous={'failures': 2, 'since': 'x', 'unreachable': 9}, code=503)
+        self.assertEqual((page['failures'], page['unreachable'], page['since']), (3, 3, 'x'))
 
     def test_visitor_text_is_not_searched_for_markers_where_the_page_says_so(self):
         forum = dict(path='/forum/', title='Dash Forum', phrases=('Forum statistics',), markers=False)
@@ -288,26 +311,32 @@ class PageCheckTests(unittest.TestCase):
         real = p.JUDGE, p.JUDGE_SECONDS
         try:
             p.JUDGE_SECONDS = 1
-            for command in (['-c', 'import time; time.sleep(30)'], ['-c', 'raise SystemExit(1)'], ['-c', 'print("not json")'], ['-c', 'print("{}")']):
+            # A child that ends badly, or says something else than was asked: the page could not be read.
+            for command in (['-c', 'raise SystemExit(1)'], ['-c', 'import os, signal; os.kill(os.getpid(), signal.SIGKILL)'], ['-c', 'print("not json")'], ['-c', 'print("{}")'], ['-c', 'print("[1]")']):
                 p.JUDGE = [sys.executable] + command
-                started = time.monotonic()
                 page, keep = self.check(previous={'baseline': ['kept'], 'baselineAt': '2027-01-15T07:00:00+00:00'})
-                self.assertEqual((page['problems'], keep['baseline']), (COULD_NOT_READ, ['kept']), command)
-                self.assertLess(time.monotonic() - started, 5, command)
+                self.assertEqual((page['problems'], page['unreachable'], keep['baseline']), (COULD_NOT_READ, 1, ['kept']), command)
+            # A child that got no time, or did not start, says nothing about the page: no verdict, and the run fails
+            # as a whole (its last result goes stale) instead of calling every page of a busy host unreachable.
+            for command in ([sys.executable, '-c', 'import time; time.sleep(30)'], ['/nonexistent/python3']):
+                p.JUDGE = command
+                started = time.monotonic()
+                with self.assertRaises(p.CollectorTrouble):
+                    self.check()
+                with self.assertRaises(p.CollectorTrouble):
+                    p.check_pages({}, pages=(DOWNLOAD,), fetch=serve(), now=T0)
+                self.assertLess(time.monotonic() - started, 6, command)
         finally:
             p.JUDGE, p.JUDGE_SECONDS = real
-        # Markup that Python's parser takes minutes over (3.12: 16 KiB of this, 8 s; 64 KiB, far longer): judged or
-        # given up on inside the limit, never in order, and the pages beside it are read as usual.
-        real = p.JUDGE_SECONDS
-        try:
-            p.JUDGE_SECONDS = 2
+        # Two kinds of markup that cost Python's parser dearly, with the real limits. Time: 3.12 takes 8 s over 16 KiB
+        # of the first and far longer over this. Memory: a megabyte of the second costs it hundreds of megabytes.
+        # Each is judged or given up on inside the limits, never in order, and the page beside it is read as usual.
+        for hostile in (b'<a ' * 30000, b'<a ' + b'b ' * 500000 + b'>'):
             started = time.monotonic()
-            shape, _ = p.check_pages({}, pages=(dict(DOWNLOAD, path='/slow/'), DOWNLOAD), now=T0,
-                                     fetch=lambda url, _: (response(), {'content-type': 'text/html'}, b'<a ' * 30000 if url.endswith('/slow/') else html_page()))
-            self.assertLess(time.monotonic() - started, 8)
-        finally:
-            p.JUDGE_SECONDS = real
-        self.assertEqual([x['ok'] for x in shape['pages']], [False, True])
+            shape, _ = p.check_pages({}, pages=(dict(DOWNLOAD, path='/hostile/'), DOWNLOAD), now=T0,
+                                     fetch=lambda url, _: (response(), {'content-type': 'text/html'}, hostile if url.endswith('/hostile/') else html_page()))
+            self.assertLess(time.monotonic() - started, p.JUDGE_SECONDS)
+            self.assertEqual([x['ok'] for x in shape['pages']], [False, True])
 
     def test_the_child_that_reads_a_page_says_what_the_parent_would(self):
         body = html_page(title='Other')
@@ -334,7 +363,8 @@ class PageCheckTests(unittest.TestCase):
                 p.collect(output)
                 first = json.loads(output.read_text())
                 self.assertEqual(first['shape']['at'], '2026-11-27T18:00:00+00:00')
-                self.assertEqual(([len(s['history']) for s in seen[0]['sites']], 'shape' in seen[0]), ([1, 1], False))
+                # Nothing checked yet is said as such; a report without the section would read as a collector that checks no pages.
+                self.assertEqual(([len(s['history']) for s in seen[0]['sites']], seen[0]['shape']), ([1, 1], {'at': None, 'pages': []}))
                 self.assertEqual((Path(directory) / 'shape-state.json').stat().st_mode & 0o777, 0o600)
                 p.collect(output)
                 self.assertEqual(([len(s['history']) for s in seen[1]['sites']], seen[1]['shape']), ([2, 2], first['shape']))

@@ -69,19 +69,30 @@ BASELINE_MAX_AGE = 7 * 86400
 MAX_TOKENS = 4000
 SHAPE_HOPS = 2
 PLAIN_ERROR = re.compile(r'^[A-Za-z0-9 ().,-]{1,80}$')
-# A page's HTML is read in a child process with limits of its own: Python's
-# parser takes minutes over a few kilobytes of a certain malformed markup, and
-# whoever controls a page controls its markup. A page that is too large or
-# takes too long is "could not be read", and the other pages are unaffected.
+# HTML is never parsed in the collector's own process, the homepages of the
+# timing probes included. It is read in a child process with limits of its own:
+# Python's parser takes minutes over a few kilobytes of a certain malformed
+# markup, and hundreds of megabytes over one megabyte of another, and whoever
+# controls a page controls its markup. A page that is too large, or takes too
+# much processor time or memory, is "could not be read", and the other pages
+# are unaffected.
 JUDGE_BYTES = 1024 * 1024
-JUDGE_SECONDS = 10
-JUDGE_CPU_SECONDS = 8
-JUDGE_MEMORY = 192 * 1024 * 1024
+JUDGE_SECONDS = 10  # wall clock; a child that had the processor is stopped by the next limit first
+JUDGE_CPU_SECONDS = 6
+JUDGE_MEMORY = 128 * 1024 * 1024
 JUDGE = [sys.executable, '-I', '-B', os.path.abspath(__file__), '--judge']
-JUDGING = threading.BoundedSemaphore(4)
+JUDGING = threading.BoundedSemaphore(2)
+# Memory: two children of 128 MiB, the collector itself, and up to ten curl
+# processes stay under the unit's 512 MiB; the unit also has OOMPolicy=continue,
+# so that a child the kernel kills is one page not read and not the end of the run.
 # The longest a run can take: the two timing probes side by side (5 requests of
-# 25 s), then every page at once (3 requests of 25 s), then the reading, four
-# pages at a time (3 rounds of 10 s): 230 s. The unit allows 280.
+# 25 s, then their homepages read: 10 s), then every page at once (3 requests
+# of 25 s), then the reading, two pages at a time (5 rounds of 10 s): 260 s.
+# The unit allows 280.
+
+
+class CollectorTrouble(Exception):
+    """The collector could not do its work, whatever the page is like: no verdict on the page."""
 
 
 def stamp():
@@ -175,9 +186,12 @@ def probe(site, fetch=fetch_hop):
                     raise ValueError('Homepage returned HTTP %d' % code)
                 if 'text/html' not in h.get('content-type', '').lower():
                     raise ValueError('Homepage did not return HTML')
-                hints = PageHints()
-                hints.feed(body.decode('utf-8', errors='replace'))
-                result.update(ok=True, hints=hints.counts)
+                # The tag counts are advice for the Websites page; a homepage that cannot be read goes without.
+                try:
+                    counted = read_in_child({'hints': True}, body)
+                except CollectorTrouble:
+                    counted = None
+                result.update(ok=True, **({'hints': counted['hints']} if counted and isinstance(counted.get('hints'), dict) else {}))
                 return result
             raise ValueError('Too many redirects (maximum four followed)')
     except (ValueError, OSError, subprocess.TimeoutExpired) as e:
@@ -297,6 +311,7 @@ def content_problems(spec, site, final_url, body):
     if spec.get('downloads'):
         files = foreign = 0
         for href in page.links:
+            href = href.strip()  # as a browser reads it
             try:
                 u = urlsplit(urljoin(final_url, href))
                 path, host, plain = u.path, (u.hostname or '').lower(), u.scheme == 'https' and not u.username and u.port in (None, 443)
@@ -319,32 +334,57 @@ def content_problems(spec, site, final_url, body):
 def limit_child():
     """In the child that reads a page: no more processor time or memory than a real page needs."""
     import resource
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))  # stopped for processor time is expected here, not a crash to keep
     resource.setrlimit(resource.RLIMIT_CPU, (JUDGE_CPU_SECONDS, JUDGE_CPU_SECONDS + 1))
     resource.setrlimit(resource.RLIMIT_AS, (JUDGE_MEMORY, JUDGE_MEMORY))
 
 
 def judge_child(argument):
-    """`probe.py --judge <json>`: the page's HTML on standard input, what is wrong with it on standard output."""
+    """`probe.py --judge <json>`: a page's HTML on standard input, what was asked about it on standard output."""
     limit_child()
-    asked = json.loads(argument)
-    problems, tokens = content_problems(asked['spec'], asked['site'], asked['final'], sys.stdin.buffer.read(JUDGE_BYTES + 1))
-    sys.stdout.write(json.dumps({'problems': problems, 'tokens': tokens}))
+    asked, body = json.loads(argument), sys.stdin.buffer.read(JUDGE_BYTES + 1)
+    if asked.get('hints'):
+        hints = PageHints()
+        hints.feed(body.decode('utf-8', errors='replace'))
+        said = {'hints': hints.counts}
+    else:
+        problems, tokens = content_problems(asked['spec'], asked['site'], asked['final'], body)
+        said = {'problems': problems, 'tokens': tokens}
+    sys.stdout.write(json.dumps(said))
 
 
-def judge(spec, site, final_url, body):
-    """What is wrong with a page's HTML, and its words; None when it could not be read within the limits."""
+def read_in_child(asked, body):
+    """Have a child read a page's HTML. None when the page could not be read within the limits.
+
+    A child that did not start, or ran out of wall-clock time without having
+    used up its processor time, says nothing about the page: this host was too
+    busy, and that is CollectorTrouble. (A child that had the processor and
+    did not finish is stopped by its processor limit first, and is the page's.)
+    """
     if len(body) > JUDGE_BYTES:
         return None
     with JUDGING:
         try:
-            child = subprocess.run(JUDGE + [json.dumps({'spec': spec, 'site': site, 'final': final_url})], input=body,
-                                   capture_output=True, timeout=JUDGE_SECONDS)
-            if child.returncode:
-                return None
-            said = json.loads(child.stdout)
-            return said['problems'], said['tokens']
-        except (subprocess.TimeoutExpired, OSError, ValueError, KeyError, TypeError):
-            return None
+            child = subprocess.run(JUDGE + [json.dumps(asked)], input=body, capture_output=True, timeout=JUDGE_SECONDS)
+        except subprocess.TimeoutExpired:
+            raise CollectorTrouble('a page was not read in %d s' % JUDGE_SECONDS) from None
+        except OSError as e:
+            raise CollectorTrouble('the reader did not start: %s' % type(e).__name__) from None
+    if child.returncode:
+        return None
+    try:
+        said = json.loads(child.stdout)
+    except ValueError:
+        return None
+    return said if isinstance(said, dict) else None
+
+
+def judge(spec, site, final_url, body):
+    """What is wrong with a page's HTML, and its words; None when it could not be read within the limits."""
+    said = read_in_child({'spec': spec, 'site': site, 'final': final_url}, body)
+    if not said or not isinstance(said.get('problems'), list) or not isinstance(said.get('tokens'), list):
+        return None
+    return said['problems'], said['tokens']
 
 
 def kept(previous):
@@ -352,11 +392,12 @@ def kept(previous):
     p, out = previous if isinstance(previous, dict) else {}, {}
     if isinstance(p.get('baseline'), list) and p['baseline'] and all(isinstance(w, str) for w in p['baseline']):
         out['baseline'] = p['baseline'][:MAX_TOKENS]
-    for k in ('baselineAt', 'changedSince', 'since'):
+    for k in ('baselineAt', 'changedSince'):
         if isinstance(p.get(k), str):
             out[k] = p[k]
-    if type(p.get('failures')) is int and p['failures'] > 0 and p.get('kind') in ('unreachable', 'wrong'):
-        out.update(failures=p['failures'], kind=p['kind'])
+    count = lambda v: v if type(v) is int and v > 0 else 0
+    if count(p.get('failures')) and isinstance(p.get('since'), str):
+        out.update(failures=p['failures'], since=p['since'], unreachable=min(count(p.get('unreachable')), p['failures']))
     return out
 
 
@@ -407,14 +448,15 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
                 keep = {'baseline': tokens, 'baselineAt': at}
             page['problems'] = problems
     page['ok'] = not page['problems']
-    # One failed reading is not a fault yet: monitoring files one from the second
-    # in a row of the same kind. A page that was wrong and now times out once has
-    # one unreachable reading, not a row of them.
+    # One failed reading is not a fault yet. Two counts, for monitoring to file by:
+    # `failures`, the readings in a row on which the page was not in order, and
+    # `unreachable`, the last of those in a row on which it did not answer. A
+    # page that was wrong and now times out once is not in order for the nth
+    # time and unreachable for the first.
     if not page['ok']:
-        kind = 'wrong' if page['reachable'] else 'unreachable'
-        same = previous.get('kind') == kind and 'since' in previous
-        keep.update(kind=kind, failures=previous['failures'] + 1 if same else 1, since=previous['since'] if same else at)
-        page.update(failures=keep['failures'], since=keep['since'])
+        keep.update(failures=previous.get('failures', 0) + 1, since=previous.get('since', at),
+                    unreachable=0 if page['reachable'] else previous.get('unreachable', 0) + 1)
+        page.update(failures=keep['failures'], since=keep['since'], unreachable=keep['unreachable'])
     return page, keep
 
 
@@ -482,8 +524,9 @@ def collect(output):
         # checks' last result and its time. Whatever happens to the checks after
         # this (an error, the unit's time limit), the timings are kept and the
         # checks go stale and are filed as stale: leaving them out would read as
-        # a collector that checks no pages.
-        report = write(previous.get('shape'))
+        # a collector that checks no pages. With no last result to keep, the
+        # section says that nothing was checked yet.
+        report = write(previous['shape'] if isinstance(previous.get('shape'), dict) else {'at': None, 'pages': []})
         # After the timing probes, so that these requests are not in their measurements.
         state_file = output.parent / 'shape-state.json'
         try:

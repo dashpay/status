@@ -8,7 +8,7 @@ import { REASON_CODES } from '../shared/reasons.js';
 import { readJSON, writeAtomic } from '../shared/settings.js';
 import { dynamoScaleInControl } from '../shared/aws-alarm-semantics.js';
 import { activityKey } from './change-activity.js';
-import { pageChecks } from './websites.js';
+import { pageChecks, withoutPageChecks } from './websites.js';
 
 export const issueId = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 const iso = (now) => new Date(now).toISOString();
@@ -447,16 +447,21 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
         const pk = `website:page:${p.site}${p.path}`, valid = source(pk, p.at, true, WEBSITE_MAX_AGE_MS);
         check('website', p.site, p.path, 'page_unreachable', pk, valid && p.reachable);
         check('website', p.site, p.path, 'page_shape', pk, valid && p.ok, [], p.accepted ? { resolutionEvidence: { reason: 'accepted_change' } } : {});
-        // One failed reading is not a fault: the collector counts them in a row,
-        // unreachable readings and wrong ones each on their own.
-        if (!valid || p.ok || p.failures < PAGE_FAILURES) continue;
+        // One failed reading is not a fault; the collector counts them in a row.
+        // Unreachable: when it did not answer twice in a row, so one timeout on
+        // a page that has been wrong for an hour is not that. Wrong: when it
+        // answers wrongly now and was not in order on the reading before either,
+        // so a page that goes from no answer to a wrong answer stays a fault.
+        if (!valid || p.ok || (p.reachable ? p.failures : p.unreachable) < PAGE_FAILURES) continue;
         const grave = !p.reachable || p.problems.some((x) => GRAVE_PAGE_PROBLEMS.includes(x.code));
         add('website', p.site, p.path, p.reachable ? 'page_shape' : 'page_unreachable', grave ? 'critical' : 'warning', pk,
           { problems: p.problems, status: p.status, similarity: p.similarity, failures: p.failures, since: p.since }, p.at);
       }
     }
   }
-  return { issues, sources, checks, samples, suppressions, inventories, queue, passed, ignored, jobEndings, pageChecks: !!pages,
+  return { issues, sources, checks, samples, suppressions, inventories, queue, passed, ignored, jobEndings,
+    // true, false (a readable report of a collector that checks no pages), or null: not known.
+    pageChecks: pages ? true : withoutPageChecks(websites) ? false : null,
     networks: list(settings.networks).map((n) => n.name), reporters: Array.isArray(ci?.reporters) ? list(ci.reporters).map((r) => r.id) : null,
     excludedCiHosts: (Array.isArray(settings.remediation?.excludedCiHosts) ? settings.remediation.excludedCiHosts : []).filter((id) => typeof id === 'string') };
 }
@@ -544,6 +549,7 @@ export function reconcile(previous, derived, now = Date.now()) {
     } else if (issue.domain === 'ci' && REPORTER.includes(issue.code) && Array.isArray(derived.reporters) && !derived.reporters.includes(issue.scope)) return { reason: 'target_removed', at: iso(now) };
     // The collector writes no page checks any more (an earlier collector was put
     // back): nothing will ever say the page is in order, or that it left the list.
+    // A report that is missing or cannot be read is not that, and ends nothing.
     else if (issue.domain === 'website' && derived.pageChecks === false) return { reason: 'target_removed', at: iso(now) };
     if (check || !Object.hasOwn(GONE, issue.code)) return null;
     const taken = derived.inventories?.[GONE[issue.code](issue)];

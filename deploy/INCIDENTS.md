@@ -192,21 +192,24 @@ still is the page it should be, and if not, what is wrong: `shape` in
 | Code | Severity | When |
 | --- | --- | --- |
 | `page_unreachable` | critical | The page did not answer, answered with an HTTP error, or could not be read within the collector's limits, on two readings in a row. |
-| `page_shape` | warning; critical with a defacement marker or a download link that points somewhere else | The page answered and is not what it should be (another address, title or text, almost no text, most of its text changed at once), on two readings in a row. |
-| `website_stale` | warning | The collector's page checks are older than 15 minutes (three collections), or dated ahead of the clock. |
+| `page_shape` | warning; critical with a defacement marker or a download link that points somewhere else | The page answers and is not what it should be (another address, title or text, almost no text, most of its text changed at once), and was not in order on the reading before either. |
+| `website_stale` | warning | The collector's page checks are older than 15 minutes (three collections), dated ahead of the clock, or were never made. |
 
-One failed reading files nothing: a fault is filed from the second in a row
-(`PAGE_FAILURES`), counted by the collector, unreachable readings and wrong
-ones each on their own. So a page with an open `page_shape` that times out
-once gets no `page_unreachable`, and its case is neither ended nor revised.
+One failed reading files nothing (`PAGE_FAILURES`). The collector keeps two
+counts: readings in a row not in order, and the last of those in a row with no
+answer. So a page with an open `page_shape` that times out once gets no
+`page_unreachable`, and its case is neither ended nor revised; and a page that
+goes from no answer to a maintenance page has its `page_unreachable` end and a
+`page_shape` filed on that same reading, so it is never without a case.
 
 A page fault ends on a later reading of that page that is in order
 (`page_unreachable`: that answered). Two endings are closures, not recoveries:
 `accepted_change`, when a page that changed most of its text at once has stayed
 that way for a day and the collector takes it as it is; and `target_removed`,
 when the page is taken off the collector's list, or when the collector writes
-no page checks at all any more (an earlier collector put back), ten minutes
-after that was first seen.
+no page checks at all any more (an earlier collector put back: a report that
+can be read and has no such section), ten minutes after that was first seen. A
+report that is missing or cannot be read ends nothing.
 
 What is wrong is in the evidence as codes with the collector's detail, which
 is never text of the page nor an address it links or leads to. The report is

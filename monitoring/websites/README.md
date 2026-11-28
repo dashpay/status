@@ -64,26 +64,37 @@ A page is in order when all of this holds:
   text of the page. A defaced page cannot put words in front of whoever reads
   the fault, person or agent. The console drops a detail that does not have
   the form of its code.
-- **One failed reading is not a fault.** The collector counts failed readings
-  in a row (`failures`, `since`), unreachable ones and wrong ones each on their
-  own: one timeout on a page that has been wrong for an hour is one unreachable
-  reading. Monitoring files a fault from the second, and triage counts it three
-  minutes later (`deploy/INCIDENTS.md`, `deploy/TRIAGE.md`). So a page that is
-  wrong is somebody's news within about a quarter of an hour, and a single
-  timeout is nobody's.
-- **A page cannot stop the collector.** Each page's HTML is read in a child
-  process with eight seconds of processor time and 192 MiB (Python's HTML
-  parser takes minutes over a few kilobytes of a certain broken markup). A page
-  that overruns is "could not be read", and the others are read as usual. The
-  timings are written before the page checks start, with the checks' last
-  result; if the checks fail as a whole, that result goes stale and is filed as
-  stale. The longest a run can take is 230 seconds of the unit's 280.
+- **One failed reading is not a fault.** The collector keeps two counts for a
+  page: the readings in a row on which it was not in order (`failures`, since
+  `since`), and the last of those in a row on which it did not answer
+  (`unreachable`). Monitoring files "unreachable" when it did not answer twice
+  in a row, and "not what it should be" when it answers wrongly and was not in
+  order on the reading before either. So one timeout on a page that has been
+  wrong for an hour files nothing, and a page that goes from no answer to a
+  maintenance page and back stays a fault. Triage counts a fault three minutes
+  later (`deploy/INCIDENTS.md`, `deploy/TRIAGE.md`): a page that is wrong is
+  somebody's news within about a quarter of an hour, and a single timeout is
+  nobody's.
+- **HTML is never parsed in the collector's own process**, the two homepages
+  of the timing probes included. Python's parser takes minutes over a few
+  kilobytes of a certain broken markup and hundreds of megabytes over one
+  megabyte of another. Each page is read in a child process with six seconds
+  of processor time and 128 MiB, two at a time, and the unit has
+  `OOMPolicy=continue`. A page that overruns is "could not be read", and the
+  others are read as usual; a homepage that overruns is timed all the same and
+  goes without its tag counts. A child that got no processor time in ten
+  seconds, or did not start, says nothing about a page: that run's page checks
+  fail as a whole rather than call every page of a busy host unreachable.
+- **The timings are written before the page checks start**, with the checks'
+  last result. If the checks fail as a whole, or the run is stopped, that
+  result goes stale and is filed as stale. The longest a run can take is 260
+  seconds of the unit's 280.
 - The latest result of each page is `shape` in `report.json`. The baselines and
   counters are in `shape-state.json` beside it (mode 0600: word lists of public
   pages; nothing serves it). Deleting that file starts every baseline again
   from the next good reading.
-- **Not noticed:** a page that is wrong on every other reading and in order in
-  between (never two in a row); a download offered through a link that does not
+- **Not noticed:** a page that is not in order on every other reading and in
+  order in between (never two in a row); a download offered through a link that does not
   end in a file extension; a defacement that keeps the title, the phrases and
   most of the words and uses none of the marker words; anything a browser would
   only show after running the page's scripts.
