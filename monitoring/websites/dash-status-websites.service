@@ -1,5 +1,5 @@
 [Unit]
-Description=Dash public website performance probes (status-host vantage point)
+Description=Dash public website performance probes and page checks (status-host vantage point)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Type=oneshot
 User=ubuntu
 Group=ubuntu
 ExecStart=/usr/bin/python3 /opt/dash-status/websites/probe.py --output /srv/dash-status/data/websites/report.json
-TimeoutStartSec=140
+TimeoutStartSec=280
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -20,7 +20,9 @@ RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 ReadWritePaths=/srv/dash-status/data/websites
-MemoryMax=192M
+MemoryMax=512M
+# A child that reads one page and is killed for memory is that page not read, not the end of the run.
+OOMPolicy=continue
 CPUWeight=10
 LimitFSIZE=16M
 UMask=0022
