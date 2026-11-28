@@ -145,7 +145,7 @@ def fetch_hop(url, directory):
             selected = {}
         elif ':' in line:
             key, value = line.split(':', 1)
-            if key.lower() in ('location', 'content-type', 'content-encoding', 'cache-control', 'age', 'cf-cache-status', 'x-cache'):
+            if key.lower() in ('location', 'content-type', 'content-encoding', 'cache-control', 'age', 'cf-cache-status', 'x-cache', 'cf-mitigated'):
                 selected[key.lower()] = value.strip()[:300]
     return metrics, selected, body.read_bytes()[:MAX_BYTES]
 
@@ -260,7 +260,7 @@ def seconds_since(at, now):
 
 
 def fetch_page(url, site, fetch):
-    """Follow redirects inside the site. Returns (status, final URL, content type, body)."""
+    """Follow redirects inside the site. Returns (status, final URL, content type, Cloudflare's `cf-mitigated`, body)."""
     with tempfile.TemporaryDirectory() as directory:
         for _ in range(SHAPE_HOPS + 1):
             if not allowed(url, site):
@@ -272,7 +272,7 @@ def fetch_page(url, site, fetch):
                     raise ValueError('Redirect has no destination')
                 url = urljoin(url, h['location'])
                 continue
-            return code, url, h.get('content-type', '').lower(), body
+            return code, url, h.get('content-type', '').lower(), h.get('cf-mitigated', '').strip().lower(), body
     raise ValueError('Too many redirects (maximum %d followed)' % SHAPE_HOPS)
 
 
@@ -421,6 +421,8 @@ def kept(previous):
     count = lambda v: v if type(v) is int and v > 0 else 0
     if count(p.get('failures')) and isinstance(p.get('since'), str):
         out.update(failures=p['failures'], since=p['since'], unreachable=min(count(p.get('unreachable')), p['failures']))
+    if count(p.get('challenged')):
+        out['challenged'] = p['challenged']
     return out
 
 
@@ -435,7 +437,7 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
     if 'baseline' in keep and (age is None or age > BASELINE_MAX_AGE):
         keep = {}
     try:
-        status, final_url, content_type, body = fetch_page('https://www.%s%s' % (site, spec['path']), site, fetch)
+        status, final_url, content_type, mitigated, body = fetch_page('https://www.%s%s' % (site, spec['path']), site, fetch)
     except (ValueError, OSError, subprocess.TimeoutExpired) as e:
         # Our own sentences only: an error text that carries anything else is not passed on.
         said = str(e) if isinstance(e, ValueError) and PLAIN_ERROR.match(str(e)) else 'Probe could not complete'
@@ -444,7 +446,12 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
         page['status'] = status
         html = 200 <= status < 300 and 'text/html' in content_type
         judged = judge(spec, site, final_url, body) if html else None
-        if not 200 <= status < 300:
+        if mitigated == 'challenge' and not 200 <= status < 300:
+            # Cloudflare, in front of the site, asked this collector to prove it is a browser and
+            # showed it nothing of the page (a rule for addresses like this host's, or "Under
+            # Attack" mode for everyone). Visitors may see the page as ever: it was not checked.
+            page.update(challenged=True, problems=[{'code': 'challenged'}])
+        elif not 200 <= status < 300:
             page['problems'] = [{'code': 'status', 'detail': 'HTTP %d' % status}]
         elif not html:
             page['reachable'] = True
@@ -476,7 +483,13 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
     # `unreachable`, the last of those in a row on which it did not answer. A
     # page that was wrong and now times out once is not in order for the nth
     # time and unreachable for the first.
-    if not page['ok']:
+    # A reading that was not allowed to see the page counts neither way: the counts
+    # stay as they were, and such readings in a row are counted on their own.
+    if page.get('challenged'):
+        keep.update({k: previous[k] for k in ('failures', 'since', 'unreachable') if k in previous})
+        keep['challenged'] = previous.get('challenged', 0) + 1
+        page.update(challengedReadings=keep['challenged'], **{k: keep[k] for k in ('failures', 'since', 'unreachable') if k in keep})
+    elif not page['ok']:
         keep.update(failures=previous.get('failures', 0) + 1, since=previous.get('since', at),
                     unreachable=0 if page['reachable'] else previous.get('unreachable', 0) + 1)
         page.update(failures=keep['failures'], since=keep['since'], unreachable=keep['unreachable'])

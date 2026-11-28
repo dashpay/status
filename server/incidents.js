@@ -97,6 +97,7 @@ export const TITLES = {
   aws_health_missing: 'AWS runtime health collection unavailable', aws_scheduled_event: 'EC2 scheduled maintenance event', idle_volume: 'Unattached EBS volume requires ownership review',
   idle_address: 'Unassociated public address requires ownership review',
   website_stale: 'Website page checks missing or stale', page_unreachable: 'Website page not reachable', page_shape: 'Website page is not what it should be',
+  page_challenged: 'Website page cannot be checked from the status host',
 };
 
 // A case that can never be proven recovered must still end. These periods say
@@ -452,6 +453,14 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
         // a page that has been wrong for an hour is not that. Wrong: when it
         // answers wrongly now and was not in order on the reading before either,
         // so a page that goes from no answer to a wrong answer stays a fault.
+        // A reading Cloudflare did not let through says nothing about the page:
+        // no fault of the page is filed or ended by it. That the page cannot be
+        // checked from here is said once, as information (nobody is woken).
+        check('website', p.site, p.path, 'page_challenged', pk, valid && !p.challenged);
+        if (valid && p.challenged) {
+          if (p.challengedReadings >= PAGE_FAILURES) add('website', p.site, p.path, 'page_challenged', 'info', pk, { problems: p.problems, status: p.status, readings: p.challengedReadings }, p.at);
+          continue;
+        }
         if (!valid || p.ok || (p.reachable ? p.failures : p.unreachable) < PAGE_FAILURES) continue;
         const grave = !p.reachable || p.problems.some((x) => GRAVE_PAGE_PROBLEMS.includes(x.code));
         add('website', p.site, p.path, p.reachable ? 'page_shape' : 'page_unreachable', grave ? 'critical' : 'warning', pk,
@@ -540,7 +549,7 @@ export function reconcile(previous, derived, now = Date.now()) {
     disk_pressure: (i) => `ci:host:${i.scope}:disks`, runner_offline: (i) => `ci:host:${i.scope}`,
     idle_volume: () => 'aws:inventory', idle_address: () => 'aws:inventory', aws_instance_impaired: () => 'aws:health',
     aws_scheduled_event: () => 'aws:health', aws_alarm: () => 'aws:health', aws_scaling_control: () => 'aws:health',
-    page_unreachable: () => 'website:pages', page_shape: () => 'website:pages' };
+    page_unreachable: () => 'website:pages', page_shape: () => 'website:pages', page_challenged: () => 'website:pages' };
   const REPORTER = ['reporter_missing', 'reporter_stale', 'disk_pressure', 'memory_pressure', 'runner_offline'];
   const gone = (issue, check) => {
     // Settings and the reporter register are read afresh each cycle: now is when they were seen.

@@ -201,6 +201,7 @@ still is the page it should be, and if not, what is wrong: `shape` in
 | `page_unreachable` | critical | The page did not answer, answered with an HTTP error, or could not be read within the collector's limits, on two readings in a row. |
 | `page_shape` | warning; critical with a defacement marker or a download link that points somewhere else | The page answers and is not what it should be (another address, title or text, almost no text, most of its text changed at once), and was not in order on the reading before either. |
 | `website_stale` | warning | The collector's page checks are older than 15 minutes (three collections), dated ahead of the clock, or were never made. |
+| `page_challenged` | info | Cloudflare answered the collector with a challenge instead of the page, on two readings in a row: the page cannot be checked from the status host. Review only: triage opens no incident for it and wakes nobody. Such a reading files and ends no other fault of the page. It ends when a reading is let through. |
 
 One failed reading files nothing (`PAGE_FAILURES`). The collector keeps two
 counts: readings in a row not in order, and the last of those in a row with no

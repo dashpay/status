@@ -207,6 +207,34 @@ class PageCheckTests(unittest.TestCase):
         self.assertEqual(p.check_page('dash.org', DOWNLOAD, None, loop, T0)[0]['problems'], [{'code': 'unreachable', 'detail': 'Too many redirects (maximum 2 followed)'}])
         self.assertEqual(len(calls), 3)
 
+    def test_a_cloudflare_challenge_is_a_page_not_checked_and_counts_neither_way(self):
+        def challenge(url, _):
+            return response(403), {'content-type': 'text/html; charset=UTF-8', 'cf-mitigated': 'challenge'}, b'<title>Just a moment...</title>'
+        page, keep = p.check_page('dash.org', DOWNLOAD, None, challenge, T0)
+        self.assertEqual((page['ok'], page['reachable'], page['challenged'], page['challengedReadings'], page['problems'], page['status']), (False, False, True, 1, [{'code': 'challenged'}], 403))
+        self.assertTrue(all(k not in page for k in ('failures', 'unreachable', 'since')))
+        page, keep = p.check_page('dash.org', DOWNLOAD, keep, challenge, T0 + 300)
+        self.assertEqual(page['challengedReadings'], 2)
+        # Let through again: in order, and the count is gone.
+        page, keep = self.check(previous=keep, now=T0 + 600)
+        self.assertEqual((page['ok'], 'challenged' in page, 'challenged' in keep), (True, False, False))
+        # A page that was wrong, then challenged twice, then wrong again: its row is as it was, and goes on.
+        wrong, keep = html_page(body='DashPay only'), None
+        for n in (0, 1):
+            page, keep = self.check(previous=keep, now=T0 + n * 300, body=wrong)
+        baseline = dict(keep)
+        for n in (2, 3):
+            page, keep = p.check_page('dash.org', DOWNLOAD, keep, challenge, T0 + n * 300)
+            self.assertEqual((page['failures'], page['unreachable'], page['challengedReadings']), (2, 0, n - 1))
+            self.assertEqual({k: keep[k] for k in ('failures', 'since', 'unreachable')}, {k: baseline[k] for k in ('failures', 'since', 'unreachable')})
+        page, keep = self.check(previous=keep, now=T0 + 1200, body=wrong)
+        self.assertEqual((page['failures'], page['unreachable'], 'challenged' in page), (3, 0, False))
+        # A 403 without Cloudflare's word for it is an error answer; the word on a page that answered changes nothing.
+        page, _ = p.check_page('dash.org', DOWNLOAD, None, lambda url, _: (response(403), {'content-type': 'text/html'}, b'no'), T0)
+        self.assertEqual((codes(page), 'challenged' in page), (['status'], False))
+        page, _ = p.check_page('dash.org', DOWNLOAD, None, lambda url, _: (response(), {'content-type': 'text/html', 'cf-mitigated': 'challenge'}, html_page()), T0)
+        self.assertEqual((page['ok'], 'challenged' in page), (True, False))
+
     def test_failures_count_in_a_row_and_start_again_after_a_good_reading(self):
         keep = None
         for n in (1, 2, 3):

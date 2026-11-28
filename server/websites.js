@@ -51,6 +51,8 @@ export const PAGE_PROBLEMS = {
   unreachable: 'no answer', status: 'answered with an error', not_html: 'did not answer with a page', moved: 'leads to another address',
   short: 'almost no text', title: 'another title', phrase: 'expected text is missing', defaced: 'carries a defacement marker',
   download_link: 'a download link points somewhere else', no_downloads: 'no download links', changed: 'most of the text changed at once',
+  // Not a fault of the page: Cloudflare, in front of it, would not show it to the collector.
+  challenged: 'Cloudflare answered the collector with a challenge; the page was not checked',
 };
 const MAX_PAGES = 64, MAX_PROBLEMS = 12;
 const pagePath = (v) => typeof v === 'string' && /^\/[A-Za-z0-9/_.~%-]{0,200}$/.test(v) ? v : null;
@@ -67,7 +69,9 @@ function pageCheck(p) {
     .map((x) => ({ code: x.code, ...(typeof x.detail === 'string' && DETAIL[x.code]?.test(x.detail) ? { detail: x.detail } : {}) }));
   // A page with nothing wrong is in order; one that says it is not, and names nothing we know, is still not.
   const ok = p.ok === true && !problems.length;
-  return { site: name, path, at, ok, reachable: p.reachable === true, status: integer(p.status),
+  // Not checked: the collector was challenged and saw nothing of the page. Only that, or it is an ordinary failed reading.
+  const challenged = !ok && p.challenged === true && p.reachable !== true && problems.length === 1 && problems[0].code === 'challenged';
+  return { site: name, path, at, ok, reachable: p.reachable === true, status: integer(p.status), challenged, challengedReadings: challenged ? integer(p.challengedReadings) ?? 0 : 0,
     similarity: finite(p.similarity) !== null && p.similarity <= 1 ? p.similarity : null,
     // Readings in a row on which the page was not in order, and the last of those in a row on which it did not answer.
     failures: integer(p.failures) ?? 0, unreachable: Math.min(integer(p.unreachable) ?? 0, integer(p.failures) ?? 0), since: timestamp(p.since),
@@ -88,7 +92,7 @@ export function pageChecks(report) {
 }
 // For everyone: which pages, whether each is in order, and the kinds of problem. No detail.
 const publicPages = (checks) => (checks ? { at: checks.at, list: checks.pages.map((p) => ({ site: p.site, path: p.path, at: p.at, ok: p.ok, reachable: p.reachable,
-  status: p.status, failures: p.failures, since: p.since, problems: [...new Set(p.problems.map((x) => x.code))] })) } : null);
+  status: p.status, challenged: p.challenged, failures: p.failures, since: p.since, problems: [...new Set(p.problems.map((x) => x.code))] })) } : null);
 
 function normalize(report) {
   if (report?.schemaVersion !== 1 || !Array.isArray(report.sites)) return null;

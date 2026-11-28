@@ -61,7 +61,7 @@ export function describe(issue) {
     case 'memory_pressure': return { detail: join([percent(e.usedPercent) && `${percent(e.usedPercent)} used`]) };
     case 'runner_offline': return { detail: join([text(e.status, 20) && `runner ${text(e.status, 20)}`]) };
     // What is wrong with the page, in this console's words; the detail is the collector's (a phrase from its list, a number, a host name).
-    case 'page_unreachable': case 'page_shape': return { detail: join((Array.isArray(e.problems) ? e.problems : []).slice(0, 8)
+    case 'page_unreachable': case 'page_shape': case 'page_challenged': return { detail: join((Array.isArray(e.problems) ? e.problems : []).slice(0, 8)
       .map((p) => (Object.hasOwn(PAGE_PROBLEMS, p?.code) ? [PAGE_PROBLEMS[p.code], text(p.detail, 120)].filter(Boolean).join(': ') : null))) };
     case 'reporter_stale': case 'reporter_missing': case 'collector_stale': case 'aws_stale': case 'website_stale':
       return { detail: join([iso(e.lastObservationAt) ? `last observation ${iso(e.lastObservationAt).replace('T', ' ').slice(0, 16)}Z` : 'never observed', text(e.error, 200)]) };

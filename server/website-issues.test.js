@@ -95,6 +95,41 @@ test('a page that goes from no answer to a wrong answer and back is a fault thro
   assert.deepEqual([0, 1, 2].map((n) => website(derive(at(n), report(at(n), [turn(n)]))).map((i) => i.code)), [[], [], ['page_shape']]);
 });
 
+test('a page Cloudflare would not show to the collector was not checked: information, no fault filed or ended by it', () => {
+  const challenged = (ms, path, readings, extra = {}) => page(ms, path, { ok: false, reachable: false, status: 403, challenged: true, challengedReadings: readings, problems: [{ code: 'challenged' }], ...extra });
+  const at = (n) => T0 + n * 5 * MIN;
+  // One such reading says nothing; from the second it is said once, as information, and that is no incident.
+  assert.deepEqual(website(derive(at(0), report(at(0), [challenged(at(0), '/forum/', 1)]))), []);
+  let s = reconcile(null, derive(at(1), report(at(1), [challenged(at(1), '/forum/', 2), page(at(1), '/')])), at(1));
+  const [told] = open(s);
+  assert.deepEqual([told.code, told.severity, told.target, told.summary, told.evidence], ['page_challenged', 'info', '/forum/', 'Website page cannot be checked from the status host', { problems: [{ code: 'challenged' }], status: 403, readings: 2 }]);
+  assert.equal(describe(told).detail, 'Cloudflare answered the collector with a challenge; the page was not checked');
+  assert.deepEqual(sort(open(s), []).map((x) => x.pile), ['review']);
+  assert.equal(advance(null, sort(open(s), []), at(1)).episodes.length, 0);
+  // It lasts: nothing more. It is let through again: the entry ends.
+  s = reconcile(s, derive(at(2), report(at(2), [challenged(at(2), '/forum/', 3), page(at(2), '/')])), at(2));
+  assert.deepEqual(open(s).map((i) => [i.code, i.revision]), [['page_challenged', 1]]);
+  s = reconcile(s, derive(at(3), report(at(3), [page(at(3), '/forum/'), page(at(3), '/')])), at(3));
+  assert.deepEqual(open(s), []);
+  // A page with an open fault that is then challenged: its fault neither ends nor grows, whatever counts the reading carries.
+  let f = reconcile(null, derive(at(0), report(at(0), [wrong(at(0), '/download/', [{ code: 'defaced', detail: 'hacked by' }])])), at(0));
+  for (const n of [1, 2, 3]) f = reconcile(f, derive(at(n), report(at(n), [challenged(at(n), '/download/', n, { failures: 2, unreachable: 2, since: iso(at(0)) })])), at(n));
+  assert.deepEqual(open(f).map((i) => [i.code, i.severity, i.revision]).sort(), [['page_challenged', 'info', 1], ['page_shape', 'critical', 1]]);
+  // "Under Attack" for the whole site: every page is not checked, and no page is called unreachable.
+  const all = ['/', '/download/', '/blog/'].map((p) => challenged(at(1), p, 2));
+  assert.deepEqual(website(derive(at(1), report(at(1), all))).map((i) => [i.code, i.severity]), Array(3).fill(['page_challenged', 'info']));
+  // Only a reading that is nothing but a challenge is one: said together with anything else, or of a page that answered, it is an ordinary failed reading.
+  const mixed = pageChecks(report(T0, [challenged(T0, '/a/', 2, { problems: [{ code: 'challenged' }, { code: 'defaced', detail: 'hacked by' }] }), challenged(T0, '/b/', 2, { reachable: true }), challenged(T0, '/c/', 2, { challenged: 'yes' }), challenged(T0, '/d/', 2, { problems: [] })]));
+  assert.deepEqual(mixed.pages.map((p) => [p.path, p.challenged, p.challengedReadings, p.ok]), [['/a/', false, 0, false], ['/b/', false, 0, false], ['/c/', false, 0, false], ['/d/', false, 0, false]]);
+  // The public answer says which pages were not checked, and nothing else new.
+  const dir = mkdtempSync(join(tmpdir(), 'website-challenged-'));
+  try {
+    mkdirSync(join(dir, 'websites'));
+    writeFileSync(join(dir, 'websites/report.json'), JSON.stringify(report(T0, [challenged(T0, '/forum/', 2)])));
+    assert.deepEqual(websiteReport(dir, T0).pages.list, [{ site: 'dash.org', path: '/forum/', at: iso(T0), ok: false, reachable: false, status: 403, challenged: true, failures: 0, since: null, problems: ['challenged'] }]);
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
 test('checks that stop arriving are a fault of their own: stale, or from a clock that runs ahead', () => {
   for (const [at, stale] of [[T0, false], [T0 - WEBSITE_MAX_AGE_MS + MIN, false], [T0 - WEBSITE_MAX_AGE_MS - MIN, true], [T0 + 5 * MIN, true]]) {
     const issues = website(derive(T0, report(at, [wrong(at, '/', PHRASE)])));
@@ -198,7 +233,7 @@ test('the public Websites answer names pages and kinds of problem, never the det
     write(report(T0, [page(T0, '/'), wrong(T0, '/download/', [{ code: 'phrase', detail: 'Mobile Wallets' }, { code: 'phrase', detail: 'DashPay' }, { code: 'download_link', detail: '2 of 10 download links' }])]));
     const out = websiteReport(dir, T0);
     assert.deepEqual(Object.keys(out.pages), ['at', 'list']);
-    assert.deepEqual(out.pages.list[1], { site: 'dash.org', path: '/download/', at: iso(T0), ok: false, reachable: true, status: 200, failures: 2, since: iso(T0 - 5 * MIN), problems: ['phrase', 'download_link'] });
+    assert.deepEqual(out.pages.list[1], { site: 'dash.org', path: '/download/', at: iso(T0), ok: false, reachable: true, status: 200, challenged: false, failures: 2, since: iso(T0 - 5 * MIN), problems: ['phrase', 'download_link'] });
     assert.doesNotMatch(JSON.stringify(out), /2 of 10|Mobile Wallets|similarity|accepted/);
     // A collector from before page checks: the answer says so with null, and the rest is as it was.
     write({ schemaVersion: 1, generatedAt: iso(T0 + 1), sites: [] });
