@@ -95,6 +95,21 @@ A page is in order when all of this holds:
   counters are in `shape-state.json` beside it (mode 0600: word lists of public
   pages; nothing serves it). Deleting that file starts every baseline again
   from the next good reading.
+- **A Cloudflare challenge is a page not checked, not a page that is down.**
+  Cloudflare is in front of dash.org. Where it answers the collector with a
+  challenge instead of the page (`cf-mitigated: challenge`: a rule for
+  addresses like the status host's, as on the forum in November 2026, or
+  "Under Attack" mode for the whole site), visitors may see the page as ever
+  and the collector saw nothing of it. Such a reading counts neither way and
+  files no fault of the page; the Websites page says "not checked". One of
+  them between two failed readings does not break their row. From the second
+  in a row the page is one that cannot be checked from here: its counts start
+  again (a timeout today and one next week are not two in a row), monitoring
+  closes the page's open faults as "cannot be checked" (not as recovered) and
+  keeps one entry of information for the page, which wakes nobody. When most
+  pages of the site are in that state at once, monitoring has gone blind
+  there, and that is one warning for the site. To have a page checked, let the
+  status host's address through at Cloudflare for its path.
 - **Not noticed:** a page that is not in order on every other reading and in
   order in between (never two in a row); a download offered through a link that does not
   end in a file extension; a defacement that keeps the title, the phrases and

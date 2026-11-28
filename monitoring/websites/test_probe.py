@@ -207,6 +207,45 @@ class PageCheckTests(unittest.TestCase):
         self.assertEqual(p.check_page('dash.org', DOWNLOAD, None, loop, T0)[0]['problems'], [{'code': 'unreachable', 'detail': 'Too many redirects (maximum 2 followed)'}])
         self.assertEqual(len(calls), 3)
 
+    def test_a_cloudflare_challenge_is_a_page_not_checked_and_counts_neither_way(self):
+        def challenge(url, _):
+            return response(403), {'content-type': 'text/html; charset=UTF-8', 'cf-mitigated': 'challenge'}, b'<title>Just a moment...</title>'
+        page, keep = p.check_page('dash.org', DOWNLOAD, None, challenge, T0)
+        self.assertEqual((page['ok'], page['reachable'], page['challenged'], page['challengedReadings'], page['problems'], page['status']), (False, False, True, 1, [{'code': 'challenged'}], 403))
+        self.assertTrue(all(k not in page for k in ('failures', 'unreachable', 'since')))
+        page, keep = p.check_page('dash.org', DOWNLOAD, keep, challenge, T0 + 300)
+        self.assertEqual(page['challengedReadings'], 2)
+        # Let through again: in order, and the count is gone.
+        page, keep = self.check(previous=keep, now=T0 + 600)
+        self.assertEqual((page['ok'], 'challenged' in page, 'challenged' in keep), (True, False, False))
+        # A page that was wrong, challenged once, then wrong again: its row is as it was, and goes on.
+        wrong, keep = html_page(body='DashPay only'), None
+        for n in (0, 1):
+            page, keep = self.check(previous=keep, now=T0 + n * 300, body=wrong)
+        page, keep = p.check_page('dash.org', DOWNLOAD, keep, challenge, T0 + 600)
+        self.assertEqual((page['failures'], page['unreachable'], page['challengedReadings'], p.seconds_since(page['since'], T0)), (2, 0, 1, 0))
+        page, after_one = self.check(previous=keep, now=T0 + 900, body=wrong)
+        self.assertEqual((page['failures'], page['unreachable'], 'challenged' in page, p.seconds_since(page['since'], T0)), (3, 0, False, 0))
+        # Challenged a second time in a row: the row is over. A timeout before a day of challenges and one after it
+        # are each a first reading, and so is a wrong answer after them.
+        page, keep = p.check_page('dash.org', DOWNLOAD, keep, challenge, T0 + 900)
+        self.assertEqual((page['challengedReadings'], [k for k in ('failures', 'unreachable', 'since') if k in page or k in keep]), (2, []))
+        keep = None
+        for n, fetch in enumerate([refuse] + [challenge] * 288 + [refuse] + [challenge] * 2 + [serve(body=wrong)]):
+            page, keep = p.check_page('dash.org', DOWNLOAD, keep, fetch, T0 + n * 300)
+            if not page.get('challenged'):
+                self.assertEqual((page['failures'], page['unreachable']), (1, 0 if page['reachable'] else 1), n)
+        # One challenge between two timeouts does not hide that the page did not answer twice.
+        keep = None
+        for n, fetch in enumerate([refuse, challenge, refuse]):
+            page, keep = p.check_page('dash.org', DOWNLOAD, keep, fetch, T0 + n * 300)
+        self.assertEqual((page['failures'], page['unreachable']), (2, 2))
+        # A 403 without Cloudflare's word for it is an error answer; the word on a page that answered changes nothing.
+        page, _ = p.check_page('dash.org', DOWNLOAD, None, lambda url, _: (response(403), {'content-type': 'text/html'}, b'no'), T0)
+        self.assertEqual((codes(page), 'challenged' in page), (['status'], False))
+        page, _ = p.check_page('dash.org', DOWNLOAD, None, lambda url, _: (response(), {'content-type': 'text/html', 'cf-mitigated': 'challenge'}, html_page()), T0)
+        self.assertEqual((page['ok'], 'challenged' in page), (True, False))
+
     def test_failures_count_in_a_row_and_start_again_after_a_good_reading(self):
         keep = None
         for n in (1, 2, 3):

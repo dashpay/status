@@ -97,6 +97,7 @@ export const TITLES = {
   aws_health_missing: 'AWS runtime health collection unavailable', aws_scheduled_event: 'EC2 scheduled maintenance event', idle_volume: 'Unattached EBS volume requires ownership review',
   idle_address: 'Unassociated public address requires ownership review',
   website_stale: 'Website page checks missing or stale', page_unreachable: 'Website page not reachable', page_shape: 'Website page is not what it should be',
+  page_challenged: 'Website page cannot be checked from the status host', site_challenged: 'Most pages of a website cannot be checked from the status host',
 };
 
 // A case that can never be proven recovered must still end. These periods say
@@ -443,10 +444,27 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
     if (!current) add('website', 'collector', 'pages', 'website_stale', 'warning', 'website:monitor', { lastObservationAt: sources['website:pages'].observedAt });
     else {
       inventories['website:pages'] = pages.at;
+      // A page Cloudflare answers with a challenge, twice in a row, cannot be
+      // checked from here ("blind").
+      const blind = (p, valid) => valid && p.challenged && p.challengedReadings >= PAGE_FAILURES;
+      const sites = new Map();
       for (const p of pages.pages) {
         const pk = `website:page:${p.site}${p.path}`, valid = source(pk, p.at, true, WEBSITE_MAX_AGE_MS);
-        check('website', p.site, p.path, 'page_unreachable', pk, valid && p.reachable);
-        check('website', p.site, p.path, 'page_shape', pk, valid && p.ok, [], p.accepted ? { resolutionEvidence: { reason: 'accepted_change' } } : {});
+        const tally = sites.get(p.site) || { pages: 0, blind: 0 };
+        sites.set(p.site, { pages: tally.pages + 1, blind: tally.blind + (blind(p, valid) ? 1 : 0) });
+        // A reading Cloudflare did not let through says nothing about the page:
+        // it files no fault of the page, and one such reading ends none. Once
+        // the page cannot be checked from here, its open faults are closed as
+        // that (nothing will ever say it recovered), and that it cannot be
+        // checked is kept as information, which wakes nobody.
+        const closure = blind(p, valid) ? { resolutionEvidence: { reason: 'cannot_be_checked' } } : null;
+        check('website', p.site, p.path, 'page_unreachable', pk, valid && (p.reachable || !!closure), [], closure || {});
+        check('website', p.site, p.path, 'page_shape', pk, valid && (p.ok || !!closure), [], closure || (p.accepted ? { resolutionEvidence: { reason: 'accepted_change' } } : {}));
+        check('website', p.site, p.path, 'page_challenged', pk, valid && !p.challenged);
+        if (valid && p.challenged) {
+          if (closure) add('website', p.site, p.path, 'page_challenged', 'info', pk, { problems: p.problems, status: p.status, readings: p.challengedReadings }, p.at);
+          continue;
+        }
         // One failed reading is not a fault; the collector counts them in a row.
         // Unreachable: when it did not answer twice in a row, so one timeout on
         // a page that has been wrong for an hour is not that. Wrong: when it
@@ -456,6 +474,14 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
         const grave = !p.reachable || p.problems.some((x) => GRAVE_PAGE_PROBLEMS.includes(x.code));
         add('website', p.site, p.path, p.reachable ? 'page_shape' : 'page_unreachable', grave ? 'critical' : 'warning', pk,
           { problems: p.problems, status: p.status, similarity: p.similarity, failures: p.failures, since: p.since }, p.at);
+      }
+      // One page that is always challenged (a rule for its path) is information.
+      // Most of a site's pages at once is monitoring gone blind there ("Under
+      // Attack" mode): a fault somebody should hear of once.
+      for (const [site, tally] of sites) {
+        const most = tally.blind * 2 > tally.pages;
+        check('website', site, 'pages', 'site_challenged', 'website:pages', !most);
+        if (most) add('website', site, 'pages', 'site_challenged', 'warning', 'website:pages', { challenged: tally.blind, pages: tally.pages }, pages.at);
       }
     }
   }
@@ -540,7 +566,7 @@ export function reconcile(previous, derived, now = Date.now()) {
     disk_pressure: (i) => `ci:host:${i.scope}:disks`, runner_offline: (i) => `ci:host:${i.scope}`,
     idle_volume: () => 'aws:inventory', idle_address: () => 'aws:inventory', aws_instance_impaired: () => 'aws:health',
     aws_scheduled_event: () => 'aws:health', aws_alarm: () => 'aws:health', aws_scaling_control: () => 'aws:health',
-    page_unreachable: () => 'website:pages', page_shape: () => 'website:pages' };
+    page_unreachable: () => 'website:pages', page_shape: () => 'website:pages', page_challenged: () => 'website:pages', site_challenged: () => 'website:pages' };
   const REPORTER = ['reporter_missing', 'reporter_stale', 'disk_pressure', 'memory_pressure', 'runner_offline'];
   const gone = (issue, check) => {
     // Settings and the reporter register are read afresh each cycle: now is when they were seen.

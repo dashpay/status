@@ -33,7 +33,8 @@ const RECOVERED = { left_queue: 'The job left the queue: it started, finished or
 const ENDED = { network_removed: 'The network no longer exists', target_removed: 'The host, endpoint or resource no longer exists',
   expired: 'Closed by age; no recovery was observed', ignored_job: 'This job is a policy check; its failure is not a CI fault',
   superseded: 'Superseded by a newer release in the same line',
-  accepted_change: 'The page changed most of its text at once and stayed that way for a day; it is taken as it is now' };
+  accepted_change: 'The page changed most of its text at once and stayed that way for a day; it is taken as it is now',
+  cannot_be_checked: 'The page can no longer be checked from the status host (Cloudflare challenges it); nothing says it recovered' };
 // Recovered and closed cases stay listed this long, newest first, up to a limit:
 // the list is for reading, and the first cycle of a new rule can end thousands.
 export const HISTORY_MS = 24 * 3600_000;
@@ -61,8 +62,9 @@ export function describe(issue) {
     case 'memory_pressure': return { detail: join([percent(e.usedPercent) && `${percent(e.usedPercent)} used`]) };
     case 'runner_offline': return { detail: join([text(e.status, 20) && `runner ${text(e.status, 20)}`]) };
     // What is wrong with the page, in this console's words; the detail is the collector's (a phrase from its list, a number, a host name).
-    case 'page_unreachable': case 'page_shape': return { detail: join((Array.isArray(e.problems) ? e.problems : []).slice(0, 8)
+    case 'page_unreachable': case 'page_shape': case 'page_challenged': return { detail: join((Array.isArray(e.problems) ? e.problems : []).slice(0, 8)
       .map((p) => (Object.hasOwn(PAGE_PROBLEMS, p?.code) ? [PAGE_PROBLEMS[p.code], text(p.detail, 120)].filter(Boolean).join(': ') : null))) };
+    case 'site_challenged': return { detail: join([Number.isSafeInteger(e.challenged) && Number.isSafeInteger(e.pages) ? `${e.challenged} of ${e.pages} pages answered with a Cloudflare challenge` : null, 'visitors may see them as ever; they are not being checked']) };
     case 'reporter_stale': case 'reporter_missing': case 'collector_stale': case 'aws_stale': case 'website_stale':
       return { detail: join([iso(e.lastObservationAt) ? `last observation ${iso(e.lastObservationAt).replace('T', ' ').slice(0, 16)}Z` : 'never observed', text(e.error, 200)]) };
     case 'discovery_failed': case 'aws_collection_failed': return { detail: join([text(e.error, 300)]) };
