@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -373,7 +374,11 @@ def read_in_child(asked, body):
         try:
             out, _ = child.communicate(body, timeout=JUDGE_SECONDS)
         except subprocess.TimeoutExpired:
-            child.kill()
+            # Not child.kill(): that reaps a child that has just exited, and its processor time with it.
+            try:
+                os.kill(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
             try:
                 _, _, usage = os.wait4(child.pid, 0)
                 used = usage.ru_utime + usage.ru_stime

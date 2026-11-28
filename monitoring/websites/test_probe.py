@@ -330,12 +330,16 @@ class PageCheckTests(unittest.TestCase):
             # had most of its allowance and did not finish is the page's doing, and is that page not read.
             real_cpu = p.JUDGE_CPU_SECONDS
             try:
-                p.JUDGE_SECONDS, p.JUDGE_CPU_SECONDS = 2, 2
+                p.JUDGE_SECONDS, p.JUDGE_CPU_SECONDS = 3, 1  # half a second of processor in three: any test machine
                 p.JUDGE = [sys.executable, '-c', 'while True: pass']
                 started = time.monotonic()
                 page, _ = self.check()
                 self.assertEqual(page['problems'], COULD_NOT_READ)
-                self.assertLess(time.monotonic() - started, 5)
+                self.assertLess(time.monotonic() - started, 6)
+                # One that had exited by then is still counted by what it used, not as nothing.
+                p.JUDGE_SECONDS = 2
+                p.JUDGE = [sys.executable, '-c', 'import subprocess, sys, time\nt = time.process_time()\nwhile time.process_time() - t < 0.8: pass\nsubprocess.Popen([sys.executable, "-c", "import time; time.sleep(6)"])']
+                self.assertEqual(self.check()[0]['problems'], COULD_NOT_READ)
             finally:
                 p.JUDGE_CPU_SECONDS = real_cpu
         finally:
