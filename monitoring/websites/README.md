@@ -82,9 +82,11 @@ A page is in order when all of this holds:
   of processor time and 128 MiB, two at a time, and the unit has
   `OOMPolicy=continue`. A page that overruns is "could not be read", and the
   others are read as usual; a homepage that overruns is timed all the same and
-  goes without its tag counts. A child that got no processor time in ten
-  seconds, or did not start, says nothing about a page: that run's page checks
-  fail as a whole rather than call every page of a busy host unreachable.
+  goes without its tag counts. A child still running after ten seconds is
+  judged by the processor time it got: three seconds or more, and the page is
+  what took the time; less, or a child that did not start, and the host was
+  too busy, which says nothing about a page. Then that run's page checks fail
+  as a whole rather than call every page of a busy host unreachable.
 - **The timings are written before the page checks start**, with the checks'
   last result. If the checks fail as a whole, or the run is stopped, that
   result goes stale and is filed as stale. The longest a run can take is 260

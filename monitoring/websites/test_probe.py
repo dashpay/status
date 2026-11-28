@@ -326,6 +326,18 @@ class PageCheckTests(unittest.TestCase):
                 with self.assertRaises(p.CollectorTrouble):
                     p.check_pages({}, pages=(DOWNLOAD,), fetch=serve(), now=T0)
                 self.assertLess(time.monotonic() - started, 6, command)
+            # A child still running when the wall clock runs out is judged by the processor time it got: one that
+            # had most of its allowance and did not finish is the page's doing, and is that page not read.
+            real_cpu = p.JUDGE_CPU_SECONDS
+            try:
+                p.JUDGE_SECONDS, p.JUDGE_CPU_SECONDS = 2, 2
+                p.JUDGE = [sys.executable, '-c', 'while True: pass']
+                started = time.monotonic()
+                page, _ = self.check()
+                self.assertEqual(page['problems'], COULD_NOT_READ)
+                self.assertLess(time.monotonic() - started, 5)
+            finally:
+                p.JUDGE_CPU_SECONDS = real_cpu
         finally:
             p.JUDGE, p.JUDGE_SECONDS = real
         # Two kinds of markup that cost Python's parser dearly, with the real limits. Time: 3.12 takes 8 s over 16 KiB

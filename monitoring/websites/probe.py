@@ -356,24 +356,42 @@ def judge_child(argument):
 def read_in_child(asked, body):
     """Have a child read a page's HTML. None when the page could not be read within the limits.
 
-    A child that did not start, or ran out of wall-clock time without having
-    used up its processor time, says nothing about the page: this host was too
-    busy, and that is CollectorTrouble. (A child that had the processor and
-    did not finish is stopped by its processor limit first, and is the page's.)
+    A child that had the processor and did not finish is stopped by its
+    processor limit, and that is the page's. One that is still running when the
+    wall clock runs out is judged by the processor time it got: half its
+    allowance or more, and the page is what took the time; less, and this host
+    was too busy to read anything, which says nothing about the page and is
+    CollectorTrouble. So is a child that did not start.
     """
     if len(body) > JUDGE_BYTES:
         return None
     with JUDGING:
         try:
-            child = subprocess.run(JUDGE + [json.dumps(asked)], input=body, capture_output=True, timeout=JUDGE_SECONDS)
-        except subprocess.TimeoutExpired:
-            raise CollectorTrouble('a page was not read in %d s' % JUDGE_SECONDS) from None
+            child = subprocess.Popen(JUDGE + [json.dumps(asked)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as e:
             raise CollectorTrouble('the reader did not start: %s' % type(e).__name__) from None
+        try:
+            out, _ = child.communicate(body, timeout=JUDGE_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            try:
+                _, _, usage = os.wait4(child.pid, 0)
+                used = usage.ru_utime + usage.ru_stime
+            except OSError:
+                used = 0.0
+            child.returncode = -9  # reaped above; nothing is left for Popen to wait for
+            for pipe in (child.stdin, child.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            if used >= JUDGE_CPU_SECONDS / 2:
+                return None
+            raise CollectorTrouble('a page was not read in %d s, with %.1f s of processor time' % (JUDGE_SECONDS, used)) from None
     if child.returncode:
         return None
     try:
-        said = json.loads(child.stdout)
+        said = json.loads(out)
     except ValueError:
         return None
     return said if isinstance(said, dict) else None
