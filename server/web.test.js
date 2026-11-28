@@ -420,7 +420,9 @@ test('the repair switch is administrator-only, CSRF-protected, off by default, a
     assert.equal(switched.status, 200);
     assert.deepEqual(Object.keys(stored(w)).sort(), ['clearSeq', 'dispatch', 'schemaVersion', 'seq', 'updatedAt', 'updatedBy']);
     assert.deepEqual([stored(w).seq, stored(w).dispatch, stored(w).clearSeq, stored(w).updatedBy], [1, 'on', 0, 'someone']);
-    assert.deepEqual((await switched.json()).control, stored(w));
+    const switchedBody = (await switched.json()).control;
+    assert.deepEqual({ schemaVersion: switchedBody.schemaVersion, seq: switchedBody.seq, dispatch: switchedBody.dispatch, clearSeq: switchedBody.clearSeq, updatedAt: switchedBody.updatedAt, updatedBy: switchedBody.updatedBy }, stored(w));
+    assert.equal(switchedBody.policy.defaults.network, 'observe');
     const view = await (await w.req('/api/remediation')).json();
     assert.deepEqual([await fixing(w), view.control.requested, view.control.changedBy], ['on', 'on', 'someone']);
     // The retired receiver's last acknowledgement, kept in a state by the
@@ -445,11 +447,29 @@ test('the repair switch is administrator-only, CSRF-protected, off by default, a
     assert.equal((await post(w, '/api/remediation/dispatch', { enabled: true }, csrf)).status, 200);
     assert.deepEqual([stored(w).seq, stored(w).dispatch, await fixing(w)], [1, 'on', 'on'], 'a damaged file starts again from zero');
     assert.equal((await post(w, '/api/remediation/clear', undefined, csrf)).status, 404, 'there is no queue to clear any more');
+    // Granular policy route: admin + CSRF only, updates control and keeps catalog out of public triage view.
+    const patch = (path, body, token) => w.req(path, { method: 'PATCH', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...(token ? { 'x-csrf-token': token } : {}) } });
+    assert.equal((await patch('/api/remediation/policy', { targets: { 'network:mainnet': 'repair' } })).status, 403, 'policy requires CSRF');
+    assert.equal((await patch('/api/remediation/policy', { targets: { 'bad:key': 'repair' } }, csrf)).status, 400);
+    const updated = await patch('/api/remediation/policy', { defaults: { devnet: 'mute' }, targets: { 'network:mainnet': 'repair', 'network:testnet': 'repair' } }, csrf);
+    assert.equal(updated.status, 200);
+    const upBody = await updated.json();
+    assert.equal(upBody.control.policy.targets['network:mainnet'], 'repair');
+    assert.equal(upBody.control.policy.defaults.devnet, 'mute');
+    const adminTriage = await (await w.req('/api/remediation/triage')).json();
+    assert.equal(adminTriage.control.policy.targets['network:testnet'], 'repair');
+    assert.ok(Array.isArray(adminTriage.catalog?.networks), 'admin view carries policy target catalog');
+    // Unauthenticated visitor sees no control policy or target catalog.
+    const pubTriage = await (await fetch(`${w.base}/api/remediation/triage`)).json();
+    assert.equal(pubTriage.public, true);
+    assert.equal(pubTriage.control, undefined);
+    assert.equal(pubTriage.catalog, undefined);
   } finally { w.close(); }
   const member = await start(42);
   try {
     const csrf = await member.login();
     assert.equal((await post(member, '/api/remediation/dispatch', { enabled: true }, csrf)).status, 403);
+    assert.equal((await member.req('/api/remediation/policy', { method: 'PATCH', body: JSON.stringify({ targets: { 'network:testnet': 'repair' } }), headers: { 'content-type': 'application/json', 'x-csrf-token': csrf } })).status, 403);
     assert.equal((await (await member.req('/api/remediation')).json()).control.changedBy, undefined);
   } finally { member.close(); }
 });

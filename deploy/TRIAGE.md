@@ -9,6 +9,7 @@ Monitoring (`server/incidents.js`, the `incidents` sidecar) keeps one issue per 
 | Known | Somebody filed it with a reason. It is being lived with. |
 | Expected | It follows from something known: a known entry covers it. |
 | Held | A recognised operation is in progress on its network or host. |
+| Muted | Muted by remediation policy. Kept visible on the page; opens no incident and wakes nobody. |
 | Review | Informational. Nothing to repair. |
 | New | None of the above. |
 
@@ -48,9 +49,17 @@ The token is 32 to 128 characters of `A-Z a-z 0-9 _ -` and must not begin with `
 | `PATCH /api/remediation/known/<id>` | worker, administrator | "This follows from that": `{ "incident": "<id>" }` or `{ "covers": [patterns] }` puts more under an entry as expected. `reason` and `standing` can be changed by an administrator, and by the worker on entries it filed. The entry keeps who filed it and records who changed it last. |
 | `DELETE /api/remediation/known/<id>` | administrator | Remove an entry. The worker can file a thing away and cannot bring one back. |
 
-`fixing` in the answer is the administrator's switch on the Remediation page. Off means the worker looks and announces and repairs nothing. The console does not enforce that: the worker reads it and keeps to it.
+`fixing` in the top-level answer is the administrator's master repair switch on the Remediation page (`on` or `off`), and each incident carries its own `fixing` (`on` or `off`) plus `policy` (`key`, `configured`, `effective`, `source`) resolved from `data/remediation-control.json`.
 
-The switch is the file `data/remediation-control.json` and nothing else: `POST /api/remediation/dispatch` with `{ "enabled": true | false }` (administrator session and CSRF token; an API token cannot use it) writes it, with who and when, and the next answer has the new `fixing`. A missing or damaged file is off. Until the repair receiver of the earlier pipeline was retired, the switch also had to be acknowledged by that receiver, and a file that was behind the receiver's last acknowledgement read as off. That check is gone: what the receiver last said is not consulted.
+Each target can be set to one of three modes (inheriting from its parent category or area default unless overridden):
+
+- **`mute`**: faults land in the `muted` pile — visible on the page, but no incident opens and nobody is woken or announced in Slack.
+- **`observe`**: faults open incidents, wake the worker, and are diagnosed read-only (`incident.fixing: "off"`).
+- **`repair`**: faults open incidents and allow repair (`incident.fixing: "on"`) when the master switch is also `on`. Flipping the master switch off pauses every `repair` target back to `observe` without losing per-target settings or unmuting muted targets.
+
+Targets cover individual networks (`network:<name>`, including `mainnet`, `testnet`, and each devnet, plus separate `network` and `devnet` defaults), CI (`ci:host`, `ci:host:<id>`, `ci:queue`, `ci:queue:<owner/repo>`, `ci:job`, `ci:job:<owner/repo>`), AWS (`aws:alarm`, `aws:alarm:<name>`, `aws:health`, `aws:idle`, `aws:monitor`), websites (`website:pages`, `website:<host>`, `website:monitor`), and release tasks (`maintenance:platform`, `maintenance:core`, `maintenance:tenderdash`).
+
+The switch and policy live in `data/remediation-control.json` and nothing else: `POST /api/remediation/dispatch` with `{ "enabled": true | false }` toggles the master switch, and `PATCH /api/remediation/policy` / `PUT /api/remediation/policy` update `defaults`, `targets` (pass `null` to clear an override back to inherit), and optionally `dispatch` (administrator session and CSRF token; an API token cannot use them). A missing or damaged file is off and observe-only.
 
 "Fixed" is the worker's claim. Only monitoring ends an incident.
 
@@ -60,6 +69,6 @@ All under the data directory, written by the web process only.
 
 | File | What |
 |---|---|
-| `remediation-control.json` | The switch: `seq` (a counter of changes), `dispatch` (`on` or `off`), `updatedAt`, `updatedBy`, and `clearSeq`, which is unused and kept so that the release before the receiver was retired can still read the file. |
+| `remediation-control.json` | The master switch and per-target policy: `seq` (a counter of changes), `dispatch` (`on` or `off`), `updatedAt`, `updatedBy`, optional `policy` (`defaults` and `targets`), and `clearSeq`, which is unused and kept so that the release before the receiver was retired can still read the file. |
 | `remediation-known.json` | The known entries. |
 | `remediation-triage.json` | Open incidents with the worker's reports, those ended in the last week, and which ones the worker has been woken for. |

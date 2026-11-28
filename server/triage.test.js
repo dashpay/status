@@ -693,3 +693,46 @@ test('over HTTP: an administrator files, the worker reports, and nobody else rea
     assert.equal((await fetch(`${base}/api/remediation/known`, json('POST', { reason: 'everything', match: [{ domain: 'ci', scope: '*', target: '*', code: '*', name: '*', severity: 'critical' }] }, worker))).status, 400);
   } finally { app.close(); server.close(); f.done(); }
 });
+
+test('remediation policy: mute hides faults without waking, per-incident fixing tracks master switch + scopes', async () => {
+  const f = fixture();
+  let t = T0;
+  const hooks = { seq: 0, fire() { this.seq += 1; return { seq: this.seq }; } };
+  let ctrl = { dispatch: 'on', policy: { defaults: { network: 'observe', devnet: 'mute', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe' }, targets: { 'network:mainnet': 'repair', 'network:testnet': 'observe', 'ci:host:ubuntu-server-2': 'repair' } } };
+  const triage = createTriage({ dataDir: f.dataDir, clock: () => t, hooks, settleMs: 0, control: () => ctrl, devnets: () => ['devnet-humid'], log: () => {} });
+  const issues = [
+    issue('network', 'mainnet', 'observer', 'host_health', 'critical'),
+    issue('network', 'testnet', 'hp-masternode-1', 'host_health', 'warning'),
+    issue('network', 'devnet-humid', 'validators-001', 'host_health', 'critical'),
+    issue('ci', 'ubuntu-server-2', 'runner-1', 'runner_offline', 'warning'),
+  ];
+  f.state(issues, t);
+  const v1 = triage.view({ full: true });
+  assert.equal(v1.fixing, 'on');
+  assert.equal(v1.counts.muted, 1);
+  assert.equal(v1.muted.length, 1);
+  assert.equal(v1.muted[0].title, 'devnet-humid');
+  assert.equal(v1.incidents.length, 3, 'muted devnet-humid opened no incident');
+  const byTitle = Object.fromEntries(v1.incidents.map((i) => [i.title, i]));
+  assert.equal(byTitle.mainnet.fixing, 'on');
+  assert.equal(byTitle.testnet.fixing, 'off');
+  assert.equal(byTitle['ubuntu-server-2'].fixing, 'on');
+  assert.equal(byTitle.mainnet.policy.key, 'network:mainnet');
+
+  // Muting testnet closes its open incident immediately as muted and moves its fault to muted.
+  t += 10_000;
+  ctrl = { ...ctrl, policy: { ...ctrl.policy, targets: { ...ctrl.policy.targets, 'network:testnet': 'mute' } } };
+  f.state(issues, t);
+  const v2 = triage.view({ full: true });
+  assert.equal(v2.counts.muted, 2);
+  assert.equal(v2.incidents.some((i) => i.title === 'testnet'), false);
+  assert.equal(v2.ended.find((e) => e.title === 'testnet')?.outcome, 'muted');
+
+  // Master switch off drops mainnet & ubuntu-server-2 to fixing=off while muted stays muted.
+  ctrl = { ...ctrl, dispatch: 'off' };
+  const v3 = triage.view({ full: true });
+  assert.equal(v3.fixing, 'off');
+  assert.equal(v3.incidents.every((i) => i.fixing === 'off'), true);
+  assert.equal(v3.counts.muted, 2);
+  f.done();
+});
