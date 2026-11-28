@@ -111,13 +111,50 @@ test('a page Cloudflare would not show to the collector was not checked: informa
   assert.deepEqual(open(s).map((i) => [i.code, i.revision]), [['page_challenged', 1]]);
   s = reconcile(s, derive(at(3), report(at(3), [page(at(3), '/forum/'), page(at(3), '/')])), at(3));
   assert.deepEqual(open(s), []);
-  // A page with an open fault that is then challenged: its fault neither ends nor grows, whatever counts the reading carries.
-  let f = reconcile(null, derive(at(0), report(at(0), [wrong(at(0), '/download/', [{ code: 'defaced', detail: 'hacked by' }])])), at(0));
-  for (const n of [1, 2, 3]) f = reconcile(f, derive(at(n), report(at(n), [challenged(at(n), '/download/', n, { failures: 2, unreachable: 2, since: iso(at(0)) })])), at(n));
-  assert.deepEqual(open(f).map((i) => [i.code, i.severity, i.revision]).sort(), [['page_challenged', 'info', 1], ['page_shape', 'critical', 1]]);
-  // "Under Attack" for the whole site: every page is not checked, and no page is called unreachable.
+  // A page with an open fault that is challenged once: its fault neither ends nor grows, whatever counts the reading carries.
+  const others = (n) => ['/', '/buy/', '/blog/'].map((p) => page(at(n), p));
+  let f = reconcile(null, derive(at(0), report(at(0), [wrong(at(0), '/download/', [{ code: 'defaced', detail: 'hacked by' }]), ...others(0)])), at(0));
+  f = reconcile(f, derive(at(1), report(at(1), [challenged(at(1), '/download/', 1, { failures: 2, unreachable: 2, since: iso(at(0)) }), ...others(1)])), at(1));
+  assert.deepEqual(open(f).map((i) => [i.code, i.severity, i.revision]), [['page_shape', 'critical', 1]]);
+  // Challenged again: it cannot be checked from here any more. The fault is closed as that, not as recovered, and
+  // does not come back for as long as the challenges last.
+  for (const n of [2, 3, 40]) f = reconcile(f, derive(at(n), report(at(n), [challenged(at(n), '/download/', n), ...others(n)])), at(n));
+  assert.deepEqual(open(f).map((i) => [i.code, i.severity]), [['page_challenged', 'info']]);
+  const closed = f.issues.find((i) => i.code === 'page_shape');
+  assert.deepEqual([closed.status, closed.resolutionEvidence], ['resolved', { reason: 'cannot_be_checked' }]);
+  assert.deepEqual([remediationView(f, { full: true, now: at(40) }).cases.find((c) => c.id === closed.id)].map((c) => [c.stage, c.reason]),
+    [['closed', 'The page can no longer be checked from the status host (Cloudflare challenges it); nothing says it recovered']]);
+  // The forum as it is: challenged all day, with a timeout now and then. Each timeout is a first reading (the
+  // collector starts the count again after two challenges), so no fault is ever filed; and an outage that was
+  // filed is closed two readings after the challenges are back.
+  let forum = null;
+  const filed = [];
+  const steps = [['timeout', 1], ...Array.from({ length: 30 }, (_, i) => ['challenge', i + 1]), ['timeout', 1], ['challenge', 1], ['challenge', 2], ['timeout', 1], ['timeout', 2], ['challenge', 1], ['challenge', 2], ['challenge', 3]];
+  steps.forEach(([kind, count], n) => {
+    const reading = kind === 'timeout' ? wrong(at(n), '/forum/', [{ code: 'unreachable', detail: 'Request timed out' }], { reachable: false, failures: count, unreachable: count }) : challenged(at(n), '/forum/', count);
+    forum = reconcile(forum, derive(at(n), report(at(n), [reading, ...others(n)])), at(n));
+    filed.push(open(forum).map((i) => i.code).sort().join('+') || '-');
+  });
+  assert.deepEqual(filed.slice(0, 2), ['-', '-']);
+  assert.ok(filed.slice(2, 31).every((x) => x === 'page_challenged'));
+  // One timeout ends the information (it was let through, in a way); two challenges bring it back.
+  assert.deepEqual(filed.slice(31), ['-', '-', 'page_challenged', '-', 'page_unreachable', 'page_unreachable', 'page_challenged', 'page_challenged']);
+  // One page of a site challenged is information. Most of its pages at once ("Under Attack" for the whole site)
+  // is monitoring gone blind there: one warning for the site, in its incident, and no page is called unreachable.
+  const some = [challenged(at(1), '/forum/', 2), ...others(1)];
+  assert.deepEqual(website(derive(at(1), report(at(1), some))).map((i) => i.code), ['page_challenged']);
+  const half = [challenged(at(1), '/forum/', 2), challenged(at(1), '/buy/', 2), page(at(1), '/'), page(at(1), '/blog/')];
+  assert.deepEqual(website(derive(at(1), report(at(1), half))).map((i) => i.code), ['page_challenged', 'page_challenged']);
   const all = ['/', '/download/', '/blog/'].map((p) => challenged(at(1), p, 2));
-  assert.deepEqual(website(derive(at(1), report(at(1), all))).map((i) => [i.code, i.severity]), Array(3).fill(['page_challenged', 'info']));
+  let blind = reconcile(null, derive(at(1), report(at(1), all)), at(1));
+  assert.deepEqual(open(blind).map((i) => [i.code, i.severity, i.target]), [...['/', '/download/', '/blog/'].map((p) => ['page_challenged', 'info', p]), ['site_challenged', 'warning', 'pages']]);
+  const site = open(blind).find((i) => i.code === 'site_challenged');
+  assert.deepEqual([groupOf(site).key, sort(open(blind), []).filter((x) => x.pile === 'new').map((x) => x.issue.code)], [['website', 'dash.org'], ['site_challenged']]);
+  assert.equal(describe(site).detail, '3 of 3 pages answered with a Cloudflare challenge · visitors may see them as ever; they are not being checked');
+  // A first challenged reading of every page is not that yet; and it ends when most pages are read again.
+  assert.deepEqual(website(derive(at(1), report(at(1), ['/', '/download/', '/blog/'].map((p) => challenged(at(1), p, 1))))), []);
+  blind = reconcile(blind, derive(at(2), report(at(2), [challenged(at(2), '/', 3), page(at(2), '/download/'), page(at(2), '/blog/')])), at(2));
+  assert.deepEqual(open(blind).map((i) => i.code), ['page_challenged']);
   // Only a reading that is nothing but a challenge is one: said together with anything else, or of a page that answered, it is an ordinary failed reading.
   const mixed = pageChecks(report(T0, [challenged(T0, '/a/', 2, { problems: [{ code: 'challenged' }, { code: 'defaced', detail: 'hacked by' }] }), challenged(T0, '/b/', 2, { reachable: true }), challenged(T0, '/c/', 2, { challenged: 'yes' }), challenged(T0, '/d/', 2, { problems: [] })]));
   assert.deepEqual(mixed.pages.map((p) => [p.path, p.challenged, p.challengedReadings, p.ok]), [['/a/', false, 0, false], ['/b/', false, 0, false], ['/c/', false, 0, false], ['/d/', false, 0, false]]);

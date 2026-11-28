@@ -201,7 +201,8 @@ still is the page it should be, and if not, what is wrong: `shape` in
 | `page_unreachable` | critical | The page did not answer, answered with an HTTP error, or could not be read within the collector's limits, on two readings in a row. |
 | `page_shape` | warning; critical with a defacement marker or a download link that points somewhere else | The page answers and is not what it should be (another address, title or text, almost no text, most of its text changed at once), and was not in order on the reading before either. |
 | `website_stale` | warning | The collector's page checks are older than 15 minutes (three collections), dated ahead of the clock, or were never made. |
-| `page_challenged` | info | Cloudflare answered the collector with a challenge instead of the page, on two readings in a row: the page cannot be checked from the status host. Review only: triage opens no incident for it and wakes nobody. Such a reading files and ends no other fault of the page. It ends when a reading is let through. |
+| `page_challenged` | info | Cloudflare answered the collector with a challenge instead of the page, on two readings in a row: the page cannot be checked from the status host. Review only: triage opens no incident for it and wakes nobody. A challenged reading files no other fault of the page. From the second in a row the page's open `page_unreachable` and `page_shape` end as `cannot_be_checked`, a closure and not a recovery: nothing would ever say they recovered. It ends when a reading is let through. |
+| `site_challenged` | warning | More than half of a site's pages are in that state at once ("Under Attack" mode at Cloudflare): monitoring is blind there. One fault for the site, in the site's incident. |
 
 One failed reading files nothing (`PAGE_FAILURES`). The collector keeps two
 counts: readings in a row not in order, and the last of those in a row with no

@@ -218,17 +218,28 @@ class PageCheckTests(unittest.TestCase):
         # Let through again: in order, and the count is gone.
         page, keep = self.check(previous=keep, now=T0 + 600)
         self.assertEqual((page['ok'], 'challenged' in page, 'challenged' in keep), (True, False, False))
-        # A page that was wrong, then challenged twice, then wrong again: its row is as it was, and goes on.
+        # A page that was wrong, challenged once, then wrong again: its row is as it was, and goes on.
         wrong, keep = html_page(body='DashPay only'), None
         for n in (0, 1):
             page, keep = self.check(previous=keep, now=T0 + n * 300, body=wrong)
-        baseline = dict(keep)
-        for n in (2, 3):
-            page, keep = p.check_page('dash.org', DOWNLOAD, keep, challenge, T0 + n * 300)
-            self.assertEqual((page['failures'], page['unreachable'], page['challengedReadings']), (2, 0, n - 1))
-            self.assertEqual({k: keep[k] for k in ('failures', 'since', 'unreachable')}, {k: baseline[k] for k in ('failures', 'since', 'unreachable')})
-        page, keep = self.check(previous=keep, now=T0 + 1200, body=wrong)
-        self.assertEqual((page['failures'], page['unreachable'], 'challenged' in page), (3, 0, False))
+        page, keep = p.check_page('dash.org', DOWNLOAD, keep, challenge, T0 + 600)
+        self.assertEqual((page['failures'], page['unreachable'], page['challengedReadings'], p.seconds_since(page['since'], T0)), (2, 0, 1, 0))
+        page, after_one = self.check(previous=keep, now=T0 + 900, body=wrong)
+        self.assertEqual((page['failures'], page['unreachable'], 'challenged' in page, p.seconds_since(page['since'], T0)), (3, 0, False, 0))
+        # Challenged a second time in a row: the row is over. A timeout before a day of challenges and one after it
+        # are each a first reading, and so is a wrong answer after them.
+        page, keep = p.check_page('dash.org', DOWNLOAD, keep, challenge, T0 + 900)
+        self.assertEqual((page['challengedReadings'], [k for k in ('failures', 'unreachable', 'since') if k in page or k in keep]), (2, []))
+        keep = None
+        for n, fetch in enumerate([refuse] + [challenge] * 288 + [refuse] + [challenge] * 2 + [serve(body=wrong)]):
+            page, keep = p.check_page('dash.org', DOWNLOAD, keep, fetch, T0 + n * 300)
+            if not page.get('challenged'):
+                self.assertEqual((page['failures'], page['unreachable']), (1, 0 if page['reachable'] else 1), n)
+        # One challenge between two timeouts does not hide that the page did not answer twice.
+        keep = None
+        for n, fetch in enumerate([refuse, challenge, refuse]):
+            page, keep = p.check_page('dash.org', DOWNLOAD, keep, fetch, T0 + n * 300)
+        self.assertEqual((page['failures'], page['unreachable']), (2, 2))
         # A 403 without Cloudflare's word for it is an error answer; the word on a page that answered changes nothing.
         page, _ = p.check_page('dash.org', DOWNLOAD, None, lambda url, _: (response(403), {'content-type': 'text/html'}, b'no'), T0)
         self.assertEqual((codes(page), 'challenged' in page), (['status'], False))

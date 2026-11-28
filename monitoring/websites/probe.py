@@ -483,11 +483,15 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
     # `unreachable`, the last of those in a row on which it did not answer. A
     # page that was wrong and now times out once is not in order for the nth
     # time and unreachable for the first.
-    # A reading that was not allowed to see the page counts neither way: the counts
-    # stay as they were, and such readings in a row are counted on their own.
+    # A reading that was not allowed to see the page counts neither way, and such
+    # readings in a row are counted on their own. One of them between two failed
+    # readings does not break their row: the counts stay as they were. From the
+    # second in a row the page is one that cannot be checked from here, and the
+    # row is over: a timeout today and one next week are not two in a row.
     if page.get('challenged'):
-        keep.update({k: previous[k] for k in ('failures', 'since', 'unreachable') if k in previous})
         keep['challenged'] = previous.get('challenged', 0) + 1
+        if keep['challenged'] < 2:
+            keep.update({k: previous[k] for k in ('failures', 'since', 'unreachable') if k in previous})
         page.update(challengedReadings=keep['challenged'], **{k: keep[k] for k in ('failures', 'since', 'unreachable') if k in keep})
     elif not page['ok']:
         keep.update(failures=previous.get('failures', 0) + 1, since=previous.get('since', at),
