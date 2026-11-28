@@ -54,15 +54,23 @@ export const PAGE_PROBLEMS = {
 };
 const MAX_PAGES = 64, MAX_PROBLEMS = 12;
 const pagePath = (v) => typeof v === 'string' && /^\/[A-Za-z0-9/_.~%-]{0,200}$/.test(v) ? v : null;
-const plain = (v, max) => typeof v === 'string' ? [...v].filter((ch) => ch.charCodeAt(0) >= 32 && ch.charCodeAt(0) !== 127).join('').slice(0, max) : null;
+// The detail of a problem has the form the collector gives that problem, or it
+// is dropped: a count, a status, one of the collector's own sentences, a phrase
+// from its list. A code not named here has no detail.
+const PHRASE = /^[\p{L}\p{N} ,.'&!?|:()-]{1,80}$/u;
+const DETAIL = { unreachable: /^[A-Za-z0-9 ().,-]{1,80}$/, status: /^HTTP \d{3}$/, moved: /^(?:the homepage|another page)$/, short: /^\d{1,7} characters$/,
+  title: PHRASE, phrase: PHRASE, defaced: /^[a-z0-9 ]{1,20}$/, download_link: /^\d{1,4} of \d{1,4} download links$/, changed: /^similarity [01]\.\d\d$/ };
 function pageCheck(p) {
   const name = hostname(p?.site), path = pagePath(p?.path), at = timestamp(p?.at);
   if (!name || !path || !at || typeof p.ok !== 'boolean') return null;
   const problems = (Array.isArray(p.problems) ? p.problems : []).filter((x) => Object.hasOwn(PAGE_PROBLEMS, x?.code)).slice(0, MAX_PROBLEMS)
-    .map((x) => ({ code: x.code, ...(plain(x.detail, 120) ? { detail: plain(x.detail, 120) } : {}) }));
+    .map((x) => ({ code: x.code, ...(typeof x.detail === 'string' && DETAIL[x.code]?.test(x.detail) ? { detail: x.detail } : {}) }));
   // A page with nothing wrong is in order; one that says it is not, and names nothing we know, is still not.
-  return { site: name, path, at, ok: p.ok === true && !problems.length, reachable: p.reachable === true, status: integer(p.status),
-    similarity: finite(p.similarity) !== null && p.similarity <= 1 ? p.similarity : null, failures: integer(p.failures) ?? 0, since: timestamp(p.since), problems };
+  const ok = p.ok === true && !problems.length;
+  return { site: name, path, at, ok, reachable: p.reachable === true, status: integer(p.status),
+    similarity: finite(p.similarity) !== null && p.similarity <= 1 ? p.similarity : null, failures: integer(p.failures) ?? 0, since: timestamp(p.since),
+    // In order because a change of most of its text was taken as it is after a day, said on that one reading.
+    accepted: ok && p.accepted === true, problems };
 }
 // For monitoring and administrators: every page with what is wrong and the
 // collector's own detail (a phrase from its list, a number, a host name).

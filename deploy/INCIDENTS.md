@@ -191,18 +191,28 @@ still is the page it should be, and if not, what is wrong: `shape` in
 
 | Code | Severity | When |
 | --- | --- | --- |
-| `page_unreachable` | critical | The page did not answer, or answered with an HTTP error, on two readings in a row. |
+| `page_unreachable` | critical | The page did not answer, answered with an HTTP error, or could not be read within the collector's limits, on two readings in a row. |
 | `page_shape` | warning; critical with a defacement marker or a download link that points somewhere else | The page answered and is not what it should be (another address, title or text, almost no text, most of its text changed at once), on two readings in a row. |
 | `website_stale` | warning | The collector's page checks are older than 15 minutes (three collections), or dated ahead of the clock. |
 
 One failed reading files nothing: a fault is filed from the second in a row
-(`PAGE_FAILURES`), counted by the collector. A page fault ends on a later
-reading of that page that is in order (`page_unreachable`: that answered), and
-as `target_removed` when the page is taken off the collector's list. What is
-wrong is in the evidence as codes with the collector's detail, which is never
-text of the page. The report is read through an allowlist
-(`pageChecks` in `server/websites.js`). A console whose collector writes no
-page checks has no website issues at all, stale or otherwise.
+(`PAGE_FAILURES`), counted by the collector, unreachable readings and wrong
+ones each on their own. So a page with an open `page_shape` that times out
+once gets no `page_unreachable`, and its case is neither ended nor revised.
+
+A page fault ends on a later reading of that page that is in order
+(`page_unreachable`: that answered). Two endings are closures, not recoveries:
+`accepted_change`, when a page that changed most of its text at once has stayed
+that way for a day and the collector takes it as it is; and `target_removed`,
+when the page is taken off the collector's list, or when the collector writes
+no page checks at all any more (an earlier collector put back), ten minutes
+after that was first seen.
+
+What is wrong is in the evidence as codes with the collector's detail, which
+is never text of the page nor an address it links or leads to. The report is
+read through an allowlist (`pageChecks` in `server/websites.js`), and a detail
+that does not have the form of its code is dropped. A console whose collector
+writes no page checks has no website issues at all, stale or otherwise.
 
 ## Upstream release compatibility tasks
 
@@ -254,7 +264,7 @@ Not covered: images with no GitHub release (nightlies, forks, patched tags).
 | Networks | Fresh collector/discovery, per-host evaluated faults, endpoints, Core/Platform/DAPI/service checks | Existing inventory scope; mainnet remains a limited observer, not fleet ownership. No production payment/transaction sent as a synthetic check. |
 | CI | Every registered reporter including never-seen hosts, measured freshness, disk/memory, unavailable runners, failed jobs and stale/long queue | Only registered reporters/known repositories; failed tests are not necessarily infrastructure faults. No human-idleness inference from runner-idle alone. |
 | AWS | Inventory freshness/errors, EC2 system/instance checks and scheduled events, existing CloudWatch alarms, review-only unattached resources | Existing alarms only, not automatic alarm provisioning. No target-group health, AWS Health API, S3/application SLO checks or cost-anomaly/budget detector yet. Empty alarm sets are not proof of service health. |
-| Websites | Ten pages of dash.org every five minutes from the status host: reachable, at their own address, with their title and text, no defacement marker, download links where they should be, no sudden change of most of the text | One vantage point, HTML only: no scripts run, no images or styles are fetched, and what a visitor's browser renders is not looked at. dash.dev is timed on the Websites page and not checked. A change of less than 40% of a page's words that keeps its title and phrases is not noticed. |
+| Websites | Ten pages of dash.org every five minutes from the status host: reachable, at their own address, with their title and text, no defacement marker, download links where they should be, no sudden change of most of the text | One vantage point, HTML only: no scripts run, no images or styles are fetched, and what a visitor's browser renders is not looked at. dash.dev is timed on the Websites page and not checked. Not noticed: a change that keeps a page's title, phrases and most of its words; a page that is wrong on every other reading; a download behind a link with no file extension. |
 | Pipeline | Freshness of the sidecar's state: `stale` in every answer, HTTP 503 from `GET /api/issues`, the container health check. Triage moves nothing on a stale state. | Nothing outside the status host notices that the host, or the sidecar, has stopped. |
 
 `dash-network-go`'s artifact resolution proves architecture/digest availability,

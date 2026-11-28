@@ -34,38 +34,59 @@ The same run then reads a list of pages of **dash.org** (`SHAPE_PAGES` in
 `probe.py`: the homepage, downloads, DashPay, buy, masternodes, developers,
 Evolution, community, blog and the forum) and says for each whether it still is
 the page it should be. dash.dev is not checked. One request per page and run,
-after the timing probes so that they are not in the measurements.
+and up to two more where the site redirects, after the timing probes so that
+they are not in the measurements.
 
 A page is in order when all of this holds:
 
 | Check | Reported as |
 |---|---|
-| It answers, with HTTP 2xx, inside the site | `unreachable`, `status` |
+| It answers, with HTTP 2xx, inside the site, with HTML of at most 1 MiB that can be read within ten seconds | `unreachable`, `status` |
 | The answer is HTML | `not_html` |
 | It ends at its own address. dash.org answers a page that does not exist with a redirect to the homepage, so HTTP 200 alone proves nothing | `moved` |
 | At least 1,000 characters of visible text | `short` |
 | Its title and a phrase or two of its own text are there (not the menu, which every page carries) | `title`, `phrase` |
-| No defacement marker (`hacked by`, `defaced`, `pwned`, `h4ck…`). Not searched on the forum, where visitors write the text | `defaced` |
-| Downloads page only: every link to an installer or archive is plain HTTPS below `github.com/dashpay/`, and there is at least one | `download_link`, `no_downloads` |
-| Its words are at least 60% those of its last good reading. Two different pages of the site share up to 50% | `changed` |
+| No defacement marker (`hacked by`, `defaced`, `pwned`, `h4ck…`). Not searched on the forum and the blog, whose pages are headlines: a post about an exchange "hacked by" someone is news | `defaced` |
+| Downloads page only: every link to an installer or archive is a release file of ours on GitHub (plain HTTPS, `github.com/dashpay/<repository>/releases/download/…`, no step back up the path), and there is at least one | `download_link`, `no_downloads` |
+| Its words are alike enough to those of its last good reading: the words both have, over the words either has, at least 0.6. Two different pages of the site score up to 0.5 | `changed` |
 
 - **The baseline moves by itself.** Every reading that is in order becomes what
-  the next one is compared with, so edits never add up to a change. A page that
-  changed by more than 40% at once is reported for 24 hours and then taken as
-  it is, unless something else is wrong with it too. Nobody resets anything.
-- **Nothing the page says is reported.** A problem is a code from the list
-  above with a detail in our words: the phrase that is missing, a number, the
-  host a download link points to. A defaced page cannot put its text in front
-  of whoever reads the fault, person or agent.
-- **One failed reading is not a fault.** The collector counts failures in a
-  row (`failures`, `since`); monitoring files a fault from the second, and
-  triage counts it three minutes later (`deploy/INCIDENTS.md`, `deploy/TRIAGE.md`).
-  So a page that is wrong is somebody's news within about a quarter of an hour,
-  and a single timeout is nobody's.
+  the next one is compared with, so edits never add up to a change. Below 0.6
+  is, for example, a quarter of the words replaced by others at once, or four
+  in ten removed. Such a page is reported for 24 hours and then taken as it is,
+  unless something else is wrong with it too; the fault then ends as "taken as
+  it is", not as recovered. A last good reading older than seven days is not
+  compared with. Nobody resets anything.
+- **Nothing the page says is reported, and nothing it links or leads to.** A
+  problem is a code from the list above with a detail in our words: the phrase
+  from our list that is missing, a count ("2 of 10 download links"), "the
+  homepage" or "another page" for where it leads. No host name, no address, no
+  text of the page. A defaced page cannot put words in front of whoever reads
+  the fault, person or agent. The console drops a detail that does not have
+  the form of its code.
+- **One failed reading is not a fault.** The collector counts failed readings
+  in a row (`failures`, `since`), unreachable ones and wrong ones each on their
+  own: one timeout on a page that has been wrong for an hour is one unreachable
+  reading. Monitoring files a fault from the second, and triage counts it three
+  minutes later (`deploy/INCIDENTS.md`, `deploy/TRIAGE.md`). So a page that is
+  wrong is somebody's news within about a quarter of an hour, and a single
+  timeout is nobody's.
+- **A page cannot stop the collector.** Each page's HTML is read in a child
+  process with eight seconds of processor time and 192 MiB (Python's HTML
+  parser takes minutes over a few kilobytes of a certain broken markup). A page
+  that overruns is "could not be read", and the others are read as usual. The
+  timings are written before the page checks start, with the checks' last
+  result; if the checks fail as a whole, that result goes stale and is filed as
+  stale. The longest a run can take is 230 seconds of the unit's 280.
 - The latest result of each page is `shape` in `report.json`. The baselines and
   counters are in `shape-state.json` beside it (mode 0600: word lists of public
-  pages, read by the collector only). Deleting that file starts every baseline
-  again from the next good reading.
+  pages; nothing serves it). Deleting that file starts every baseline again
+  from the next good reading.
+- **Not noticed:** a page that is wrong on every other reading and in order in
+  between (never two in a row); a download offered through a link that does not
+  end in a file extension; a defacement that keeps the title, the phrases and
+  most of the words and uses none of the marker words; anything a browser would
+  only show after running the page's scripts.
 - `/api/websites` gives everyone the pages, whether each is in order and the
   codes; the details are in the fault, for administrators.
 - **When a page's text is changed on purpose** and a phrase is gone, the fault
@@ -88,6 +109,8 @@ mount; no cloud credentials or additional container privileges are needed.
    report are always of one revision. Create `/srv/dash-status/data/websites`, owner `ubuntu:ubuntu`, explicitly chmod 0755 (do not rely on umask).
 2. Install the service/timer files in `/etc/systemd/system/`, verify them, then
    `systemctl daemon-reload` and `systemctl start dash-status-websites.service`.
+   They are copies: `probe.py` follows the checkout, the unit files do not, so
+   install them again when a deploy changes them.
 3. Verify successful real reports and the public API, then enable/start the timer.
 4. Check `systemctl status dash-status-websites.timer` and subsequent sample times.
    The report retains no raw HTML, cookies, credentials or server IP addresses.

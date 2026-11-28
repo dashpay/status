@@ -446,8 +446,9 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
       for (const p of pages.pages) {
         const pk = `website:page:${p.site}${p.path}`, valid = source(pk, p.at, true, WEBSITE_MAX_AGE_MS);
         check('website', p.site, p.path, 'page_unreachable', pk, valid && p.reachable);
-        check('website', p.site, p.path, 'page_shape', pk, valid && p.ok);
-        // One failed reading is not a fault: the collector counts them in a row.
+        check('website', p.site, p.path, 'page_shape', pk, valid && p.ok, [], p.accepted ? { resolutionEvidence: { reason: 'accepted_change' } } : {});
+        // One failed reading is not a fault: the collector counts them in a row,
+        // unreachable readings and wrong ones each on their own.
         if (!valid || p.ok || p.failures < PAGE_FAILURES) continue;
         const grave = !p.reachable || p.problems.some((x) => GRAVE_PAGE_PROBLEMS.includes(x.code));
         add('website', p.site, p.path, p.reachable ? 'page_shape' : 'page_unreachable', grave ? 'critical' : 'warning', pk,
@@ -455,7 +456,7 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
       }
     }
   }
-  return { issues, sources, checks, samples, suppressions, inventories, queue, passed, ignored, jobEndings,
+  return { issues, sources, checks, samples, suppressions, inventories, queue, passed, ignored, jobEndings, pageChecks: !!pages,
     networks: list(settings.networks).map((n) => n.name), reporters: Array.isArray(ci?.reporters) ? list(ci.reporters).map((r) => r.id) : null,
     excludedCiHosts: (Array.isArray(settings.remediation?.excludedCiHosts) ? settings.remediation.excludedCiHosts : []).filter((id) => typeof id === 'string') };
 }
@@ -541,6 +542,9 @@ export function reconcile(previous, derived, now = Date.now()) {
     if (issue.domain === 'network' && Array.isArray(derived.networks)) {
       if (!derived.networks.includes(issue.scope)) return { reason: 'network_removed', at: iso(now) };
     } else if (issue.domain === 'ci' && REPORTER.includes(issue.code) && Array.isArray(derived.reporters) && !derived.reporters.includes(issue.scope)) return { reason: 'target_removed', at: iso(now) };
+    // The collector writes no page checks any more (an earlier collector was put
+    // back): nothing will ever say the page is in order, or that it left the list.
+    else if (issue.domain === 'website' && derived.pageChecks === false) return { reason: 'target_removed', at: iso(now) };
     if (check || !Object.hasOwn(GONE, issue.code)) return null;
     const taken = derived.inventories?.[GONE[issue.code](issue)];
     return { reason: 'target_removed', at: text(taken) && Number.isFinite(Date.parse(taken)) ? taken : null };

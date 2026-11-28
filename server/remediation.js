@@ -32,7 +32,8 @@ const RECOVERED = { left_queue: 'The job left the queue: it started, finished or
 // Why a case ended although nothing recovered. Never shown as a recovery.
 const ENDED = { network_removed: 'The network no longer exists', target_removed: 'The host, endpoint or resource no longer exists',
   expired: 'Closed by age; no recovery was observed', ignored_job: 'This job is a policy check; its failure is not a CI fault',
-  superseded: 'Superseded by a newer release in the same line' };
+  superseded: 'Superseded by a newer release in the same line',
+  accepted_change: 'The page changed most of its text at once and stayed that way for a day; it is taken as it is now' };
 // Recovered and closed cases stay listed this long, newest first, up to a limit:
 // the list is for reading, and the first cycle of a new rule can end thousands.
 export const HISTORY_MS = 24 * 3600_000;
