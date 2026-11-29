@@ -273,7 +273,7 @@ function PolicyControls({ data, reload }) {
         <div className="label pb-1.5">CI</div>
         <ModeRow testKey="default:ci" label="CI default" sub="Fallback for hosts, queues and jobs"
           value={defaults.ci} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('ci', m)} />
-        <ModeRow testKey="ci:host" label="CI runner hosts (all)" sub="Disk, memory, offline runners, stale reporter"
+        <ModeRow testKey="ci:host" label="CI runner hosts (all)" sub="Disk, memory, offline runners, stale reporter · set to Observe or Mute, a job that fails on one of these hosts is looked at only"
           value={val('ci:host')} inherited={defaults.ci} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('ci:host', m)} />
         {catalog.ciHosts.map((h) => <ModeRow key={h.id} testKey={`ci:host:${h.id}`} label={`↳ ${h.label}`} sub={`ci:host:${h.id}`}
           value={val(`ci:host:${h.id}`)} inherited={eff('ci:host', defaults.ci)} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`ci:host:${h.id}`, m)} />)}
