@@ -133,12 +133,20 @@ export function hasCustomPolicy(policy) {
 
 // What the release before this one may read as its switch. It repairs every
 // incident when it reads "on", so it reads "on" only when the policy allows
-// every target repair: each default, each override, and mainnet by name
-// (mainnet never inherits repair). Anything else, "off".
-export function legacyDispatch(control) {
+// every target repair: each default, each override, and every mainnet network
+// by its own name (none of them inherits repair): `mainnet`, and whatever
+// else `mainnets` names as of this write. Anything else, "off".
+export function legacyDispatch(control, mainnets = []) {
   const p = control.policy || defaultPolicy();
-  const everything = DEFAULT_KEYS.every((k) => p.defaults?.[k] === 'repair') && Object.values(p.targets || {}).every((v) => v === 'repair') && p.targets?.['network:mainnet'] === 'repair';
+  const everything = DEFAULT_KEYS.every((k) => p.defaults?.[k] === 'repair') && Object.values(p.targets || {}).every((v) => v === 'repair')
+    && [...new Set(['mainnet', ...mainnets])].every((name) => p.targets?.[`network:${name}`] === 'repair');
   return control.dispatch === 'on' && everything ? 'on' : 'off';
+}
+
+// The switch is not put on over a policy with entries that cannot be read:
+// the write would drop them, and one of them may be the entry that said no.
+function refuseOnOverDamage(c, dispatch) {
+  if (dispatch === 'on' && c.damaged?.length) throw new Error(`the policy file has entries that cannot be read (${c.damaged.join(', ')}); save the policy first, then switch repair on`);
 }
 
 function emptyControl() {
@@ -163,8 +171,8 @@ export function loadControl(dataDir) {
   };
 }
 
-function persist(dataDir, next) {
-  const legacy = legacyDispatch(next);
+function persist(dataDir, next, mainnets) {
+  const legacy = legacyDispatch(next, mainnets);
   const doc = {
     schemaVersion: 1, seq: next.seq, dispatch: legacy, clearSeq: next.clearSeq,
     updatedAt: next.updatedAt, updatedBy: next.updatedBy,
@@ -176,18 +184,20 @@ function persist(dataDir, next) {
   return { ...loadControl(dataDir), ...(next.damaged?.length ? { dropped: next.damaged } : {}) };
 }
 
-export function setDispatch(dataDir, enabled, actor, now = Date.now()) {
+// `mainnets` (here and in updatePolicy): the networks of chain type mainnet,
+// for what the release before may read (legacyDispatch).
+export function setDispatch(dataDir, enabled, actor, now = Date.now(), { mainnets = [] } = {}) {
   if (typeof enabled !== 'boolean') throw new Error('enabled must be true or false');
   const c = loadControl(dataDir);
-  if (enabled && c.damaged?.length) throw new Error(`the policy file has entries that cannot be read (${c.damaged.join(', ')}); save the policy first, then switch repair on`);
-  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch: enabled ? 'on' : 'off', updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39) });
+  refuseOnOverDamage(c, enabled ? 'on' : 'off');
+  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch: enabled ? 'on' : 'off', updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39) }, mainnets);
 }
 
 // Update the remediation policy: a partial merge, or with `replace` (the PUT
 // route) the whole policy. Setting a target to `null` clears its override so it
 // inherits from its parent again. `replace` is the route's to say, never the
 // request's: a field of that name in the body is refused like any unknown one.
-export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace = false } = {}) {
+export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace = false, mainnets = [] } = {}) {
   if (!object(patch)) throw new Error('a JSON object is needed');
   const unknown = Object.keys(patch).find((k) => !['enabled', 'dispatch', 'defaults', 'targets'].includes(k));
   if (unknown) throw new Error(`unknown field ${JSON.stringify(unknown).slice(0, 40)}`);
@@ -198,6 +208,9 @@ export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace 
   if (patch.enabled !== undefined && patch.dispatch !== undefined && (patch.enabled ? 'on' : 'off') !== patch.dispatch) throw new Error('enabled and dispatch say different things');
   if (patch.enabled !== undefined) dispatch = patch.enabled ? 'on' : 'off';
   else if (patch.dispatch !== undefined) dispatch = patch.dispatch;
+  // The same refusal as the switch's own route: this write would drop the
+  // entries that cannot be read and put repair on in one step.
+  refuseOnOverDamage(c, dispatch);
   const nextDefaults = replace ? { ...defaultPolicy().defaults } : { ...c.policy.defaults };
   if (patch.defaults !== undefined) {
     if (!object(patch.defaults)) throw new Error('defaults must be an object');
@@ -218,7 +231,7 @@ export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace 
     }
   }
   const policy = validPolicy({ defaults: nextDefaults, targets: nextTargets });
-  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch, policy, updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39) });
+  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch, policy, updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39) }, mainnets);
 }
 
 // The specificity chain for one monitoring issue, ordered from most specific
@@ -253,7 +266,12 @@ export function policyChainFor(issue, { devnets = [], mainnets = [] } = {}) {
     if (code === 'queue_stale') return { key: 'ci:queue', chain: [t('ci:queue'), d('ci')] };
     if (code === 'job_failed') {
       const key = repo ? `ci:job:${repo}` : 'ci:job';
-      return { key, chain: [...(repo ? [t(`ci:job:${repo}`)] : []), t('ci:job'), d('ci')], limits: host };
+      // A job that ran on one of our hosts (not on GitHub's) is also held to
+      // what was set for that host: by name as it is, and by the row for all
+      // hosts at Observe at the strictest (that row is about faults of hosts,
+      // and muting those does not mute what fails on them).
+      const ran = scope && scope !== 'github' ? [[...(hostKey ? [t(hostKey)] : []), { ...t('ci:host'), atStrictest: 'observe' }]] : [];
+      return { key, chain: [...(repo ? [t(`ci:job:${repo}`)] : []), t('ci:job'), d('ci')], limits: ran };
     }
     if (CI_HOST_CODES.includes(code)) return { key: hostKey || 'ci:host', chain: [...(hostKey ? [t(hostKey)] : []), t('ci:host'), d('ci')] };
     return { key: 'ci', chain: [d('ci')], limits: host };
@@ -288,7 +306,10 @@ export function resolveIssuePolicy(control, issue, opts = {}) {
   const { key, chain, limits = [], inherits = true } = policyChainFor(issue, opts);
   const first = (steps) => {
     for (const step of steps) {
-      if (step.kind === 'target' && Object.hasOwn(policy.targets || {}, step.key)) return { configured: policy.targets[step.key], source: step.key };
+      if (step.kind === 'target' && Object.hasOwn(policy.targets || {}, step.key)) {
+        const set = policy.targets[step.key];
+        return { configured: step.atStrictest && STRICT[set] < STRICT[step.atStrictest] ? step.atStrictest : set, source: step.key };
+      }
       if (step.kind === 'default' && Object.hasOwn(policy.defaults || {}, step.key)) return { configured: policy.defaults[step.key], source: `default:${step.key}` };
     }
     return null;

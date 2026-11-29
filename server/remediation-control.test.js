@@ -228,3 +228,59 @@ test('a policy edited by hand with one bad entry: no repair, the valid entries s
   assert.deepEqual(savedAgain.policy.targets, { 'network:mainnet': 'mute', 'network:devnet-x': 'repair', 'network:testnet': 'mute' });
   assert.equal(setDispatch(root, true, 'latte', now).dispatch, 'on');
 });
+
+test('no route puts the switch on over a policy with entries that cannot be read', (t) => {
+  const root = fixture(t), file = join(root, 'remediation-control.json');
+  // An override that said "look only", typed with a capital: it never matched, and beside a default of repair.
+  const damaged = JSON.stringify({ schemaVersion: 1, seq: 9, dispatch: 'off', master: 'on', clearSeq: 0, policy: { defaults: { network: 'repair' }, targets: { 'network:Testnet': 'observe' } } });
+  for (const [how, put] of [['the policy route, enabled', () => updatePolicy(root, { enabled: true }, 'latte', now)], ['the policy route, dispatch', () => updatePolicy(root, { dispatch: 'on' }, 'latte', now)],
+    ['the policy route with a change', () => updatePolicy(root, { enabled: true, targets: { 'network:devnet-x': 'mute' } }, 'latte', now)],
+    ['a whole new policy', () => updatePolicy(root, { enabled: true, defaults: { network: 'repair' } }, 'latte', now, { replace: true })], ['the switch', () => setDispatch(root, true, 'latte', now)]]) {
+    writeFileSync(file, damaged);
+    assert.throws(put, /cannot be read \(targets\.network:Testnet\)/, how);
+    assert.equal(readFileSync(file, 'utf8'), damaged, `${how}: a refusal writes nothing`);
+  }
+  // The way through is two steps, and the first says what it dropped: save, then switch on.
+  const savedAgain = updatePolicy(root, {}, 'latte', now);
+  assert.deepEqual([savedAgain.dispatch, savedAgain.dropped], ['off', ['targets.network:Testnet']]);
+  assert.equal(resolveIssuePolicy(savedAgain, { domain: 'network', scope: 'testnet', code: 'host_health' }).fixing, 'off');
+  assert.equal(updatePolicy(root, { enabled: true }, 'latte', now).dispatch, 'on');
+  // Off is never refused.
+  writeFileSync(file, damaged);
+  assert.equal(updatePolicy(root, { enabled: false }, 'latte', now).dispatch, 'off');
+});
+
+test('what the release before may read counts every mainnet network, not only the one called mainnet', (t) => {
+  const root = fixture(t), mainnets = ['mainnet', 'mainnet-two'];
+  const all = { defaults: Object.fromEntries(['network', 'devnet', 'ci', 'aws', 'website', 'maintenance'].map((k) => [k, 'repair'])), targets: { 'network:mainnet': 'repair' } };
+  // This release would not repair mainnet-two (it inherits no repair): that one must not read "on".
+  const one = updatePolicy(root, { enabled: true, ...all }, 'latte', now, { replace: true, mainnets });
+  assert.equal(resolveIssuePolicy(one, { domain: 'network', scope: 'mainnet-two', code: 'host_health' }, { mainnets }).fixing, 'off');
+  assert.deepEqual([legacyDispatch(one, mainnets), stored(root).dispatch, stored(root).master], ['off', 'off', 'on']);
+  const both = updatePolicy(root, { targets: { 'network:mainnet-two': 'repair' } }, 'latte', now, { mainnets });
+  assert.deepEqual([legacyDispatch(both, mainnets), stored(root).dispatch, 'master' in stored(root)], ['on', 'on', false]);
+  // The switch's own route asks the same.
+  updatePolicy(root, { targets: { 'network:mainnet-two': null } }, 'latte', now, { mainnets });
+  setDispatch(root, false, 'latte', now, { mainnets });
+  assert.deepEqual([setDispatch(root, true, 'latte', now, { mainnets }).dispatch, stored(root).dispatch], ['on', 'off']);
+});
+
+test('a failing job on one of our hosts is held to what was set for hosts; one on GitHub is not', () => {
+  const policy = (targets) => ({ dispatch: 'on', policy: { defaults: { network: 'observe', devnet: 'observe', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe' }, targets: { 'ci:job': 'repair', ...targets } } });
+  const job = (scope) => ({ domain: 'ci', scope, target: 'dashpay/platform/1/r/1', code: 'job_failed', evidence: { repo: 'dashpay/platform', jobName: 'build' } });
+  const of = (targets, scope) => { const r = resolveIssuePolicy(policy(targets), job(scope)); return [r.effective, r.source]; };
+  // The row for all hosts, set to Observe or Mute, holds a job on any of our hosts to Observe: named or not.
+  assert.deepEqual([of({ 'ci:host': 'observe' }, 'brian-linux'), of({ 'ci:host': 'mute' }, 'brian-linux'), of({ 'ci:host': 'mute' }, 'Mac.Studio')], [['observe', 'ci:host'], ['observe', 'ci:host'], ['observe', 'ci:host']]);
+  // Not set, or set to Repair, it limits nothing; and a job that ran on GitHub's runners is never held to it.
+  assert.deepEqual([of({}, 'brian-linux'), of({ 'ci:host': 'repair' }, 'brian-linux'), of({ 'ci:host': 'mute' }, 'github'), of({ 'ci:host': 'observe' }, 'github')],
+    [['repair', 'ci:job'], ['repair', 'ci:job'], ['repair', 'ci:job'], ['repair', 'ci:job']]);
+  // A host set by name is what counts for that host: Mute mutes its jobs, Repair lifts the row for all hosts.
+  assert.deepEqual([of({ 'ci:host': 'observe', 'ci:host:strix-pasta': 'mute' }, 'strix-pasta'), of({ 'ci:host:brian-linux': 'observe' }, 'brian-linux'), of({ 'ci:host': 'mute', 'ci:host:ubuntu-server-2': 'repair' }, 'ubuntu-server-2')],
+    [['mute', 'ci:host:strix-pasta'], ['observe', 'ci:host:brian-linux'], ['repair', 'ci:job']]);
+  // It only ever limits: a job set to look only, or muted, stays so on a host to repair.
+  assert.deepEqual([of({ 'ci:job': 'observe', 'ci:host': 'repair' }, 'brian-linux')[0], of({ 'ci:job:dashpay/platform': 'mute', 'ci:host': 'observe' }, 'brian-linux')[0]], ['observe', 'mute']);
+  // The row for all hosts is about faults of hosts: muted there, a host's own fault is muted.
+  assert.equal(resolveIssuePolicy(policy({ 'ci:host': 'mute' }), { domain: 'ci', scope: 'brian-linux', target: 'r', code: 'runner_offline' }).effective, 'mute');
+  // A queue is not a host's doing.
+  assert.equal(resolveIssuePolicy(policy({ 'ci:queue': 'repair', 'ci:host': 'mute' }), { domain: 'ci', scope: 'github', target: 'dashpay/platform/9', code: 'queue_wait', evidence: { repo: 'dashpay/platform' } }).fixing, 'on');
+});

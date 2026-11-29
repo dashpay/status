@@ -482,6 +482,12 @@ test('the repair switch is administrator-only, CSRF-protected, off by default, a
     const over = await post(w, '/api/remediation/dispatch', { enabled: true }, csrf);
     assert.deepEqual([over.status, (await over.json()).error.includes('netwrok:testnet')], [400, true]);
     assert.deepEqual((await (await w.req('/api/remediation/triage')).json()).control.damaged, ['targets.netwrok:testnet']);
+    // Nor through the policy routes, which would drop the entry and switch on in one write.
+    const damagedFile = readFileSync(file(w), 'utf8');
+    for (const method of ['PATCH', 'PUT']) {
+      const sneaked = await w.req('/api/remediation/policy', { method, body: JSON.stringify({ enabled: true }), headers: { 'content-type': 'application/json', 'x-csrf-token': csrf } });
+      assert.deepEqual([sneaked.status, (await sneaked.json()).error.includes('netwrok:testnet'), readFileSync(file(w), 'utf8') === damagedFile], [400, true, true], method);
+    }
     const resaved = await patch('/api/remediation/policy', {}, csrf);
     assert.deepEqual([resaved.status, (await resaved.json()).control.dropped, stored(w).policy.targets], [200, ['targets.netwrok:testnet'], { 'network:mainnet': 'mute' }]);
     assert.equal((await post(w, '/api/remediation/dispatch', { enabled: true }, csrf)).status, 200);

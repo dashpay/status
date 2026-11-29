@@ -94,10 +94,11 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   } });
   // Triage of what monitoring reports (server/triage.js). A new incident wakes
   // the worker through a console hook; a change refreshes the page.
+  const mainnets = () => reloadSettings().networks.filter((n) => n.chainType === 'mainnet').map((n) => n.name);
   const triage = createTriage({ dataDir, clock, hooks, hook: triageHook, workersFile: triageWorkersFile,
     control: () => loadControl(dataDir),
     devnets: () => reloadSettings().networks.filter((n) => n.chainType === 'devnet').map((n) => n.name),
-    mainnets: () => reloadSettings().networks.filter((n) => n.chainType === 'mainnet').map((n) => n.name),
+    mainnets,
     ...(triageSettleMs === undefined ? {} : { settleMs: triageSettleMs }), onChange: () => {
     clearTimeout(debounce.get('triage'));
     debounce.set('triage', setTimeout(() => push('remediation', { at: new Date(clock()).toISOString() }), 300));
@@ -679,12 +680,12 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
     let control;
     // Refused while the policy file has entries that cannot be read.
-    try { control = setDispatch(dataDir, req.body.enabled, req.session.user.login, clock()); } catch (e) { return res.status(400).json({ error: e.message }); }
+    try { control = setDispatch(dataDir, req.body.enabled, req.session.user.login, clock(), { mainnets: mainnets() }); } catch (e) { return res.status(400).json({ error: e.message }); }
     saved(res, control);
   });
   const savePolicy = (replace) => (req, res) => {
     let control;
-    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace, mainnets: mainnets() }); } catch (e) { return res.status(400).json({ error: e.message }); }
     console.info(JSON.stringify({ event: 'remediation-policy-changed', dispatch: control.dispatch, seq: control.seq, by: control.updatedBy, at: control.updatedAt }));
     saved(res, control);
   };
