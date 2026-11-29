@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { advance, createTriage, groupOf, lapse, matches, pileOf, sort, unattended, validPattern, LAPSE_MS, MAX_OPEN, QUIET_MS } from './triage.js';
+import { advance, createTriage, groupOf, lapse, matches, pileOf, sort, unattended, validPattern, LAPSE_MS, MAX_OPEN, QUIET_MS, THREAD_WAIT_MS } from './triage.js';
 import { createHooks } from './hooks.js';
 import { createWeb } from './web.js';
 import { DEFAULT_SETTINGS } from '../shared/settings.js';
@@ -832,8 +832,9 @@ test('muting does not end an incident under a running agent thread: it waits, an
     let v = f.full();
     assert.deepEqual([v.incidents.map((i) => [i.id, i.state, i.fixing, i.policy.effective]), v.ended.length, v.counts.muted], [[[first.id, 'working', 'off', 'mute']], 0, 1], 'still open, and no longer to be repaired');
     assert.equal(f.fired.length, 1, 'muting wakes nobody');
-    // It waits as long as the thread runs, whatever the clock says.
-    f.tick(2 * QUIET_MS); f.state([a]);
+    // It waits as long as a thread may run: past the quiet hour, short of the limit.
+    f.tick(THREAD_WAIT_MS - 60_000); f.state([a]);
+    assert.ok(THREAD_WAIT_MS > QUIET_MS);
     assert.deepEqual(f.full().incidents.map((i) => i.state), ['working']);
     // The worker reports what came of it: now it ends, as muted, with that report.
     f.triage.report(first.id, { state: 'needs_you', summary: 'Core will not start.' }, 'worker');
@@ -916,7 +917,7 @@ test('an incident whose last fault has cleared keeps what the policy said of it,
     assert.deepEqual([v.incidents[0].issues.length, v.incidents[0].fixing, v.incidents[0].policy], [0, 'on', first.policy], 'the repair it was opened under');
     assert.equal(v.fixing, 'on');
     // Kept in the file, so a restart of the console does not lose it; and the switch still counts.
-    assert.deepEqual(JSON.parse(readFileSync(join(f.dataDir, 'remediation-triage.json'), 'utf8')).episodes[0].policy, { key: 'network:devnet-x', configured: 'repair', source: 'network:devnet-x' });
+    assert.deepEqual(JSON.parse(readFileSync(join(f.dataDir, 'remediation-triage.json'), 'utf8')).episodes[0].asked, [{ domain: 'network', scope: 'devnet-x', target: 'v-1', code: 'host_health' }]);
     f.set('off', { 'network:devnet-x': 'repair' });
     v = f.full();
     assert.deepEqual([v.incidents[0].fixing, v.incidents[0].policy.effective], ['off', 'observe']);
@@ -929,4 +930,76 @@ test('an incident whose last fault has cleared keeps what the policy said of it,
       assert.deepEqual([g.full().incidents[0].fixing, g.full().incidents[0].policy.configured], ['off', 'observe']);
     } finally { g.done(); }
   } finally { f.done(); }
+});
+
+test('a muted incident does not wait for ever on a thread the worker never reports on again', () => {
+  const f = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    f.set('on', { 'network:devnet-x': 'repair' });
+    f.state([a]);
+    const first = f.full().incidents[0];
+    f.triage.report(first.id, { state: 'working', summary: 'The agent is looking at it.', thread: 't-1' }, 'worker');
+    f.set('on', { 'network:devnet-x': 'mute' });
+    f.tick(THREAD_WAIT_MS - 1000); f.state([a]);
+    assert.deepEqual(f.full().incidents.map((i) => [i.id, i.state]), [[first.id, 'working']], 'as long as the worker lets a thread run, and a margin');
+    // The worker lost track of it: no report comes. It ends as muted, with what was last said.
+    f.tick(2000); f.state([a]);
+    let v = f.full();
+    assert.deepEqual([v.incidents.length, v.ended.map((e) => [e.id, e.outcome, e.ledger.state]), f.fired.length], [0, [[first.id, 'muted', 'working']], 1]);
+    // Unmuted after that, the fault is a new incident: announced, and somebody looks.
+    f.set('on', { 'network:devnet-x': 'observe' });
+    f.tick(1000); f.state([a]);
+    v = f.full();
+    assert.deepEqual([v.incidents.map((i) => [i.id === first.id, i.state, i.revision]), f.fired.length], [[[false, 'new', 1]], 2]);
+  } finally { f.done(); }
+  // A thread started again later (the incident had got worse) is waited for from its own start.
+  const g = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    g.state([a]);
+    const first = g.full().incidents[0];
+    g.triage.report(first.id, { state: 'working', summary: 'first look' }, 'worker');
+    g.tick(THREAD_WAIT_MS); g.state([a]); g.full();
+    g.triage.report(first.id, { state: 'working', summary: 'second look' }, 'worker');
+    g.set('off', { 'network:devnet-x': 'mute' });
+    g.tick(THREAD_WAIT_MS - 1000); g.state([a]);
+    assert.deepEqual(g.full().incidents.map((i) => i.state), ['working']);
+    g.tick(2000); g.state([a]);
+    assert.deepEqual(g.full().ended.map((e) => e.outcome), ['muted']);
+  } finally { g.done(); }
+});
+
+test('a setting changed after the last fault cleared counts for the incident that is still open', () => {
+  const f = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    f.set('on', { 'network:devnet-x': 'repair' });
+    f.state([a]);
+    const first = f.full().incidents[0];
+    f.triage.report(first.id, { state: 'working', summary: 'repairing' }, 'worker');
+    f.tick(60_000); f.state([]);
+    assert.deepEqual([f.full().incidents[0].fixing, f.full().fixing], ['on', 'on']);
+    // Set to Observe in the quiet hour: the page and the one value for an old worker say so at once.
+    f.set('on', { 'network:devnet-x': 'observe' });
+    f.tick(10_000); f.state([]);
+    let v = f.full();
+    assert.deepEqual([v.incidents[0].fixing, v.incidents[0].policy, v.fixing], ['off', { key: 'network:devnet-x', configured: 'observe', effective: 'observe', source: 'network:devnet-x' }, 'off']);
+    // And back: by the default this time.
+    f.set('on', {}, { devnet: 'repair' });
+    v = f.full();
+    assert.deepEqual([v.incidents[0].fixing, v.incidents[0].policy.source], ['on', 'default:devnet']);
+  } finally { f.done(); }
+  // An incident of several kinds of fault is repairable when every one of them is, also after they cleared.
+  const g = policed();
+  try {
+    const job = (host) => issue('ci', host, `dashpay/platform/${host}/r/1`, 'job_failed', 'warning', { evidence: { repo: 'dashpay/platform', jobName: 'build' } });
+    g.set('on', { 'ci:job': 'repair' });
+    g.state([job('runner-a'), job('runner-b')]);
+    assert.deepEqual(g.full().incidents.map((i) => i.fixing), ['on']);
+    g.tick(60_000); g.state([]);
+    assert.deepEqual(g.full().incidents.map((i) => i.fixing), ['on']);
+    g.set('on', { 'ci:job': 'repair', 'ci:host:runner-b': 'observe' });
+    assert.deepEqual(g.full().incidents.map((i) => i.fixing), ['off'], 'one of the hosts it ran on is to be looked at only');
+  } finally { g.done(); }
 });

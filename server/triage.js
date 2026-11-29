@@ -33,6 +33,15 @@ const DOMAINS = ['network', 'ci', 'aws', 'maintenance', 'website'];
 // long: a fault that comes back within the hour is the same incident, with the
 // same Slack thread, not a new one.
 export const QUIET_MS = 60 * 60_000;
+// How long a muted incident waits for the agent thread the worker said is at
+// work on it. The worker hands a thread that has not ended after 45 minutes to
+// a person (THREAD_LIMIT, triage_worker.py) and believes an end on the second
+// of its looks, which are up to 15 minutes apart: 75 minutes at the outside,
+// and a margin. After that nobody is going to report, and it ends as muted.
+export const THREAD_WAIT_MS = 90 * 60_000;
+// The different things an incident's faults ask the policy, kept for the time
+// after its last fault has cleared. An incident with more is not kept track of.
+const MAX_ASKED = 20;
 // A known entry that has matched nothing for a day is dropped, so that the
 // same fault next month is new again. A standing entry is kept.
 export const LAPSE_MS = 24 * 3600_000;
@@ -231,9 +240,13 @@ export function advance(previous, sorted, now, settleMs = 0) {
     const levels = { ...e.levels }, kept = new Set(e.issues);
     for (const i of items) levels[i.id] = i.severity;
     e.levels = Object.fromEntries(Object.entries(levels).filter(([id]) => kept.has(id)));
-    // What the policy said of it while it had a fault to ask about: kept for
-    // the time after, when its last fault has cleared and the worker closes it.
-    if (modes.length === items.length) e.policy = { key: modes[0].key, configured: modes.every((m) => m.configured === 'repair') ? 'repair' : 'observe', source: modes[0].source };
+    // What its faults ask the policy, one of each kind: kept for the time
+    // after, when its last fault has cleared and the worker closes it. The
+    // answer is looked up again then, so a setting changed in between counts.
+    if (modes.length === items.length) {
+      const asked = [...new Map(items.map((i, n) => [`${modes[n].key}\n${modes[n].source}`, askedOf(i)])).values()];
+      if (asked.length <= MAX_ASKED) e.asked = asked; else delete e.asked;
+    }
   }
   for (const [key, e] of open) {
     if (groups.has(key)) continue;
@@ -252,8 +265,9 @@ export function advance(previous, sorted, now, settleMs = 0) {
     const muted = !filed && mutedKeys.has(key);
     // While the worker says an agent is at work on it, it is not ended under
     // that thread: it waits as a held one does, and ends as muted when the
-    // worker has reported what came of it.
-    if (muted && e.ledger?.state === 'working') { e.clearSince = null; continue; }
+    // worker has reported what came of it, or when the thread is older than
+    // the worker lets one become (a worker that lost track never reports).
+    if (muted && e.ledger?.state === 'working' && now - Date.parse(e.ledger.at) < THREAD_WAIT_MS) { e.clearSince = null; continue; }
     e.current = [];
     if (!filed && !muted) {
       e.clearSince ??= at;
@@ -262,7 +276,7 @@ export function advance(previous, sorted, now, settleMs = 0) {
     open.delete(key);
     const over = { ...e, endedAt: filed || muted ? at : e.clearSince, outcome: filed ? 'filed' : muted ? 'muted' : 'recovered' };
     delete over.levels;
-    delete over.policy;
+    delete over.asked;
     ended.push(over);
   }
   ended = ended.filter((e) => now - Date.parse(e.endedAt) <= ENDED_KEEP_MS).slice(-ENDED_MAX);
@@ -325,10 +339,14 @@ function validPending(value) {
 const validEpisode = (e) => (object(e) && /^[a-f0-9]{16}$/.test(e.id) && typeof e.key === 'string' && time(e.openedAt) && Number.isSafeInteger(e.revision)
   ? { id: e.id, key: e.key, title: str(e.title).slice(0, 300), kind: str(e.kind).slice(0, 40), openedAt: time(e.openedAt), severity: Object.hasOwn(RANK, e.severity) ? e.severity : 'warning', revision: e.revision,
     issues: strings(e.issues), things: strings(e.things), current: strings(e.current), clearSince: time(e.clearSince), ledger: validLedger(e.ledger),
-    ...(time(e.endedAt) ? { endedAt: time(e.endedAt), outcome: ['filed', 'muted'].includes(e.outcome) ? e.outcome : 'recovered' } : { ...validLevels(e.levels), ...validMode(e.policy) }) } : null);
-// What the policy last said of an open incident (advance).
-function validMode(p) {
-  return object(p) && typeof p.key === 'string' && ['observe', 'repair'].includes(p.configured) ? { policy: { key: p.key.slice(0, 220), configured: p.configured, source: str(p.source).slice(0, 260) } } : {};
+    ...(time(e.endedAt) ? { endedAt: time(e.endedAt), outcome: ['filed', 'muted'].includes(e.outcome) ? e.outcome : 'recovered' } : { ...validLevels(e.levels), ...validAsked(e.asked) }) } : null);
+// As much of a fault as the policy goes by (server/remediation-control.js).
+const askedOf = (i) => ({ domain: str(i.domain).slice(0, 40), scope: str(i.scope).slice(0, 512), target: str(i.target).slice(0, 512), code: str(i.code).slice(0, 80),
+  ...(typeof i.evidence?.repo === 'string' ? { evidence: { repo: i.evidence.repo.slice(0, 210) } } : {}) });
+// What an open incident's faults ask the policy (advance).
+function validAsked(list) {
+  const asked = (Array.isArray(list) ? list : []).filter(object).slice(0, MAX_ASKED).map(askedOf);
+  return asked.length ? { asked } : {};
 }
 // The severity each fault of an open incident had when it last counted.
 function validLevels(value) {
@@ -459,7 +477,8 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
     const visible = new Set(visibleNetworks);
     const seen = sorted.filter((s) => full || s.issue.domain !== 'network' || visible.has(s.issue.scope));
     // New, and not there for long enough yet to count: listed nowhere, counted on their own.
-    const waiting = new Set(Object.entries(triage.pending || {}).filter(([, p]) => now - Date.parse(p.since) < settleMs).map(([id]) => id));
+    // (`settleMs > 0`: the look above stamps a fault a moment after `now` was read, and with no time to wait nothing waits.)
+    const waiting = new Set(Object.entries(triage.pending || {}).filter(([, p]) => settleMs > 0 && now - Date.parse(p.since) < settleMs).map(([id]) => id));
     // Without an account nothing of the policy shows: what is muted is counted
     // and listed as it would be with nothing muted.
     const pileSeen = (s) => (!full && s.pile === 'muted' ? 'new' : s.pile);
@@ -479,13 +498,13 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
       const listed = (s) => ({ ...project(s.issue, true), ...(s.outgrown ? { outgrown: s.outgrown } : {}), ...(s.filed ? { filed: true } : {}) });
       // What the policy says of it: by the faults it has now (open, else held,
       // else muted and waiting for its thread), every one of them. With none
-      // left, by what was last said of it and the master switch as it is now:
-      // the worker closes a repaired incident after its fault has cleared.
+      // left, by what its last faults asked (`asked`), answered by the policy
+      // and the switch as they are now: the worker closes a repaired incident
+      // after its fault has cleared.
       const activeFaults = current.length ? current : held.length ? held : mine.filter((s) => s.pile === 'muted');
-      const resolutions = activeFaults.map((s) => resolveIssuePolicy(activeControl, s.issue, ctx));
-      const last = e.policy ? { ...e.policy, effective: e.policy.configured === 'repair' && master === 'on' ? 'repair' : 'observe' } : null;
-      const incFixing = (resolutions.length ? resolutions.every((r) => r.fixing === 'on') : last?.effective === 'repair') ? 'on' : 'off';
-      const policy = resolutions[0] ? { key: resolutions[0].key, configured: resolutions[0].configured, effective: resolutions[0].effective, source: resolutions[0].source } : last;
+      const resolutions = (activeFaults.length ? activeFaults.map((s) => s.issue) : e.asked || []).map((i) => resolveIssuePolicy(activeControl, i, ctx));
+      const incFixing = resolutions.length > 0 && resolutions.every((r) => r.fixing === 'on') ? 'on' : 'off';
+      const policy = resolutions[0] ? { key: resolutions[0].key, configured: resolutions[0].configured, effective: resolutions[0].effective, source: resolutions[0].source } : null;
       return { id: e.id, title: e.title, kind: e.kind, severity: e.severity, revision: e.revision, openedAt: e.openedAt, clearSince: e.clearSince, endedAt: e.endedAt || null, outcome: e.outcome || null,
         state: e.endedAt ? 'ended' : stateOf(e), fixing: incFixing, policy, ledger: e.ledger, issues: current.map(listed), held: held.map(listed), seen: e.issues.length, canWiden: !!group?.wide };
     };
