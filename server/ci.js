@@ -164,6 +164,9 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
 
   const list = (d) => (existsSync(d) ? readdirSync(d) : []).filter((f) => f.endsWith('.json')).map((f) => readJSON(join(d, f))).filter(Boolean);
   const allJobs = () => list(dirs.jobs).flat();
+  // Every repository a reporter has a job of. No timings and no strips: for a
+  // caller that needs the names only.
+  const repos = () => [...new Set(allJobs().map((j) => j?.repo).filter((r) => typeof r === 'string' && r.includes('/')))].sort();
 
   // ---- GitHub: queue time per job, jobs waiting now -----------------------
   const runKey = (j) => `${j.repo}#${j.runId}#${j.attempt || 1}`;
@@ -496,5 +499,5 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     };
   }
 
-  return { addReporter, removeReporter, authenticate, ingest, summary, publicSummary, poolCapacity, tick, reporters };
+  return { addReporter, removeReporter, authenticate, ingest, summary, publicSummary, poolCapacity, tick, reporters, repos };
 }
