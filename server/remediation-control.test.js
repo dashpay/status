@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { defaultPolicy, loadControl, resolveIssuePolicy, setDispatch, updatePolicy, validTargetKey } from './remediation-control.js';
+import { defaultPolicy, legacyDispatch, loadControl, resolveIssuePolicy, setDispatch, updatePolicy, validTargetKey, KNOWN_CODES } from './remediation-control.js';
+import { TITLES } from './incidents.js';
 
 const now = Date.parse('2026-11-13T12:00:00Z');
 function fixture(t) {
@@ -105,4 +106,125 @@ test('per-target policy validates keys, merges and clears overrides, and resolve
   const cleared = updatePolicy(root, { targets: { 'ci:host:mac-runner-pasta': null } }, 'latte', now + 2000);
   assert.equal(Object.hasOwn(cleared.policy.targets, 'ci:host:mac-runner-pasta'), false);
   assert.equal(resolveIssuePolicy({ ...cleared, dispatch: 'on' }, { domain: 'ci', scope: 'mac-runner-pasta', target: 'runner', code: 'runner_offline' }).source, 'ci:host');
+});
+
+// What the release before this one does with the file: it reads `dispatch`,
+// knows no policy, and repairs every incident when it reads "on".
+const previousReads = (root) => stored(root).dispatch;
+const everything = { defaults: Object.fromEntries(['network', 'devnet', 'ci', 'aws', 'website', 'maintenance'].map((k) => [k, 'repair'])), targets: { 'network:mainnet': 'repair' } };
+
+test('after a rollback the release before reads "on" only when the policy allows every target repair', (t) => {
+  const root = fixture(t);
+  // The switch on and nothing set to Repair: this release repairs nothing, so that one must not either.
+  const on = setDispatch(root, true, 'latte', now);
+  assert.deepEqual([on.dispatch, previousReads(root), stored(root).master], ['on', 'off', 'on']);
+  assert.equal(resolveIssuePolicy(on, { domain: 'network', scope: 'testnet', code: 'host_health' }).fixing, 'off');
+  // One network to repair, one muted, one to look at only.
+  const mixed = updatePolicy(root, { defaults: { devnet: 'repair' }, targets: { 'network:mainnet': 'mute', 'network:testnet': 'observe' } }, 'latte', now);
+  assert.deepEqual([mixed.dispatch, previousReads(root), stored(root).master], ['on', 'off', 'on']);
+  assert.deepEqual(loadControl(root).policy, mixed.policy, 'and this release reads its own file back');
+  // Everything to repair, mainnet by name: now "on" is what that release would be right to do.
+  const all = updatePolicy(root, everything, 'latte', now, { replace: true });
+  assert.deepEqual([all.dispatch, previousReads(root), 'master' in stored(root)], ['on', 'on', false]);
+  for (const less of [{ defaults: { ci: 'observe' } }, { targets: { 'ci:host:strix-pasta': 'mute' } }, { targets: { 'network:mainnet': null } }]) {
+    updatePolicy(root, everything, 'latte', now, { replace: true });
+    const c = updatePolicy(root, less, 'latte', now);
+    assert.deepEqual([c.dispatch, previousReads(root)], ['on', 'off'], JSON.stringify(less));
+    assert.equal(legacyDispatch(c), 'off');
+  }
+  // The switch off writes the file as that release did: no field it does not know of, bar the policy.
+  const off = setDispatch(root, false, 'latte', now);
+  assert.deepEqual([off.dispatch, previousReads(root), 'master' in stored(root)], ['off', 'off', false]);
+});
+
+test('a file the release before wrote keeps its meaning for the switch, and loading it writes nothing', (t) => {
+  const root = fixture(t), file = join(root, 'remediation-control.json');
+  // The live file at the cutover: off.
+  const live = JSON.stringify({ schemaVersion: 1, seq: 4, dispatch: 'off', clearSeq: 0, updatedAt: '2026-11-22T15:51:00.000Z', updatedBy: 'latte' });
+  writeFileSync(file, live);
+  assert.deepEqual(loadControl(root), { schemaVersion: 1, seq: 4, dispatch: 'off', clearSeq: 0, updatedAt: '2026-11-22T15:51:00.000Z', updatedBy: 'latte', policy: defaultPolicy() });
+  assert.equal(readFileSync(file, 'utf8'), live);
+  // Left "on" by that release: the switch is on, and with no policy nothing is set to Repair.
+  writeFileSync(file, JSON.stringify({ schemaVersion: 1, seq: 5, dispatch: 'on', clearSeq: 0 }));
+  const c = loadControl(root);
+  assert.equal(c.dispatch, 'on');
+  for (const issue of [{ domain: 'network', scope: 'testnet', code: 'host_health' }, { domain: 'ci', scope: 'runner-a', code: 'runner_offline' }, { domain: 'aws', scope: 'us-west-2', target: 'a', code: 'aws_alarm' }])
+    assert.deepEqual([resolveIssuePolicy(c, issue).configured, resolveIssuePolicy(c, issue).fixing], ['observe', 'off']);
+  // A `master` that is neither on nor off is a damaged file: off.
+  writeFileSync(file, JSON.stringify({ schemaVersion: 1, seq: 5, dispatch: 'off', master: 'yes', clearSeq: 0 }));
+  assert.equal(loadControl(root).dispatch, 'off');
+});
+
+test('mainnet never inherits repair, and a key that can never match is refused by name', (t) => {
+  const root = fixture(t);
+  const mainnets = ['mainnet', 'main-two'];
+  const c = updatePolicy(root, { enabled: true, defaults: { network: 'repair', devnet: 'repair' } }, 'latte', now);
+  const net = (scope) => resolveIssuePolicy(c, { domain: 'network', scope, target: 'h', code: 'host_health' }, { devnets: ['devnet-x'], mainnets });
+  assert.deepEqual([net('testnet').fixing, net('devnet-x').fixing], ['on', 'on']);
+  assert.deepEqual([net('mainnet').configured, net('mainnet').fixing, net('main-two').fixing], ['observe', 'off', 'off'], 'by name, and by chain type');
+  assert.equal(resolveIssuePolicy(c, { domain: 'network', scope: 'mainnet', code: 'host_health' }).fixing, 'off', 'also when nobody says which networks are mainnet');
+  // It inherits what restricts.
+  const muted = updatePolicy(root, { defaults: { network: 'mute' } }, 'latte', now);
+  assert.equal(resolveIssuePolicy(muted, { domain: 'network', scope: 'mainnet', code: 'host_health' }).effective, 'mute');
+  // And is repaired when that is said of it.
+  const named = updatePolicy(root, { defaults: { network: 'observe' }, targets: { 'network:mainnet': 'repair' } }, 'latte', now);
+  assert.deepEqual([resolveIssuePolicy(named, { domain: 'network', scope: 'mainnet', code: 'host_health' }, { mainnets }).fixing, resolveIssuePolicy({ ...named, dispatch: 'off' }, { domain: 'network', scope: 'mainnet', code: 'host_health' }).fixing], ['on', 'off']);
+  for (const never of ['network:Mainnet', 'network:devnet_x', 'network:-x', 'ci:host:Strix-Pasta', 'ci:host:a.b', 'website:WWW.dash.org']) {
+    assert.equal(validTargetKey(never), false, never);
+    assert.throws(() => updatePolicy(root, { targets: { [never]: 'observe' } }, 'latte', now), (e) => e.message.includes(never), never);
+  }
+});
+
+test('a fault code nobody chose for goes by its area, and a job by the stricter of its repository and its host', () => {
+  const policy = { defaults: { network: 'observe', devnet: 'observe', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe' },
+    targets: { 'aws:health': 'repair', 'ci:host': 'repair', 'ci:host:strix-pasta': 'mute', 'ci:host:brian-linux': 'observe', 'ci:job': 'repair', 'website:pages': 'repair', 'website:www.dash.org': 'mute' } };
+  const c = { dispatch: 'on', policy }, of = (issue) => resolveIssuePolicy(c, issue);
+  // Every code monitoring can raise has a place: a new one is a decision here, not an accident.
+  for (const code of Object.keys(TITLES)) assert.ok(KNOWN_CODES.includes(code), `${code} has no place in the policy`);
+  assert.deepEqual([of({ domain: 'aws', scope: 'us-west-2', target: 'i-1', code: 'aws_instance_impaired' }).fixing, of({ domain: 'aws', scope: 'us-west-2', target: 'x', code: 'aws_future_signal' })],
+    ['on', { key: 'aws', configured: 'observe', effective: 'observe', fixing: 'off', source: 'default:aws' }]);
+  assert.deepEqual([of({ domain: 'ci', scope: 'runner-a', target: 'r', code: 'runner_offline' }).fixing, of({ domain: 'ci', scope: 'runner-a', target: 'x', code: 'workflow_future_signal' }).source], ['on', 'default:ci']);
+  assert.equal(of({ domain: 'website', scope: 'new.example.org', target: '/', code: 'page_future_signal' }).source, 'default:website');
+  // What was said of one host or one site by name holds for a code nobody knows yet, when it is stricter.
+  const lax = { dispatch: 'on', policy: { ...policy, defaults: { ...policy.defaults, ci: 'repair', website: 'repair' } } };
+  assert.deepEqual([resolveIssuePolicy(lax, { domain: 'ci', scope: 'strix-pasta', target: 'x', code: 'workflow_future_signal' }).effective, resolveIssuePolicy(lax, { domain: 'ci', scope: 'runner-a', target: 'x', code: 'workflow_future_signal' }).effective,
+    resolveIssuePolicy(lax, { domain: 'website', scope: 'www.dash.org', target: '/', code: 'page_future_signal' }).effective], ['mute', 'repair', 'mute']);
+  // A failing job: its repository says repair; the host it ran on, named and stricter, wins.
+  const job = (scope) => of({ domain: 'ci', scope, target: 'dashpay/platform/1/r/1', code: 'job_failed', evidence: { repo: 'dashpay/platform', jobName: 'build' } });
+  assert.deepEqual([job('runner-a').fixing, job('strix-pasta').effective, job('strix-pasta').source, job('brian-linux').effective], ['on', 'mute', 'ci:host:strix-pasta', 'observe']);
+  // The other way round the job's own setting holds: a host to repair does not make its jobs so.
+  const strict = { dispatch: 'on', policy: { ...policy, targets: { ...policy.targets, 'ci:job': 'observe', 'ci:host:runner-a': 'repair' } } };
+  assert.equal(resolveIssuePolicy(strict, { domain: 'ci', scope: 'runner-a', target: 'dashpay/platform/1/r/1', code: 'job_failed', evidence: { repo: 'dashpay/platform' } }).fixing, 'off');
+});
+
+test('the policy route cannot be made to replace, and two words for the switch must agree', (t) => {
+  const root = fixture(t);
+  updatePolicy(root, { targets: { 'network:testnet': 'mute', 'ci:host:strix-pasta': 'mute' } }, 'latte', now);
+  assert.throws(() => updatePolicy(root, { replace: true, targets: { 'network:devnet-x': 'mute' } }, 'latte', now), /unknown field "replace"/);
+  assert.deepEqual(Object.keys(loadControl(root).policy.targets).sort(), ['ci:host:strix-pasta', 'network:testnet'], 'nothing was wiped');
+  assert.throws(() => updatePolicy(root, { enabled: false, dispatch: 'on' }, 'latte', now), /different things/);
+  assert.throws(() => updatePolicy(root, { enabled: true, dispatch: 'off' }, 'latte', now), /different things/);
+  assert.equal(updatePolicy(root, { enabled: true, dispatch: 'on' }, 'latte', now).dispatch, 'on');
+  // The whole policy at once is the PUT route's doing.
+  assert.deepEqual(updatePolicy(root, { targets: { 'network:devnet-x': 'mute' } }, 'latte', now, { replace: true }).policy.targets, { 'network:devnet-x': 'mute' });
+});
+
+test('a policy edited by hand with one bad entry: no repair, the valid entries stay, and a save says what it dropped', (t) => {
+  const root = fixture(t), file = join(root, 'remediation-control.json');
+  writeFileSync(file, JSON.stringify({ schemaVersion: 1, seq: 9, dispatch: 'off', master: 'on', clearSeq: 0,
+    policy: { defaults: { devnet: 'repair', nope: 'mute' }, targets: { 'network:mainnet': 'mute', 'netwrok:testnet': 'mute', 'ci:host:strix-pasta': 'MUTE', 'network:devnet-x': 'repair' } } }));
+  const c = loadControl(root);
+  assert.deepEqual([c.seq, c.dispatch, c.damaged], [9, 'off', ['defaults.nope', 'targets.netwrok:testnet', 'targets.ci:host:strix-pasta']]);
+  assert.deepEqual(c.policy.targets, { 'network:mainnet': 'mute', 'network:devnet-x': 'repair' });
+  assert.equal(resolveIssuePolicy(c, { domain: 'network', scope: 'mainnet', code: 'host_health' }).effective, 'mute', 'the mute that is valid holds');
+  assert.equal(resolveIssuePolicy(c, { domain: 'network', scope: 'devnet-x', code: 'host_health' }).fixing, 'off', 'and nothing is repaired');
+  // The switch cannot be put on over it; off can.
+  assert.throws(() => setDispatch(root, true, 'latte', now), /cannot be read \(defaults\.nope, targets\.netwrok:testnet, targets\.ci:host:strix-pasta\)/);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).policy.targets['netwrok:testnet'], 'mute', 'a refusal writes nothing');
+  // Saving the policy keeps what was valid, drops the rest and says so; the switch stays off until it is put on again.
+  const savedAgain = updatePolicy(root, { targets: { 'network:testnet': 'mute' } }, 'latte', now);
+  assert.deepEqual(savedAgain.dropped, c.damaged);
+  assert.deepEqual([savedAgain.dispatch, savedAgain.damaged, savedAgain.policy.defaults.devnet], ['off', undefined, 'repair']);
+  assert.deepEqual(savedAgain.policy.targets, { 'network:mainnet': 'mute', 'network:devnet-x': 'repair', 'network:testnet': 'mute' });
+  assert.equal(setDispatch(root, true, 'latte', now).dispatch, 'on');
 });
