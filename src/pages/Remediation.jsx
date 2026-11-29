@@ -8,6 +8,8 @@ import { Dot, Empty, Err, Section, Stat } from '../ui.jsx';
 const STATE = { new: ['New', 'lv-warn'], worse: ['Changed since', 'lv-warn'], working: ['Being fixed', 'lv-deploying'], fixed: ['Fixed · checking', 'lv-ok'],
   needs_you: ['Needs you', 'lv-down'], noted: ['Looked at', 'text-dim'], ended: ['Ended', 'text-dim'] };
 const SEVERITY = { critical: ['down', 'critical'], warning: ['warn', 'warning'], info: ['info', 'informational'] };
+const MODE_LABEL = { mute: 'Mute', observe: 'Observe', repair: 'Repair' };
+const MODE_COLOR = { mute: 'text-dim', observe: 'lv-info', repair: 'lv-ok' };
 // Top to bottom: what needs a person, what is waiting for the worker, what it is doing.
 const ORDER = ['needs_you', 'worse', 'new', 'working', 'fixed', 'noted'];
 
@@ -71,7 +73,11 @@ function Incident({ item, known, now, admin, reload }) {
     <summary className="cursor-pointer list-none p-3 flex flex-wrap items-start gap-3">
       <span className={`tag shrink-0 ${color}`}>{label}</span>
       <div className="min-w-0 flex-1 basis-52">
-        <div className="font-semibold break-words"><Severity level={item.severity} />{item.title} <span className="text-dim font-normal">· {item.kind}{faults !== 1 && !(held && !faults) ? ` · ${faults} faults` : ''}{held ? ` · ${held} held` : ''}</span></div>
+        <div className="font-semibold break-words">
+          <Severity level={item.severity} />{item.title}
+          <span className="text-dim font-normal"> · {item.kind}{faults !== 1 && !(held && !faults) ? ` · ${faults} faults` : ''}{held ? ` · ${held} held` : ''}</span>
+          {item.fixing && <span className={`tag ml-2 font-normal ${item.fixing === 'on' ? 'lv-ok' : 'text-dim'}`} title={item.policy ? `Policy: ${item.policy.key} (${item.policy.configured} via ${item.policy.source})` : undefined}>{item.fixing === 'on' ? 'repair on' : 'observe'}</span>}
+        </div>
         {l?.summary ? <p className="text-[12px] mt-1 break-words">{l.summary}</p>
           : <p className="text-[12px] text-dim mt-1 break-words">{item.issues.slice(0, 3).map((i) => [i.target, i.detail || i.title].filter(Boolean).join(': ')).join(' · ')}{faults > 3 ? ` · and ${faults - 3} more` : ''}</p>}
         {item.clearSince && <p className="text-[12px] lv-ok mt-1" title={clock(item.clearSince)}>Monitoring sees no fault since {ago(item.clearSince, now)} ago; it closes after an hour clear.</p>}
@@ -87,7 +93,7 @@ function Incident({ item, known, now, admin, reload }) {
       {held > 0 && <div data-incident-held><div className="label mb-1">Held for a change in progress · not counted until it ends</div><ul className="space-y-1">{item.held.map((i) => <Fault key={i.id} issue={i} />)}</ul></div>}
       {l && <p className="text-dim">{STATE[l.state]?.[0] || l.state} since {clock(l.since || l.at)}{l.slack ? ' · reported in Slack' : ''}{l.thread ? ` · worker thread ${l.thread}` : ''}{l.revision < item.revision ? ' · the incident got worse, or something else failed, after this report' : ''}</p>}
       {admin && (faults > 0 || item.held?.some((i) => !i.filed)) && <FileKnown incident={item} known={known} reload={reload} />}
-      <div className="mono text-[10px] text-dim break-all">Incident {item.id} · revision {item.revision} · {item.seen} fault{item.seen === 1 ? '' : 's'} seen in all</div>
+      <div className="mono text-[10px] text-dim break-all">Incident {item.id} · revision {item.revision} · {item.seen} fault{item.seen === 1 ? '' : 's'} seen in all{item.policy ? ` · policy ${item.policy.key}=${item.policy.effective} (${item.policy.source})` : ''}</div>
     </div>
   </details>;
 }
@@ -126,8 +132,8 @@ function Known({ entry, now, admin, reload }) {
   </details>;
 }
 
-// A pile nobody acts on: held for an operation, informational, or (without an
-// account) anything at all, as counts.
+// A pile nobody acts on: held for an operation, muted by policy, informational,
+// or (without an account) anything at all, as counts.
 function Groups({ groups }) {
   return <div className="panel divide-y divide-line">{groups.map((g) => <details key={g.key} className="group">
     <summary className={`list-none px-3 py-2 flex flex-wrap items-center gap-3 text-[12px] ${g.issues ? 'cursor-pointer' : ''}`}>
@@ -138,35 +144,214 @@ function Groups({ groups }) {
   </details>)}</div>;
 }
 
-// Whether the worker repairs, or only announces. An administrator's switch.
+// Whether the master switch is on. `master` is the switch itself; `fixing` at
+// the top of the answer is "off" while any open incident may not be repaired
+// (it is what a worker without the policy goes by), and is all a visitor
+// without an account is given.
+const switchOn = (data) => (data.master ?? data.fixing) === 'on';
+
+// Master repair switch: flipping it off drops every `repair` target to
+// `observe` without discarding per-target scopes.
 function Switch({ data, reload }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
-  const on = data.fixing === 'on';
+  const on = switchOn(data);
   const flip = async () => {
-    if (!window.confirm(on ? 'Switch agent repair off? New incidents are still announced; nothing is repaired without a person. A repair already running finishes.'
-      : 'Switch agent repair on? The triage worker then repairs what it is allowed to (testnet and devnet nodes, our own CI runners, pull requests for a person to approve) and reports the rest.')) return;
+    if (!window.confirm(on ? 'Switch agent repair off? Your per-target selections are kept, muted targets stay muted, and nothing is repaired until switched back on. A repair already running finishes.'
+      : 'Switch agent repair on? Targets set to Repair below will then allow autonomous repairs; targets set to Observe stay read-only.')) return;
     setBusy(true); setError(null);
     try { await api('/api/remediation/dispatch', { method: 'POST', body: { enabled: !on } }); reload(); } catch (e) { setError(e); } finally { setBusy(false); }
   };
   return <><button className={`btn ${on ? 'btn-danger' : 'btn-primary'}`} disabled={busy} onClick={flip} data-repair-switch>{on ? 'Switch off' : 'Switch on'}</button><Err error={error} /></>;
 }
 
+// Segmented Mute / Observe / Repair selector for one policy key or default.
+function ModeRow({ label, sub, value, inherited, masterOn, busy, onChange, testKey }) {
+  const effective = value ?? inherited;
+  const options = inherited ? [null, 'mute', 'observe', 'repair'] : ['mute', 'observe', 'repair'];
+  const activeStyle = (m) => {
+    if (m === 'repair') return masterOn ? 'border-ok/60 bg-[#12261a] lv-ok' : 'border-warn/60 bg-[#231d0e] lv-warn';
+    if (m === 'mute') return 'border-line-2 bg-[#1a2029] text-dim';
+    if (m === 'observe') return 'border-info/60 bg-[#141f2d] lv-info';
+    return 'border-line-2 bg-panel text-dim';
+  };
+  return <div className="flex flex-wrap items-center justify-between gap-2 py-1.5" data-policy-row={testKey}>
+    <div className="min-w-0">
+      <div className="font-medium break-words">{label}</div>
+      {sub && <div className="text-[11px] text-dim break-words">{sub}</div>}
+    </div>
+    <div className="inline-flex flex-wrap items-center gap-1 shrink-0">
+      {options.map((m) => {
+        const selected = value === m;
+        const text = m === null ? `Inherit (${MODE_LABEL[inherited]})` : MODE_LABEL[m];
+        return <button key={m ?? 'inherit'} type="button" disabled={busy}
+          onClick={() => !selected && onChange(m)}
+          className={`px-2 py-0.5 rounded border text-[11px] cursor-pointer transition-colors ${selected ? `${activeStyle(m)} font-medium` : 'border-line bg-bg text-dim hover:border-line-2 hover:text-fg'}`}
+          aria-pressed={selected}
+          title={m === 'repair' && !masterOn ? 'Saved as Repair; takes effect when the master switch is ON' : undefined}>
+          {text}
+        </button>;
+      })}
+      <span className={`mono text-[10px] ml-1.5 w-14 text-right ${effective === 'repair' && !masterOn ? 'lv-warn' : MODE_COLOR[effective]}`}>
+        {effective === 'repair' && !masterOn ? 'paused' : effective}
+      </span>
+    </div>
+  </div>;
+}
+
+function summarizePolicy(policy, masterOn) {
+  const defaults = policy?.defaults || {}, targets = policy?.targets || {};
+  const repairing = [], muted = [];
+  for (const [k, v] of Object.entries(defaults)) {
+    if (v === 'repair') repairing.push(`all ${k}s`);
+    else if (v === 'mute') muted.push(`all ${k}s`);
+  }
+  for (const [k, v] of Object.entries(targets)) {
+    const short = k.replace(/^network:/, '').replace(/^ci:/, 'ci/').replace(/^aws:/, 'aws/').replace(/^website:/, 'site/').replace(/^maintenance:/, 'rel/');
+    if (v === 'repair') repairing.push(short);
+    else if (v === 'mute') muted.push(short);
+  }
+  return { repairing, muted, masterOn };
+}
+
+function PolicyControls({ data, reload }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const policy = data.control?.policy || { defaults: {}, targets: {} };
+  const defaults = { network: 'observe', devnet: 'observe', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe', ...policy.defaults };
+  const targets = policy.targets || {};
+  const catalog = data.catalog || { networks: [], ciHosts: [], ciRepos: [], websites: ['www.dash.org'], awsAlarms: [] };
+  const masterOn = switchOn(data);
+
+  const patch = async (body) => {
+    setBusy(true); setError(null);
+    try { await api('/api/remediation/policy', { method: 'PATCH', body }); reload(); } catch (e) { setError(e); } finally { setBusy(false); }
+  };
+  const setDefault = (k, mode) => patch({ defaults: { [k]: mode } });
+  const setTarget = (k, mode) => patch({ targets: { [k]: mode } });
+  const val = (k) => (Object.hasOwn(targets, k) ? targets[k] : null);
+  const eff = (k, fallback) => (Object.hasOwn(targets, k) ? targets[k] : fallback);
+
+  // Track which configured target keys are shown in the structured sections so
+  // any saved override for a deleted devnet or custom alarm stays visible and removable.
+  const shown = new Set(['ci:host', 'ci:queue', 'ci:job', 'aws:alarm', 'aws:health', 'aws:idle', 'aws:monitor', 'website:pages', 'website:monitor', 'maintenance:platform', 'maintenance:core', 'maintenance:tenderdash']);
+  for (const n of catalog.networks) shown.add(`network:${n.name}`);
+  for (const h of catalog.ciHosts) shown.add(`ci:host:${h.id}`);
+  for (const r of catalog.ciRepos) { shown.add(`ci:queue:${r}`); shown.add(`ci:job:${r}`); }
+  for (const s of catalog.websites) shown.add(`website:${s}`);
+  for (const a of catalog.awsAlarms) shown.add(`aws:alarm:${a}`);
+  const extra = Object.entries(targets).filter(([k]) => !shown.has(k)).sort(([a], [b]) => a.localeCompare(b));
+
+  const mainNets = catalog.networks.filter((n) => n.chainType !== 'devnet');
+  const devnets = catalog.networks.filter((n) => n.chainType === 'devnet');
+
+  return <div className="border-t border-line mt-3 pt-3 space-y-4" data-policy-controls>
+    <p className="text-dim text-[11px]">
+      <b>Mute</b> hides faults from Slack and agent triage (kept under Muted below). <b>Observe</b> alerts and diagnoses read-only. <b>Repair</b> allows autonomous fixes when the master switch is ON.
+    </p>
+    <Err error={error} />
+
+    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div className="bg-panel-2 border border-line rounded p-3 divide-y divide-line">
+        <div className="label pb-1.5">Networks</div>
+        {mainNets.map((n) => {
+          // Mainnet is repaired only when Repair is chosen on its own row: it
+          // inherits Mute or Observe, never Repair.
+          const mainnet = n.chainType === 'mainnet' || n.name === 'mainnet';
+          return <ModeRow key={n.name} testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`network:${n.name}${mainnet ? ' · repair only when chosen here' : ''}`}
+            value={val(`network:${n.name}`)} inherited={mainnet && defaults.network === 'repair' ? 'observe' : defaults.network} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />;
+        })}
+        {devnets.map((n) => <ModeRow key={n.name} testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`devnet · network:${n.name}`}
+          value={val(`network:${n.name}`)} inherited={defaults.devnet} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />)}
+        <ModeRow testKey="default:devnet" label="New / unlisted devnets" sub="Default for newly created devnets"
+          value={defaults.devnet} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('devnet', m)} />
+        <ModeRow testKey="default:network" label="Other networks (default)" sub="Fallback for non-devnet networks"
+          value={defaults.network} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('network', m)} />
+      </div>
+
+      <div className="bg-panel-2 border border-line rounded p-3 divide-y divide-line">
+        <div className="label pb-1.5">CI</div>
+        <ModeRow testKey="default:ci" label="CI default" sub="Fallback for hosts, queues and jobs"
+          value={defaults.ci} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('ci', m)} />
+        <ModeRow testKey="ci:host" label="CI runner hosts (all)" sub="Disk, memory, offline runners, stale reporter · set to Observe or Mute, a job that fails on one of these hosts is looked at only"
+          value={val('ci:host')} inherited={defaults.ci} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('ci:host', m)} />
+        {catalog.ciHosts.map((h) => <ModeRow key={h.id} testKey={`ci:host:${h.id}`} label={`↳ ${h.label}`} sub={`ci:host:${h.id}`}
+          value={val(`ci:host:${h.id}`)} inherited={eff('ci:host', defaults.ci)} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`ci:host:${h.id}`, m)} />)}
+        <ModeRow testKey="ci:queue" label="CI queues (all)" sub="Jobs waiting for runners · queue monitor"
+          value={val('ci:queue')} inherited={defaults.ci} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('ci:queue', m)} />
+        {catalog.ciRepos.map((r) => <ModeRow key={`q:${r}`} testKey={`ci:queue:${r}`} label={`↳ Queue · ${r}`}
+          value={val(`ci:queue:${r}`)} inherited={eff('ci:queue', defaults.ci)} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`ci:queue:${r}`, m)} />)}
+        <ModeRow testKey="ci:job" label="CI failing jobs (all)" sub="Repeated workflow job failures"
+          value={val('ci:job')} inherited={defaults.ci} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('ci:job', m)} />
+        {catalog.ciRepos.map((r) => <ModeRow key={`j:${r}`} testKey={`ci:job:${r}`} label={`↳ Jobs · ${r}`}
+          value={val(`ci:job:${r}`)} inherited={eff('ci:job', defaults.ci)} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`ci:job:${r}`, m)} />)}
+      </div>
+
+      <div className="bg-panel-2 border border-line rounded p-3 divide-y divide-line">
+        <div className="label pb-1.5">AWS</div>
+        <ModeRow testKey="default:aws" label="AWS default" sub="Fallback for all AWS signals"
+          value={defaults.aws} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('aws', m)} />
+        <ModeRow testKey="aws:alarm" label="CloudWatch alarms" sub="Disk, CPU and custom alarms"
+          value={val('aws:alarm')} inherited={defaults.aws} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('aws:alarm', m)} />
+        {catalog.awsAlarms.map((a) => <ModeRow key={a} testKey={`aws:alarm:${a}`} label={`↳ ${a}`} sub="Active alarm override"
+          value={val(`aws:alarm:${a}`)} inherited={eff('aws:alarm', defaults.aws)} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`aws:alarm:${a}`, m)} />)}
+        <ModeRow testKey="aws:health" label="Instance health & events" sub="Impaired EC2 hosts, scheduled maintenance"
+          value={val('aws:health')} inherited={defaults.aws} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('aws:health', m)} />
+        <ModeRow testKey="aws:idle" label="Unused resources" sub="Unattached volumes and idle Elastic IPs"
+          value={val('aws:idle')} inherited={defaults.aws} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('aws:idle', m)} />
+        <ModeRow testKey="aws:monitor" label="AWS collection" sub="Stale or failed AWS collector"
+          value={val('aws:monitor')} inherited={defaults.aws} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('aws:monitor', m)} />
+      </div>
+
+      <div className="bg-panel-2 border border-line rounded p-3 divide-y divide-line">
+        <div className="label pb-1.5">Websites & release tasks</div>
+        <ModeRow testKey="default:website" label="Websites default" sub="Fallback for website checks"
+          value={defaults.website} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('website', m)} />
+        <ModeRow testKey="website:pages" label="Page checks (all sites)" sub="Reachability and page shape checks"
+          value={val('website:pages')} inherited={defaults.website} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('website:pages', m)} />
+        {catalog.websites.map((s) => <ModeRow key={s} testKey={`website:${s}`} label={`↳ ${s}`}
+          value={val(`website:${s}`)} inherited={eff('website:pages', defaults.website)} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`website:${s}`, m)} />)}
+        <ModeRow testKey="website:monitor" label="Website collector (status host)" sub="Timer / probe freshness on the status host"
+          value={val('website:monitor')} inherited={defaults.website} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('website:monitor', m)} />
+        <ModeRow testKey="default:maintenance" label="Release tasks default" sub="dash-network-go compatibility tasks"
+          value={defaults.maintenance} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('maintenance', m)} />
+        <ModeRow testKey="maintenance:platform" label="↳ Platform releases"
+          value={val('maintenance:platform')} inherited={defaults.maintenance} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('maintenance:platform', m)} />
+        <ModeRow testKey="maintenance:core" label="↳ Dash Core releases"
+          value={val('maintenance:core')} inherited={defaults.maintenance} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('maintenance:core', m)} />
+        <ModeRow testKey="maintenance:tenderdash" label="↳ Tenderdash releases"
+          value={val('maintenance:tenderdash')} inherited={defaults.maintenance} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('maintenance:tenderdash', m)} />
+      </div>
+    </div>
+
+    {!!extra.length && <div className="bg-panel-2 border border-line rounded p-3 divide-y divide-line">
+      <div className="label pb-1.5">Saved overrides for inactive targets</div>
+      {extra.map(([k, m]) => <div key={k} className="flex items-center justify-between gap-2 py-1.5 text-[12px]">
+        <span className="mono">{k} <span className={MODE_COLOR[m]}>({m})</span></span>
+        <button type="button" className="btn" disabled={busy} onClick={() => setTarget(k, null)}>Clear</button>
+      </div>)}
+    </div>}
+  </div>;
+}
+
 export default function Remediation() {
   const session = useSession();
   const { data, error, reload } = useResource(`/api/remediation/triage?view=${session.admin ? 'admin' : 'public'}`, (type) => type === 'remediation');
+  const [scopesOpen, setScopesOpen] = useState(false);
   const now = useNow(1000);
   useEffect(() => { const timer = setInterval(reload, 15_000); return () => clearInterval(timer); }, [reload]);
   if (!data?.counts) return <div className="pt-5"><h1 className="text-xl font-semibold">Faults and triage</h1><div className="mt-4">{error ? <Err error={error} /> : <Empty>Loading triage…</Empty>}</div></div>;
-  const c = data.counts, on = data.fixing === 'on', admin = !!session.admin && !data.public;
+  const c = data.counts, on = switchOn(data), admin = !!session.admin && !data.public;
   const incidents = [...data.incidents].sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state));
   const waiting = incidents.filter((i) => ['new', 'worse'].includes(i.state)), yours = incidents.filter((i) => i.state === 'needs_you');
   const active = incidents.filter((i) => ['working', 'fixed', 'noted'].includes(i.state));
   const worker = data.worker?.seenAt;
+  const policySum = admin ? summarizePolicy(data.control?.policy, on) : null;
+  const mutedCount = c.muted || 0;
   return <div className="pt-5">
     <div className="flex items-start justify-between gap-3 flex-wrap">
       <div><h1 className="text-xl font-semibold">Faults and triage</h1>
-        <p className="text-dim text-[12px] mt-1">Network, CI and AWS · what is new, what is being done about it, and what is already known</p></div>
+        <p className="text-dim text-[12px] mt-1">Networks, CI, AWS and websites · what is new, what is being done about it, and what is already known</p></div>
       <button className="btn" onClick={reload}>Refresh</button>
     </div>
     <div className="mt-4"><Err error={error} /></div>
@@ -176,21 +361,31 @@ export default function Remediation() {
       <Stat label="Being fixed" value={data.public ? '—' : c.working + c.fixed} level={c.working ? 'deploying' : undefined} sub={c.fixed ? `${c.fixed} fixed, being checked` : 'by the agent'} />
       <Stat label="Known" value={c.known} sub="filed with a reason" />
       <Stat label="Expected" value={c.expected} sub="follows from a known one" />
-      <Stat label="Held · review" value={`${c.held} · ${c.review}`} sub="operations · informational" />
+      <Stat label="Held · muted · review" value={`${c.held} · ${mutedCount} · ${c.review}`} sub="ops · policy · info" />
     </div>
     <div className={`panel mt-3 px-3 py-3 text-[12px] ${data.stale ? 'border-warn/50' : ''}`} role="status">
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <span className="font-semibold">Agent repair: <span className={on ? 'lv-ok' : 'text-dim'}>{on ? 'switched on' : 'switched off'}</span></span>
         {admin && <Switch data={data} reload={reload} />}
-        <span className="text-dim">{on ? 'New incidents are looked at, repaired where the agent may, and reported when it may not.' : 'New incidents are still looked at and announced. Nothing is repaired without a person.'}</span>
+        {admin && <button type="button" className="btn" onClick={() => setScopesOpen((v) => !v)} data-scopes-toggle>{scopesOpen ? 'Hide scopes' : 'Configure scopes…'}</button>}
+        <span className="text-dim">
+          {admin ? (on
+            ? (policySum.repairing.length ? `Repairing: ${policySum.repairing.join(', ')}.` : 'Master switch is ON, but no targets are set to Repair yet.')
+            : (policySum.repairing.length ? `Paused (${policySum.repairing.join(', ')} ready when switched on).` : 'New incidents are looked at and announced read-only.'))
+            : (on ? 'New incidents are looked at, repaired where allowed, and reported otherwise.' : 'New incidents are still looked at and announced. Nothing is repaired without a person.')}
+          {admin && policySum.muted.length > 0 && ` Muted: ${policySum.muted.join(', ')}.`}
+        </span>
       </div>
       <p className="mt-2 text-dim">
         <span title={clock(data.generatedAt)}>{c.faults} open fault{c.faults === 1 ? '' : 's'} · monitoring updated {ago(data.generatedAt, now)} ago</span>
         {c.settling > 0 && <span title={`A fault counts once it has lasted ${Math.round(data.settleSeconds / 60)} minutes without a break: one failed sample of a probe is not an incident`} data-settling> · {c.settling} seen for under {Math.round(data.settleSeconds / 60)} min, not counted yet</span>}
         {!data.public && <span title={worker ? clock(worker) : undefined}> · triage worker {worker ? `last asked ${ago(worker, now)} ago` : 'has not asked since the console started'}</span>}
+        {admin && data.control?.updatedAt && <span title={clock(data.control.updatedAt)}> · switch changed {ago(data.control.updatedAt, now)} ago{data.control.updatedBy ? ` by ${data.control.updatedBy}` : ''}</span>}
       </p>
       {data.stale && <p className="mt-2 lv-warn">Monitoring is stale or unavailable: this is the last list it produced, and nothing is opened, closed or announced until it reports again.</p>}
       {data.public && <p className="mt-2 text-dim">Public view: counts by network and area. Hosts, reasons and reports are for signed-in administrators.</p>}
+      {admin && !!data.control?.damaged?.length && <p className="mt-2 lv-warn" data-policy-damaged>The policy file has entries that cannot be read ({data.control.damaged.join(', ')}). Repair stays off until the policy is saved again; saving it drops those entries and keeps the rest.</p>}
+      {admin && scopesOpen && <PolicyControls data={data} reload={reload} />}
     </div>
     {!!data.maintenance?.length && <div className="panel mt-3 p-3 text-[12px]" data-operation-maintenance><b>Operation maintenance</b> · {data.maintenance.map((m) => m.network).join(', ')}. Expected downtime stays visible; faults on these networks are held, not announced or repaired, until the operation ends and fresh monitoring arrives.</div>}
 
@@ -210,15 +405,16 @@ export default function Remediation() {
           : <Empty>Nothing is filed as known. Open an incident and choose Known… to file it with a reason.</Empty>}</Section>
     </>}
     {!!data.held.length && <Section title="Held for an operation" right={<span className="text-dim text-[12px]">{c.held}</span>}><Groups groups={data.held} /></Section>}
+    {!!data.muted?.length && <Section title="Muted by policy" right={<span className="text-dim text-[12px]">{mutedCount}</span>}><Groups groups={data.muted} /></Section>}
     {!!data.review.length && <Section title="Review only" right={<span className="text-dim text-[12px]">{c.review}</span>}><Groups groups={data.review} /></Section>}
     {!!data.ended.length && <Section title="Ended this week" right={<span className="text-dim text-[12px]">{data.ended.length} newest</span>}>
       <div className="panel divide-y divide-line">{data.ended.map((e) => <div key={e.id} className="px-3 py-2 text-[12px] flex flex-wrap items-start gap-3">
-        <span className={`tag shrink-0 ${e.outcome === 'filed' ? 'text-dim' : 'lv-ok'}`}>{e.outcome === 'filed' ? 'Filed as known' : e.ledger?.state === 'fixed' ? 'Fixed' : 'Recovered'}</span>
+        <span className={`tag shrink-0 ${e.outcome === 'filed' || e.outcome === 'muted' ? 'text-dim' : 'lv-ok'}`}>{e.outcome === 'filed' ? 'Filed as known' : e.outcome === 'muted' ? 'Muted' : e.ledger?.state === 'fixed' ? 'Fixed' : 'Recovered'}</span>
         <span className="min-w-0 flex-1 break-words"><Severity level={e.severity} />{e.title} <span className="text-dim">· {e.kind}</span>{e.ledger?.summary && <span className="text-dim"> · {e.ledger.summary}</span>}</span>
         <span className="text-dim text-[11px]" title={clock(e.endedAt)}>{ago(e.endedAt, now)} ago</span>
       </div>)}</div></Section>}
     <p className="text-dim text-[11px] mt-4">
-      An incident is everything new on one network, CI host, repository queue, failing job or AWS resource. It opens once, however many faults join it, and closes when monitoring has seen none of them for an hour.
+      An incident is everything new on one network, CI host, repository queue, failing job, AWS resource or website. It opens once, however many faults join it, and closes when monitoring has seen none of them for an hour.
       Fixed means the agent changed something; only monitoring says it worked. A known entry lapses when nothing has matched it for a day, unless it is kept.
     </p>
   </div>;

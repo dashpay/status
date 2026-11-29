@@ -23,6 +23,7 @@ import { join } from 'node:path';
 import { readJSON, writeAtomic } from '../shared/settings.js';
 import { TITLES, wildcard } from './incidents.js';
 import { describe } from './remediation.js';
+import { defaultPolicy, resolveIssuePolicy } from './remediation-control.js';
 
 const RANK = { info: 0, warning: 1, critical: 2 };
 const rank = (severity) => RANK[severity] ?? 1;
@@ -32,6 +33,15 @@ const DOMAINS = ['network', 'ci', 'aws', 'maintenance', 'website'];
 // long: a fault that comes back within the hour is the same incident, with the
 // same Slack thread, not a new one.
 export const QUIET_MS = 60 * 60_000;
+// How long a muted incident waits for the agent thread the worker said is at
+// work on it. The worker hands a thread that has not ended after 45 minutes to
+// a person (THREAD_LIMIT, triage_worker.py) and believes an end on the second
+// of its looks, which are up to 15 minutes apart: 75 minutes at the outside,
+// and a margin. After that nobody is going to report, and it ends as muted.
+export const THREAD_WAIT_MS = 90 * 60_000;
+// The different things an incident's faults ask the policy, kept for the time
+// after its last fault has cleared. An incident with more is not kept track of.
+const MAX_ASKED = 20;
 // A known entry that has matched nothing for a day is dropped, so that the
 // same fault next month is new again. A standing entry is kept.
 export const LAPSE_MS = 24 * 3600_000;
@@ -125,8 +135,9 @@ export function groupOf(issue) {
 
 // One issue, one pile. A known entry is asked first, then what it covers; an
 // issue above the ceiling of every pattern that names it is new, and says which
-// entry it has outgrown.
-export function pileOf(issue, entries) {
+// entry it has outgrown. A target muted by remediation policy stays out of new
+// incidents (pile `muted`) while remaining visible on the page.
+export function pileOf(issue, entries, policy = null, mode = policy ? resolveIssuePolicy(policy.control, issue, policy) : null) {
   let outgrown = null;
   for (const [list, pile] of [['match', 'known'], ['covers', 'expected']]) {
     for (const entry of entries) for (const pattern of entry[list]) {
@@ -138,14 +149,19 @@ export function pileOf(issue, entries) {
   // Held, and named by an entry it reads worse than: said here too.
   if (issue.suppressed) return { pile: 'held', ...(outgrown ? { outgrown } : {}) };
   if (issue.severity === 'info' && issue.domain !== 'maintenance') return { pile: 'review' };
+  if (mode?.effective === 'mute') return { pile: 'muted', ...(outgrown ? { outgrown } : {}) };
   return { pile: 'new', ...(outgrown ? { outgrown } : {}) };
 }
 
 // Open issues with their pile. A host latte excluded from remediation is in no
-// pile: it is on the CI page, and nothing here acts on it.
-export function sort(issues, entries) {
+// pile: it is on the CI page, and nothing here acts on it. `mode`: what the
+// policy says about the issue, when there is a policy to ask.
+export function sort(issues, entries, policy = null) {
   return (Array.isArray(issues) ? issues : []).filter((i) => object(i) && i.status !== 'resolved' && !i.remediationExcluded && typeof i.id === 'string' && DOMAINS.includes(i.domain))
-    .map((issue) => ({ issue, ...pileOf(issue, entries) }));
+    .map((issue) => {
+      const mode = policy ? resolveIssuePolicy(policy.control, issue, policy) : null;
+      return { issue, ...pileOf(issue, entries, policy, mode), ...(mode ? { mode } : {}) };
+    });
 }
 
 // Incidents over time. `previous` is what was saved; the result is what to
@@ -168,9 +184,12 @@ export function advance(previous, sorted, now, settleMs = 0) {
   // An issue that is already part of an open incident has done its waiting.
   const since = new Map();
   for (const e of open.values()) for (const id of e.issues) since.set(id, iso(0));
-  const pending = {}, groups = new Map();
+  // A muted fault keeps its clock and opens nothing: it counts at once when it
+  // is unmuted, and for a visitor without an account it settles as any other.
+  // `mutedKeys`: the incidents (by key) that have such a fault now.
+  const pending = {}, groups = new Map(), mutedKeys = new Set();
   for (const s of sorted) {
-    if (s.pile !== 'new') continue;
+    if (s.pile !== 'new' && s.pile !== 'muted') continue;
     const id = s.issue.id, severity = Object.hasOwn(RANK, s.issue.severity) ? s.issue.severity : 'warning';
     const p = previous?.pending?.[id] ? { ...previous.pending[id] } : { since: since.get(id) || at, level: severity };
     if (rank(severity) > rank(p.level)) {
@@ -180,9 +199,11 @@ export function advance(previous, sorted, now, settleMs = 0) {
     pending[id] = p;
     if (now - Date.parse(p.since) < settleMs) continue;
     const group = groupOf(s.issue), key = JSON.stringify(group.key);
-    if (!groups.has(key)) groups.set(key, { group, items: [] });
+    if (s.pile === 'muted') { mutedKeys.add(key); continue; }
+    if (!groups.has(key)) groups.set(key, { group, items: [], modes: [] });
     // The severity that has held, not the one of this moment.
     groups.get(key).items.push({ ...s.issue, severity: p.level });
+    if (s.mode) groups.get(key).modes.push(s.mode);
   }
   const pile = new Map(sorted.map((s) => [s.issue.id, s.pile]));
   const outgrown = new Set(sorted.filter((s) => s.outgrown).map((s) => s.issue.id));
@@ -196,7 +217,7 @@ export function advance(previous, sorted, now, settleMs = 0) {
   const heldOf = (e, was) => e.issues.filter((id) => pile.get(id) === 'held'
     && (was.has(id) || !outgrown.has(id) || rank(reading.get(id)) <= rank(e.levels?.[id] ?? e.severity)));
   let unopened = 0;
-  for (const [key, { group, items }] of groups) {
+  for (const [key, { group, items, modes }] of groups) {
     const severity = worst(items.map((i) => i.severity)), things = [...new Set(items.map(thingOf))], ids = items.map((i) => i.id);
     let e = open.get(key);
     if (!e) {
@@ -219,6 +240,13 @@ export function advance(previous, sorted, now, settleMs = 0) {
     const levels = { ...e.levels }, kept = new Set(e.issues);
     for (const i of items) levels[i.id] = i.severity;
     e.levels = Object.fromEntries(Object.entries(levels).filter(([id]) => kept.has(id)));
+    // What its faults ask the policy, one of each kind: kept for the time
+    // after, when its last fault has cleared and the worker closes it. The
+    // answer is looked up again then, so a setting changed in between counts.
+    if (modes.length === items.length) {
+      const asked = [...new Map(items.map((i, n) => [`${modes[n].key}\n${modes[n].source}`, askedOf(i)])).values()];
+      if (asked.length <= MAX_ASKED) e.asked = asked; else delete e.asked;
+    }
   }
   for (const [key, e] of open) {
     if (groups.has(key)) continue;
@@ -229,16 +257,26 @@ export function advance(previous, sorted, now, settleMs = 0) {
     const held = heldOf(e, new Set(e.current || []));
     if (held.length) { e.current = held; e.clearSince = null; continue; }
     // Filed: what was new on the last look is known now. A fault that recovered
-    // beside a filed one is a recovery, and gets its quiet hour.
+    // beside one is a recovery, and gets its quiet hour.
     const filed = (e.current || []).some((id) => pile.get(id) === 'known' || pile.get(id) === 'expected');
+    // Muted: a fault of this incident is there and its target is muted, whether
+    // it was open on the last look or came back during the quiet hour. An
+    // incident is not called recovered while a fault of it is there.
+    const muted = !filed && mutedKeys.has(key);
+    // While the worker says an agent is at work on it, it is not ended under
+    // that thread: it waits as a held one does, and ends as muted when the
+    // worker has reported what came of it, or when the thread is older than
+    // the worker lets one become (a worker that lost track never reports).
+    if (muted && e.ledger?.state === 'working' && now - Date.parse(e.ledger.at) < THREAD_WAIT_MS) { e.clearSince = null; continue; }
     e.current = [];
-    if (!filed) {
+    if (!filed && !muted) {
       e.clearSince ??= at;
       if (now - Date.parse(e.clearSince) < QUIET_MS) continue;
     }
     open.delete(key);
-    const over = { ...e, endedAt: filed ? at : e.clearSince, outcome: filed ? 'filed' : 'recovered' };
+    const over = { ...e, endedAt: filed || muted ? at : e.clearSince, outcome: filed ? 'filed' : muted ? 'muted' : 'recovered' };
     delete over.levels;
+    delete over.asked;
     ended.push(over);
   }
   ended = ended.filter((e) => now - Date.parse(e.endedAt) <= ENDED_KEEP_MS).slice(-ENDED_MAX);
@@ -301,7 +339,15 @@ function validPending(value) {
 const validEpisode = (e) => (object(e) && /^[a-f0-9]{16}$/.test(e.id) && typeof e.key === 'string' && time(e.openedAt) && Number.isSafeInteger(e.revision)
   ? { id: e.id, key: e.key, title: str(e.title).slice(0, 300), kind: str(e.kind).slice(0, 40), openedAt: time(e.openedAt), severity: Object.hasOwn(RANK, e.severity) ? e.severity : 'warning', revision: e.revision,
     issues: strings(e.issues), things: strings(e.things), current: strings(e.current), clearSince: time(e.clearSince), ledger: validLedger(e.ledger),
-    ...(time(e.endedAt) ? { endedAt: time(e.endedAt), outcome: e.outcome === 'filed' ? 'filed' : 'recovered' } : validLevels(e.levels)) } : null);
+    ...(time(e.endedAt) ? { endedAt: time(e.endedAt), outcome: ['filed', 'muted'].includes(e.outcome) ? e.outcome : 'recovered' } : { ...validLevels(e.levels), ...validAsked(e.asked) }) } : null);
+// As much of a fault as the policy goes by (server/remediation-control.js).
+const askedOf = (i) => ({ domain: str(i.domain).slice(0, 40), scope: str(i.scope).slice(0, 512), target: str(i.target).slice(0, 512), code: str(i.code).slice(0, 80),
+  ...(typeof i.evidence?.repo === 'string' ? { evidence: { repo: i.evidence.repo.slice(0, 210) } } : {}) });
+// What an open incident's faults ask the policy (advance).
+function validAsked(list) {
+  const asked = (Array.isArray(list) ? list : []).filter(object).slice(0, MAX_ASKED).map(askedOf);
+  return asked.length ? { asked } : {};
+}
 // The severity each fault of an open incident had when it last counted.
 function validLevels(value) {
   const levels = Object.entries(object(value) ? value : {}).filter(([, level]) => Object.hasOwn(RANK, level)).slice(-500);
@@ -346,6 +392,7 @@ function project(issue, full) {
 // on. Without one configured nothing is woken and the worker's own timer finds
 // the incident a little later.
 export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = process.env.TRIAGE_HOOK || 'remediation', workersFile = process.env.TRIAGE_WORKERS_FILE,
+  control = () => ({ dispatch: 'off', policy: defaultPolicy() }), devnets = () => [], mainnets = () => [],
   settleMs = Number(process.env.TRIAGE_SETTLE_SECONDS ?? SETTLE_SECONDS) * 1000, log = (entry) => console.info(JSON.stringify(entry)), onChange = () => {} } = {}) {
   if (!Number.isFinite(settleMs) || settleMs < 0 || settleMs > 3600_000) settleMs = SETTLE_SECONDS * 1000;
   const knownPath = join(dataDir, 'remediation-known.json'), triagePath = join(dataDir, 'remediation-triage.json');
@@ -360,6 +407,12 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
   const saveTriage = (t) => writeAtomic(triagePath, JSON.stringify({ schemaVersion: 1, ...t }));
   const incidentState = () => readJSON(join(dataDir, 'incidents', 'state.json'));
   const fresh = (state, now) => Number.isFinite(Date.parse(state?.generatedAt)) && now - Date.parse(state.generatedAt) <= FRESH_MS && Date.parse(state.generatedAt) <= now + 60_000;
+  const readControl = (override) => {
+    const c = typeof override === 'function' ? override() : override;
+    if (c && typeof c === 'object') return c;
+    return typeof control === 'function' ? control() : control;
+  };
+  const policyCtx = (ctrl) => ({ control: ctrl || readControl(), devnets: typeof devnets === 'function' ? devnets() : devnets, mainnets: typeof mainnets === 'function' ? mainnets() : mainnets });
   let workerSeenAt = null;
 
   // Bring both files up to what monitoring says now, and wake the worker for
@@ -371,12 +424,16 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
   let snapshot = null;
   const memo = new Map();
   const changed = () => { memo.clear(); onChange(); };
-  const keep = (state, entries, triage) => (snapshot = { generatedAt: time(state?.generatedAt), entries, triage, sorted: sort(state?.issues, entries) });
+  const keep = (state, entries, triage, ctx) => {
+    memo.clear();
+    snapshot = { generatedAt: time(state?.generatedAt), entries, triage, sorted: sort(state?.issues, entries, ctx) };
+    return snapshot;
+  };
   function refresh() {
-    const now = clock(), state = incidentState();
+    const now = clock(), state = incidentState(), ctx = policyCtx();
     let entries = loadKnown();
     const before = loadTriage();
-    if (!fresh(state, now)) return keep(state, entries, before);
+    if (!fresh(state, now)) return keep(state, entries, before, ctx);
     // A file that cannot be written must not wake the worker on every look: what
     // was woken for is in that file.
     let saved = true;
@@ -387,7 +444,7 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
       save('known', () => saveKnown(entries));
       for (const d of lapsed.dropped) log({ event: 'triage-known-lapsed', entry: d.id, why: d.why, at: iso(now) });
     }
-    const next = advance(before, sort(state.issues, entries), now, settleMs);
+    const next = advance(before, sort(state.issues, entries, ctx), now, settleMs);
     const want = unattended(next.episodes), had = new Set(before.woken);
     const news = want.filter((w) => !had.has(w));
     // Kept: what is still unattended, so a restart does not wake for it twice.
@@ -397,28 +454,36 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
       const fired = hooks?.fire?.(hook, 'triage') || null;
       log({ event: 'triage-wake', hook, incidents: news.length, seq: fired?.seq ?? null, at: iso(now) });
     }
-    return keep(state, entries, triage);
+    return keep(state, entries, triage, ctx);
   }
 
   // The answer to "what is going on": incidents by what is happening to them,
   // then the piles. `full` is an administrator or the worker, and looks afresh.
   // Everyone else gets the last look, and the same answer for a few seconds.
-  // `dispatch` is asked only when an answer is made.
+  // `dispatch` (or `control`) is asked only when an answer is made.
   // `maintenance` gives the networks a console operation is running on (or has
   // just finished on): their faults are held, and the page and the worker are
   // told why.
-  function view({ full = false, visibleNetworks = [], dispatch = () => 'off', maintenance = () => ({}) } = {}) {
+  function view({ full = false, visibleNetworks = [], dispatch, control: controlArg, catalog = null, maintenance = () => ({}) } = {}) {
     const now = clock(), key = full ? null : [...visibleNetworks].sort().join('\n'), hit = full ? null : memo.get(key);
     if (hit && now - hit.at < PUBLIC_MS && now >= hit.at) return hit.value;
     const { generatedAt, entries, triage, sorted } = full || !snapshot ? refresh() : snapshot;
     const stale = !(generatedAt && now - Date.parse(generatedAt) <= FRESH_MS && Date.parse(generatedAt) <= now + 60_000);
-    const state = { generatedAt }, fixing = (typeof dispatch === 'function' ? dispatch() : dispatch) === 'on' ? 'on' : 'off', operations = maintenance();
+    const baseControl = readControl(controlArg);
+    const dispatchState = dispatch !== undefined ? (typeof dispatch === 'function' ? dispatch() : dispatch) : baseControl.dispatch;
+    const activeControl = { ...baseControl, dispatch: dispatchState === 'on' ? 'on' : 'off' };
+    const ctx = policyCtx(activeControl);
+    const state = { generatedAt }, master = activeControl.dispatch, operations = maintenance();
     const visible = new Set(visibleNetworks);
     const seen = sorted.filter((s) => full || s.issue.domain !== 'network' || visible.has(s.issue.scope));
     // New, and not there for long enough yet to count: listed nowhere, counted on their own.
-    const waiting = new Set(Object.entries(triage.pending || {}).filter(([, p]) => now - Date.parse(p.since) < settleMs).map(([id]) => id));
-    const of = (pile) => seen.filter((s) => s.pile === pile && !(pile === 'new' && waiting.has(s.issue.id)));
-    const settling = seen.filter((s) => s.pile === 'new' && waiting.has(s.issue.id)).length;
+    // (`settleMs > 0`: the look above stamps a fault a moment after `now` was read, and with no time to wait nothing waits.)
+    const waiting = new Set(Object.entries(triage.pending || {}).filter(([, p]) => settleMs > 0 && now - Date.parse(p.since) < settleMs).map(([id]) => id));
+    // Without an account nothing of the policy shows: what is muted is counted
+    // and listed as it would be with nothing muted.
+    const pileSeen = (s) => (!full && s.pile === 'muted' ? 'new' : s.pile);
+    const of = (pile) => seen.filter((s) => pileSeen(s) === pile && !(pile === 'new' && waiting.has(s.issue.id)));
+    const settling = seen.filter((s) => pileSeen(s) === 'new' && waiting.has(s.issue.id)).length;
     const byId = new Map(sorted.map((s) => [s.issue.id, s]));
     const stateOf = (e) => (e.ledger && e.ledger.revision >= e.revision ? e.ledger.state : e.ledger ? 'worse' : 'new');
     const incident = (e) => {
@@ -431,25 +496,42 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
       const held = mine.filter((s) => s.pile === 'held').map((s) => ({ ...s, filed: filedAsCounted(e, s.issue, entries) }));
       const first = current[0] || held.find((s) => !s.filed), group = first ? groupOf(first.issue) : null;
       const listed = (s) => ({ ...project(s.issue, true), ...(s.outgrown ? { outgrown: s.outgrown } : {}), ...(s.filed ? { filed: true } : {}) });
+      // What the policy says of it: by the faults it has now (open, else held,
+      // else muted and waiting for its thread), every one of them. With none
+      // left, by what its last faults asked (`asked`), answered by the policy
+      // and the switch as they are now: the worker closes a repaired incident
+      // after its fault has cleared.
+      const activeFaults = current.length ? current : held.length ? held : mine.filter((s) => s.pile === 'muted');
+      const resolutions = (activeFaults.length ? activeFaults.map((s) => s.issue) : e.asked || []).map((i) => resolveIssuePolicy(activeControl, i, ctx));
+      const incFixing = resolutions.length > 0 && resolutions.every((r) => r.fixing === 'on') ? 'on' : 'off';
+      const policy = resolutions[0] ? { key: resolutions[0].key, configured: resolutions[0].configured, effective: resolutions[0].effective, source: resolutions[0].source } : null;
       return { id: e.id, title: e.title, kind: e.kind, severity: e.severity, revision: e.revision, openedAt: e.openedAt, clearSince: e.clearSince, endedAt: e.endedAt || null, outcome: e.outcome || null,
-        state: e.endedAt ? 'ended' : stateOf(e), ledger: e.ledger, issues: current.map(listed), held: held.map(listed), seen: e.issues.length, canWiden: !!group?.wide };
+        state: e.endedAt ? 'ended' : stateOf(e), fixing: incFixing, policy, ledger: e.ledger, issues: current.map(listed), held: held.map(listed), seen: e.issues.length, canWiden: !!group?.wide };
     };
     const incidents = full ? triage.episodes.map(incident).sort((a, b) => rank(b.severity) - rank(a.severity) || a.openedAt.localeCompare(b.openedAt)) : [];
     const known = full ? entries.map((entry) => ({ ...entry, issues: seen.filter((s) => s.entry === entry.id && s.pile === 'known').map((s) => project(s.issue, true)),
       expected: seen.filter((s) => s.entry === entry.id && s.pile === 'expected').map((s) => project(s.issue, true)) })) : [];
     const count = (name) => incidents.filter((i) => i.state === name).length;
+    // `fixing` at the top is for a worker that knows no policy and goes by this
+    // one value for every incident: "on" only when the master switch is on and
+    // every incident of this answer may be repaired (with none, the switch
+    // alone: there is nothing to act on). The worker of this release goes by
+    // each incident's own `fixing`, and the page by `master`. Without an
+    // account it is the switch, as it always was.
+    const fixing = full ? (master === 'on' && incidents.every((i) => i.fixing === 'on') ? 'on' : 'off') : master;
     const answer = { schemaVersion: 1, public: !full, at: iso(now), generatedAt: state.generatedAt, stale, fixing,
+      ...(full ? { master, control: activeControl, ...(catalog ? { catalog: typeof catalog === 'function' ? catalog(sorted) : catalog } : {}) } : {}),
       worker: full ? { hook, seenAt: workerSeenAt === null ? null : iso(workerSeenAt) } : undefined,
       // Incidents that could not be opened because too many are open already.
       unopened: full ? triage.unopened || 0 : undefined,
       maintenance: Object.entries(object(operations) ? operations : {}).filter(([name, v]) => v?.active === true && (full || visible.has(name)))
         .map(([network, v]) => ({ network, ...(full ? { operations: Array.isArray(v.operations) ? v.operations : [] } : {}) })),
       counts: { new: full ? count('new') + count('worse') : listing(of('new'), false).length, working: count('working'), fixed: count('fixed'), needsYou: count('needs_you'), noted: count('noted'),
-        known: of('known').length, expected: of('expected').length, held: of('held').length, review: of('review').length, settling, faults: seen.length },
+        known: of('known').length, expected: of('expected').length, held: of('held').length, ...(full ? { muted: of('muted').length } : {}), review: of('review').length, settling, faults: seen.length },
       settleSeconds: Math.round(settleMs / 1000),
       incidents, ...(full ? {} : { new: listing(of('new'), false) }),
       known, knownOpen: full ? undefined : listing([...of('known'), ...of('expected')], false),
-      held: listing(of('held'), full), review: listing(of('review'), full),
+      held: listing(of('held'), full), muted: full ? listing(of('muted'), true) : undefined, review: listing(of('review'), full),
       ended: full ? triage.ended.slice(-50).reverse().map((e) => ({ id: e.id, title: e.title, kind: e.kind, severity: e.severity, openedAt: e.openedAt, endedAt: e.endedAt, outcome: e.outcome, ledger: e.ledger })) : [] };
     if (!full) { if (memo.size > 50) memo.clear(); memo.set(key, { at: now, value: answer }); }
     return answer;

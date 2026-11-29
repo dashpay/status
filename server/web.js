@@ -17,7 +17,7 @@ import { remediationView } from './remediation.js';
 import { receiveRelease } from './release-webhook.js';
 import { createHooks } from './hooks.js';
 import { createTriage } from './triage.js';
-import { loadControl, setDispatch } from './remediation-control.js';
+import { loadControl, setDispatch, updatePolicy } from './remediation-control.js';
 import { clearActivity, loadActivity } from './remediation-activity.js';
 import { publicInventory } from './aws-public.js';
 import { COMPONENTS, COMPONENT_REPOS, accessFor, adminFor, keepNewerDevnetVersions, memberOf, operatorFor, patchDevnetVersions, readJSON, readSettings, saveSettings, validateSettings, writeAtomic } from '../shared/settings.js';
@@ -94,7 +94,12 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   } });
   // Triage of what monitoring reports (server/triage.js). A new incident wakes
   // the worker through a console hook; a change refreshes the page.
-  const triage = createTriage({ dataDir, clock, hooks, hook: triageHook, workersFile: triageWorkersFile, ...(triageSettleMs === undefined ? {} : { settleMs: triageSettleMs }), onChange: () => {
+  const mainnets = () => reloadSettings().networks.filter((n) => n.chainType === 'mainnet').map((n) => n.name);
+  const triage = createTriage({ dataDir, clock, hooks, hook: triageHook, workersFile: triageWorkersFile,
+    control: () => loadControl(dataDir),
+    devnets: () => reloadSettings().networks.filter((n) => n.chainType === 'devnet').map((n) => n.name),
+    mainnets,
+    ...(triageSettleMs === undefined ? {} : { settleMs: triageSettleMs }), onChange: () => {
     clearTimeout(debounce.get('triage'));
     debounce.set('triage', setTimeout(() => push('remediation', { at: new Date(clock()).toISOString() }), 300));
   } });
@@ -625,15 +630,67 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     } catch (e) { res.status(404).json({ error: e.message }); }
   });
 
-  // The repair switch: administrators only. It is a file of its own
-  // (server/remediation-control.js) and takes effect at once: triage answers
-  // with it as `fixing`, and that is all the worker goes by.
-  app.post('/api/remediation/dispatch', ...adminWrite, (req, res) => {
-    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
-    const control = setDispatch(dataDir, req.body.enabled, req.session.user.login, clock());
+  // The repair switch and per-target remediation policy: administrators only.
+  // Both live in remediation-control.json (server/remediation-control.js) and
+  // take effect at once: triage sorts muted targets aside, computes `fixing`
+  // per incident, and wakes the worker if an unmuted fault becomes new.
+  const policyCatalog = (sorted = []) => {
+    const s = reloadSettings();
+    const excluded = new Set(Array.isArray(s.remediation?.excludedCiHosts) ? s.remediation.excludedCiHosts : []);
+    const networks = s.networks.map((n) => ({ name: n.name, displayName: n.displayName || n.name, chainType: n.chainType || (n.name.startsWith('devnet-') ? 'devnet' : n.name) }));
+    const reporters = readJSON(join(dataDir, 'ci', 'reporters.json'), {});
+    const hostMap = new Map();
+    for (const [id, r] of Object.entries(reporters || {})) if (!excluded.has(id)) hostMap.set(id, r?.label || id);
+    const repoSet = new Set();
+    const siteSet = new Set(['www.dash.org']);
+    const alarmSet = new Set();
+    for (const { issue } of sorted) {
+      if (issue.domain === 'ci') {
+        if (issue.code === 'queue_wait' || issue.code === 'job_failed') {
+          const repo = (typeof issue.evidence?.repo === 'string' && issue.evidence.repo) || String(issue.target || '').split('/').slice(0, 2).join('/');
+          if (repo.includes('/')) repoSet.add(repo);
+        } else if (issue.code !== 'queue_stale' && issue.scope && !excluded.has(issue.scope) && !hostMap.has(issue.scope)) {
+          hostMap.set(issue.scope, issue.scope);
+        }
+      } else if (issue.domain === 'website' && issue.code !== 'website_stale' && issue.scope) {
+        siteSet.add(issue.scope);
+      } else if (issue.domain === 'aws' && issue.code === 'aws_alarm' && issue.target) {
+        alarmSet.add(issue.target);
+      }
+    }
+    try {
+      const ciSum = ci.summary({ admin: true });
+      for (const w of ciSum?.workflows || []) if (w?.repo) repoSet.add(w.repo);
+      for (const j of ciSum?.recent || []) if (j?.repo) repoSet.add(j.repo);
+      for (const q of orgQueue.summary({ full: true })?.queued || []) if (q?.repo) repoSet.add(q.repo);
+    } catch { /* CI data optional */ }
+    const ciHosts = [...hostMap.entries()].map(([id, label]) => ({ id, label })).sort((a, b) => a.id.localeCompare(b.id));
+    return { networks, ciHosts, ciRepos: [...repoSet].sort(), websites: [...siteSet].sort(), awsAlarms: [...alarmSet].sort() };
+  };
+  // The change is in the file: whatever the look afterwards runs into, the
+  // answer is what was saved, not an error for a change that took effect.
+  const saved = (res, control) => {
+    // Entries of a hand-edited policy that could not be read went with this write: on record.
+    if (control.dropped) console.info(JSON.stringify({ event: 'remediation-policy-entries-dropped', dropped: control.dropped, seq: control.seq, by: control.updatedBy, at: control.updatedAt }));
+    try { triage.refresh(); } catch (e) { console.info(JSON.stringify({ event: 'remediation-refresh-failed', error: String(e.message).slice(0, 200), at: new Date(clock()).toISOString() })); }
     push('remediation', { at: new Date(clock()).toISOString() });
     res.json({ control });
+  };
+  app.post('/api/remediation/dispatch', ...adminWrite, (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
+    let control;
+    // Refused while the policy file has entries that cannot be read.
+    try { control = setDispatch(dataDir, req.body.enabled, req.session.user.login, clock(), { mainnets: mainnets() }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    saved(res, control);
   });
+  const savePolicy = (replace) => (req, res) => {
+    let control;
+    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace, mainnets: mainnets() }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    console.info(JSON.stringify({ event: 'remediation-policy-changed', dispatch: control.dispatch, seq: control.seq, by: control.updatedBy, at: control.updatedAt }));
+    saved(res, control);
+  };
+  app.patch('/api/remediation/policy', ...adminWrite, savePolicy(false));
+  app.put('/api/remediation/policy', ...adminWrite, savePolicy(true));
   app.post('/api/remediation/activity/clear', ...adminWrite, (req, res) => {
     const activityHistory = clearActivity(dataDir, loadIncidentState(dataDir), req.session.user.login, clock());
     push('remediation', { at: new Date(clock()).toISOString() });
@@ -663,7 +720,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     // Without an account the answer is the last look, kept for a few seconds:
     // such a request sorts nothing, writes nothing and wakes nobody.
     res.set('Cache-Control', 'private, no-store').vary('Cookie').json(triage.view({ full, visibleNetworks: visible(req).map((n) => n.name),
-      dispatch: () => loadControl(dataDir).dispatch, maintenance: () => operationMaintenance(dataDir, settings, clock()) }));
+      control: () => loadControl(dataDir), catalog: full ? policyCatalog : null,
+      maintenance: () => operationMaintenance(dataDir, settings, clock()) }));
   });
   app.post('/api/remediation/known', triageActor, (req, res) => triaged(res, () => ({ entry: triage.file(req.body, req.actor, { worker: !!req.worker }) }), 201));
   app.patch('/api/remediation/known/:id', triageActor, (req, res) => triaged(res, () => ({ entry: triage.attach(req.params.id, req.body, req.actor, { worker: !!req.worker }) })));

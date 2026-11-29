@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { advance, createTriage, groupOf, lapse, matches, pileOf, sort, unattended, validPattern, LAPSE_MS, MAX_OPEN, QUIET_MS } from './triage.js';
+import { advance, createTriage, groupOf, lapse, matches, pileOf, sort, unattended, validPattern, LAPSE_MS, MAX_OPEN, QUIET_MS, THREAD_WAIT_MS } from './triage.js';
 import { createHooks } from './hooks.js';
 import { createWeb } from './web.js';
 import { DEFAULT_SETTINGS } from '../shared/settings.js';
@@ -692,4 +692,314 @@ test('over HTTP: an administrator files, the worker reports, and nobody else rea
     // Hiding a whole domain is refused, whoever asks.
     assert.equal((await fetch(`${base}/api/remediation/known`, json('POST', { reason: 'everything', match: [{ domain: 'ci', scope: '*', target: '*', code: '*', name: '*', severity: 'critical' }] }, worker))).status, 400);
   } finally { app.close(); server.close(); f.done(); }
+});
+
+test('remediation policy: mute hides faults without waking, per-incident fixing tracks master switch + scopes', async () => {
+  const f = fixture();
+  let t = T0;
+  const hooks = { seq: 0, fire() { this.seq += 1; return { seq: this.seq }; } };
+  let ctrl = { dispatch: 'on', policy: { defaults: { network: 'observe', devnet: 'mute', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe' }, targets: { 'network:mainnet': 'repair', 'network:testnet': 'observe', 'ci:host:ubuntu-server-2': 'repair' } } };
+  const triage = createTriage({ dataDir: f.dataDir, clock: () => t, hooks, settleMs: 0, control: () => ctrl, devnets: () => ['devnet-humid'], log: () => {} });
+  const issues = [
+    issue('network', 'mainnet', 'observer', 'host_health', 'critical'),
+    issue('network', 'testnet', 'hp-masternode-1', 'host_health', 'warning'),
+    issue('network', 'devnet-humid', 'validators-001', 'host_health', 'critical'),
+    issue('ci', 'ubuntu-server-2', 'runner-1', 'runner_offline', 'warning'),
+  ];
+  f.state(issues, t);
+  const v1 = triage.view({ full: true });
+  assert.deepEqual([v1.master, v1.fixing], ['on', 'off'], 'the switch is on; the one value for every incident is off while testnet may only be looked at');
+  assert.equal(v1.counts.muted, 1);
+  assert.equal(v1.muted.length, 1);
+  assert.equal(v1.muted[0].title, 'devnet-humid');
+  assert.equal(v1.incidents.length, 3, 'muted devnet-humid opened no incident');
+  const byTitle = Object.fromEntries(v1.incidents.map((i) => [i.title, i]));
+  assert.equal(byTitle.mainnet.fixing, 'on');
+  assert.equal(byTitle.testnet.fixing, 'off');
+  assert.equal(byTitle['ubuntu-server-2'].fixing, 'on');
+  assert.equal(byTitle.mainnet.policy.key, 'network:mainnet');
+
+  // Muting testnet closes its open incident immediately as muted and moves its fault to muted.
+  t += 10_000;
+  ctrl = { ...ctrl, policy: { ...ctrl.policy, targets: { ...ctrl.policy.targets, 'network:testnet': 'mute' } } };
+  f.state(issues, t);
+  const v2 = triage.view({ full: true });
+  assert.equal(v2.counts.muted, 2);
+  assert.equal(v2.incidents.some((i) => i.title === 'testnet'), false);
+  assert.equal(v2.ended.find((e) => e.title === 'testnet')?.outcome, 'muted');
+
+  // Master switch off drops mainnet & ubuntu-server-2 to fixing=off while muted stays muted.
+  ctrl = { ...ctrl, dispatch: 'off' };
+  const v3 = triage.view({ full: true });
+  assert.equal(v3.fixing, 'off');
+  assert.equal(v3.incidents.every((i) => i.fixing === 'off'), true);
+  assert.equal(v3.counts.muted, 2);
+  f.done();
+});
+
+// A fixture whose policy is a variable of the test: `f.ctrl` is read on every look.
+function policed(settleMs = 0, devnets = ['devnet-x']) {
+  const f = fixture();
+  f.ctrl = { dispatch: 'off', policy: { defaults: { network: 'observe', devnet: 'observe', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe' }, targets: {} } };
+  f.set = (dispatch, targets = f.ctrl.policy.targets, defaults = {}) => { f.ctrl = { dispatch, policy: { defaults: { ...f.ctrl.policy.defaults, ...defaults }, targets } }; };
+  f.triage = createTriage({ dataDir: f.dataDir, clock: () => f.tick(0), hooks: { fire: (name, event) => { f.fired.push([name, event]); return { seq: f.fired.length }; } }, hook: 'remediation', settleMs,
+    control: () => f.ctrl, devnets: () => devnets, mainnets: () => ['mainnet'], log: () => {} });
+  f.full = () => f.triage.view({ full: true });
+  return f;
+}
+
+test('the one value for a worker that knows no policy is "on" only when every incident may be repaired', () => {
+  const f = policed();
+  try {
+    const testnet = issue('network', 'testnet', 'hp-1', 'host_health'), devnet = issue('network', 'devnet-x', 'v-1', 'host_health');
+    f.set('on', { 'network:testnet': 'observe', 'network:devnet-x': 'repair' });
+    f.state([testnet, devnet]);
+    let v = f.full();
+    assert.deepEqual(Object.fromEntries(v.incidents.map((i) => [i.title, i.fixing])), { testnet: 'off', 'devnet-x': 'on' });
+    assert.deepEqual([v.master, v.fixing], ['on', 'off'], 'applied to every incident, "on" would repair testnet');
+    // Only what may be repaired is open: now the one value can say so.
+    f.tick(1000); f.state([devnet]);
+    f.set('on', { 'network:testnet': 'mute', 'network:devnet-x': 'repair' });
+    f.tick(1000); f.state([testnet, devnet]);
+    v = f.full();
+    assert.deepEqual([v.incidents.map((i) => i.title), v.master, v.fixing], [['devnet-x'], 'on', 'on']);
+    // Nothing open: there is nothing to act on, and it is the switch.
+    f.set('on', { 'network:testnet': 'mute', 'network:devnet-x': 'mute' });
+    f.tick(1000); f.state([testnet, devnet]);
+    v = f.full();
+    assert.deepEqual([v.incidents.length, v.master, v.fixing], [0, 'on', 'on']);
+    f.set('off', { 'network:devnet-x': 'repair' });
+    f.tick(1000); f.state([devnet]);
+    v = f.full();
+    assert.deepEqual([v.incidents.map((i) => i.fixing), v.master, v.fixing], [['off'], 'off', 'off']);
+    // Without an account it is the switch, as before, and `master` is not a field.
+    f.set('on', { 'network:testnet': 'observe' });
+    f.tick(6000); f.state([testnet]); f.full();
+    const open = f.triage.view({ full: false, visibleNetworks: ['testnet'] });
+    assert.deepEqual([open.fixing, 'master' in open, 'control' in open], ['on', false, false]);
+  } finally { f.done(); }
+});
+
+test('without an account nothing of the policy shows: what is muted is counted and settles as if nothing were', () => {
+  const issues = [issue('network', 'testnet', 'hp-1', 'host_health'), issue('network', 'mainnet', 'm-1', 'host_health'), issue('ci', 'runner-a', 'r1', 'runner_offline'), issue('aws', 'us-west-2', 'vol-1', 'idle_volume', 'info')];
+  const answers = (targets, defaults) => {
+    const f = policed(180_000);
+    try {
+      f.set('off', targets, defaults);
+      const out = [];
+      // A first look, one before the faults have lasted, one after.
+      for (const wait of [0, 60_000, 200_000]) {
+        f.tick(wait); f.state(issues); f.full();
+        out.push(f.triage.view({ full: false, visibleNetworks: ['testnet', 'mainnet'] }), f.triage.view({ full: false, visibleNetworks: [] }));
+      }
+      return out;
+    } finally { f.done(); }
+  };
+  const plain = answers({}, {}), muted = answers({ 'network:testnet': 'mute' }, { ci: 'mute' });
+  assert.deepEqual(muted, plain, 'field by field the answer a visitor gets when nothing is muted');
+  const last = muted[4];
+  assert.deepEqual(Object.keys(JSON.parse(JSON.stringify(last))).sort(), ['at', 'counts', 'ended', 'fixing', 'generatedAt', 'held', 'incidents', 'known', 'knownOpen', 'maintenance', 'new', 'public', 'review', 'schemaVersion', 'settleSeconds', 'stale']);
+  assert.deepEqual(Object.keys(last.counts).sort(), ['expected', 'faults', 'fixed', 'held', 'known', 'needsYou', 'new', 'noted', 'review', 'settling', 'working']);
+  assert.deepEqual([muted[0].counts.settling, muted[0].new, last.counts.settling, last.new.map((g) => [g.title, g.count])], [3, [], 0, [['testnet', 1], ['mainnet', 1], ['CI', 1]]]);
+});
+
+test('an administrator sees what is muted; a fault muted before it had lasted counts at once when it is unmuted later', () => {
+  const f = policed(180_000);
+  try {
+    const a = issue('network', 'testnet', 'hp-1', 'host_health');
+    f.set('off', { 'network:testnet': 'mute' });
+    f.state([a]); f.full();
+    f.tick(200_000); f.state([a]);
+    let v = f.full();
+    assert.deepEqual([v.counts.muted, v.muted.map((g) => g.title), v.incidents.length, v.counts.settling, f.fired.length], [1, ['testnet'], 0, 0, 0]);
+    f.set('off', {});
+    f.tick(1000); f.state([a]);
+    v = f.full();
+    assert.deepEqual([v.incidents.map((i) => i.title), v.counts.muted, f.fired.length], [['testnet'], 0, 1], 'it has been there for longer than a fault has to last');
+  } finally { f.done(); }
+});
+
+test('muting does not end an incident under a running agent thread: it waits, and ends as muted when the worker has reported', () => {
+  const f = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    f.set('on', { 'network:devnet-x': 'repair' });
+    f.state([a]);
+    const first = f.full().incidents[0];
+    f.triage.report(first.id, { state: 'working', summary: 'The agent is looking at it.', thread: 't-1' }, 'worker');
+    f.set('on', { 'network:devnet-x': 'mute' });
+    f.tick(10_000); f.state([a]);
+    let v = f.full();
+    assert.deepEqual([v.incidents.map((i) => [i.id, i.state, i.fixing, i.policy.effective]), v.ended.length, v.counts.muted], [[[first.id, 'working', 'off', 'mute']], 0, 1], 'still open, and no longer to be repaired');
+    assert.equal(f.fired.length, 1, 'muting wakes nobody');
+    // It waits as long as a thread may run: past the quiet hour, short of the limit.
+    f.tick(THREAD_WAIT_MS - 60_000); f.state([a]);
+    assert.ok(THREAD_WAIT_MS > QUIET_MS);
+    assert.deepEqual(f.full().incidents.map((i) => i.state), ['working']);
+    // The worker reports what came of it: now it ends, as muted, with that report.
+    f.triage.report(first.id, { state: 'needs_you', summary: 'Core will not start.' }, 'worker');
+    f.tick(1000); f.state([a]);
+    v = f.full();
+    assert.deepEqual([v.incidents.length, v.ended.map((e) => [e.id, e.outcome, e.ledger.state])], [0, [[first.id, 'muted', 'needs_you']]]);
+  } finally { f.done(); }
+  // Unmuted while it waits: the same incident goes on, with no second announcement.
+  const g = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    g.state([a]);
+    const first = g.full().incidents[0];
+    g.triage.report(first.id, { state: 'working', summary: 'looking' }, 'worker');
+    g.set('off', { 'network:devnet-x': 'mute' }); g.tick(10_000); g.state([a]); g.full();
+    g.set('off', {}); g.tick(10_000); g.state([a]);
+    const v = g.full();
+    assert.deepEqual([v.incidents.map((i) => [i.id, i.revision, i.state]), v.ended.length, g.fired.length], [[[first.id, 1, 'working']], 0, 1]);
+  } finally { g.done(); }
+  // In every other state the thread is done or was never started: muting ends it at once.
+  for (const state of [null, 'fixed', 'needs_you', 'noted']) {
+    const h = policed();
+    try {
+      const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+      h.state([a]);
+      const first = h.full().incidents[0];
+      if (state) h.triage.report(first.id, { state, summary: 's' }, 'worker');
+      h.set('off', { 'network:devnet-x': 'mute' }); h.tick(10_000); h.state([a]);
+      const v = h.full();
+      assert.deepEqual([v.incidents.length, v.ended.map((e) => e.outcome)], [0, ['muted']], String(state));
+    } finally { h.done(); }
+  }
+});
+
+test('an incident is not called recovered while a fault of it is there and muted', () => {
+  const f = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    f.state([a]); f.full();
+    f.tick(10_000); f.state([]);
+    assert.ok(f.full().incidents[0].clearSince, 'its fault cleared: the quiet hour runs');
+    // Muted during that hour, and the fault comes back.
+    f.set('off', { 'network:devnet-x': 'mute' });
+    f.tick(10_000); f.state([a]);
+    let v = f.full();
+    assert.deepEqual([v.incidents.length, v.ended.map((e) => e.outcome), v.counts.muted], [0, ['muted'], 1]);
+    // The same when it comes back as a new issue of the same network.
+    const g = policed();
+    try {
+      const b = issue('network', 'devnet-x', 'v-1', 'host_health');
+      g.state([b]); g.full(); g.tick(10_000); g.state([]); g.full();
+      g.set('off', { 'network:devnet-x': 'mute' });
+      g.tick(10_000); g.state([issue('network', 'devnet-x', 'v-2', 'endpoint_failed')]);
+      v = g.full();
+      assert.deepEqual([v.incidents.length, v.ended.map((e) => e.outcome)], [0, ['muted']]);
+    } finally { g.done(); }
+    // A fault that went away for good is a recovery, muted target or not.
+    const h = policed();
+    try {
+      const c = issue('network', 'devnet-x', 'v-1', 'host_health');
+      h.state([c]); h.full(); h.tick(10_000); h.state([]); h.full();
+      h.set('off', { 'network:devnet-x': 'mute' });
+      h.tick(QUIET_MS); h.state([]);
+      assert.deepEqual(h.full().ended.map((e) => e.outcome), ['recovered']);
+    } finally { h.done(); }
+  } finally { f.done(); }
+});
+
+test('an incident whose last fault has cleared keeps what the policy said of it, for the worker that closes it', () => {
+  const f = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    f.set('on', { 'network:devnet-x': 'repair' });
+    f.state([a]);
+    const first = f.full().incidents[0];
+    assert.deepEqual([first.fixing, first.policy], ['on', { key: 'network:devnet-x', configured: 'repair', effective: 'repair', source: 'network:devnet-x' }]);
+    f.triage.report(first.id, { state: 'working', summary: 'repairing' }, 'worker');
+    f.tick(60_000); f.state([]);
+    let v = f.full();
+    assert.deepEqual([v.incidents[0].issues.length, v.incidents[0].fixing, v.incidents[0].policy], [0, 'on', first.policy], 'the repair it was opened under');
+    assert.equal(v.fixing, 'on');
+    // Kept in the file, so a restart of the console does not lose it; and the switch still counts.
+    assert.deepEqual(JSON.parse(readFileSync(join(f.dataDir, 'remediation-triage.json'), 'utf8')).episodes[0].asked, [{ domain: 'network', scope: 'devnet-x', target: 'v-1', code: 'host_health' }]);
+    f.set('off', { 'network:devnet-x': 'repair' });
+    v = f.full();
+    assert.deepEqual([v.incidents[0].fixing, v.incidents[0].policy.effective], ['off', 'observe']);
+    // One that was only looked at stays so.
+    const g = policed();
+    try {
+      const b = issue('network', 'testnet', 'hp-1', 'host_health');
+      g.set('on', {});
+      g.state([b]); g.full(); g.tick(60_000); g.state([]);
+      assert.deepEqual([g.full().incidents[0].fixing, g.full().incidents[0].policy.configured], ['off', 'observe']);
+    } finally { g.done(); }
+  } finally { f.done(); }
+});
+
+test('a muted incident does not wait for ever on a thread the worker never reports on again', () => {
+  const f = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    f.set('on', { 'network:devnet-x': 'repair' });
+    f.state([a]);
+    const first = f.full().incidents[0];
+    f.triage.report(first.id, { state: 'working', summary: 'The agent is looking at it.', thread: 't-1' }, 'worker');
+    f.set('on', { 'network:devnet-x': 'mute' });
+    f.tick(THREAD_WAIT_MS - 1000); f.state([a]);
+    assert.deepEqual(f.full().incidents.map((i) => [i.id, i.state]), [[first.id, 'working']], 'as long as the worker lets a thread run, and a margin');
+    // The worker lost track of it: no report comes. It ends as muted, with what was last said.
+    f.tick(2000); f.state([a]);
+    let v = f.full();
+    assert.deepEqual([v.incidents.length, v.ended.map((e) => [e.id, e.outcome, e.ledger.state]), f.fired.length], [0, [[first.id, 'muted', 'working']], 1]);
+    // Unmuted after that, the fault is a new incident: announced, and somebody looks.
+    f.set('on', { 'network:devnet-x': 'observe' });
+    f.tick(1000); f.state([a]);
+    v = f.full();
+    assert.deepEqual([v.incidents.map((i) => [i.id === first.id, i.state, i.revision]), f.fired.length], [[[false, 'new', 1]], 2]);
+  } finally { f.done(); }
+  // A thread started again later (the incident had got worse) is waited for from its own start.
+  const g = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    g.state([a]);
+    const first = g.full().incidents[0];
+    g.triage.report(first.id, { state: 'working', summary: 'first look' }, 'worker');
+    g.tick(THREAD_WAIT_MS); g.state([a]); g.full();
+    g.triage.report(first.id, { state: 'working', summary: 'second look' }, 'worker');
+    g.set('off', { 'network:devnet-x': 'mute' });
+    g.tick(THREAD_WAIT_MS - 1000); g.state([a]);
+    assert.deepEqual(g.full().incidents.map((i) => i.state), ['working']);
+    g.tick(2000); g.state([a]);
+    assert.deepEqual(g.full().ended.map((e) => e.outcome), ['muted']);
+  } finally { g.done(); }
+});
+
+test('a setting changed after the last fault cleared counts for the incident that is still open', () => {
+  const f = policed();
+  try {
+    const a = issue('network', 'devnet-x', 'v-1', 'host_health');
+    f.set('on', { 'network:devnet-x': 'repair' });
+    f.state([a]);
+    const first = f.full().incidents[0];
+    f.triage.report(first.id, { state: 'working', summary: 'repairing' }, 'worker');
+    f.tick(60_000); f.state([]);
+    assert.deepEqual([f.full().incidents[0].fixing, f.full().fixing], ['on', 'on']);
+    // Set to Observe in the quiet hour: the page and the one value for an old worker say so at once.
+    f.set('on', { 'network:devnet-x': 'observe' });
+    f.tick(10_000); f.state([]);
+    let v = f.full();
+    assert.deepEqual([v.incidents[0].fixing, v.incidents[0].policy, v.fixing], ['off', { key: 'network:devnet-x', configured: 'observe', effective: 'observe', source: 'network:devnet-x' }, 'off']);
+    // And back: by the default this time.
+    f.set('on', {}, { devnet: 'repair' });
+    v = f.full();
+    assert.deepEqual([v.incidents[0].fixing, v.incidents[0].policy.source], ['on', 'default:devnet']);
+  } finally { f.done(); }
+  // An incident of several kinds of fault is repairable when every one of them is, also after they cleared.
+  const g = policed();
+  try {
+    const job = (host) => issue('ci', host, `dashpay/platform/${host}/r/1`, 'job_failed', 'warning', { evidence: { repo: 'dashpay/platform', jobName: 'build' } });
+    g.set('on', { 'ci:job': 'repair' });
+    g.state([job('runner-a'), job('runner-b')]);
+    assert.deepEqual(g.full().incidents.map((i) => i.fixing), ['on']);
+    g.tick(60_000); g.state([]);
+    assert.deepEqual(g.full().incidents.map((i) => i.fixing), ['on']);
+    g.set('on', { 'ci:job': 'repair', 'ci:host:runner-b': 'observe' });
+    assert.deepEqual(g.full().incidents.map((i) => i.fixing), ['off'], 'one of the hosts it ran on is to be looked at only');
+  } finally { g.done(); }
 });
