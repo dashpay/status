@@ -144,12 +144,18 @@ function Groups({ groups }) {
   </details>)}</div>;
 }
 
+// Whether the master switch is on. `master` is the switch itself; `fixing` at
+// the top of the answer is "off" while any open incident may not be repaired
+// (it is what a worker without the policy goes by), and is all a visitor
+// without an account is given.
+const switchOn = (data) => (data.master ?? data.fixing) === 'on';
+
 // Master repair switch: flipping it off drops every `repair` target to
 // `observe` without discarding per-target scopes.
 function Switch({ data, reload }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
-  const on = data.fixing === 'on';
+  const on = switchOn(data);
   const flip = async () => {
     if (!window.confirm(on ? 'Switch agent repair off? Your per-target selections are kept, muted targets stay muted, and nothing is repaired until switched back on. A repair already running finishes.'
       : 'Switch agent repair on? Targets set to Repair below will then allow autonomous repairs; targets set to Observe stay read-only.')) return;
@@ -215,7 +221,7 @@ function PolicyControls({ data, reload }) {
   const defaults = { network: 'observe', devnet: 'observe', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe', ...policy.defaults };
   const targets = policy.targets || {};
   const catalog = data.catalog || { networks: [], ciHosts: [], ciRepos: [], websites: ['www.dash.org'], awsAlarms: [] };
-  const masterOn = data.fixing === 'on';
+  const masterOn = switchOn(data);
 
   const patch = async (body) => {
     setBusy(true); setError(null);
@@ -248,8 +254,13 @@ function PolicyControls({ data, reload }) {
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <div className="bg-panel-2 border border-line rounded p-3 divide-y divide-line">
         <div className="label pb-1.5">Networks</div>
-        {mainNets.map((n) => <ModeRow key={n.name} testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`network:${n.name}`}
-          value={val(`network:${n.name}`)} inherited={defaults.network} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />)}
+        {mainNets.map((n) => {
+          // Mainnet is repaired only when Repair is chosen on its own row: it
+          // inherits Mute or Observe, never Repair.
+          const mainnet = n.chainType === 'mainnet' || n.name === 'mainnet';
+          return <ModeRow key={n.name} testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`network:${n.name}${mainnet ? ' · repair only when chosen here' : ''}`}
+            value={val(`network:${n.name}`)} inherited={mainnet && defaults.network === 'repair' ? 'observe' : defaults.network} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />;
+        })}
         {devnets.map((n) => <ModeRow key={n.name} testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`devnet · network:${n.name}`}
           value={val(`network:${n.name}`)} inherited={defaults.devnet} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />)}
         <ModeRow testKey="default:devnet" label="New / unlisted devnets" sub="Default for newly created devnets"
@@ -330,7 +341,7 @@ export default function Remediation() {
   const now = useNow(1000);
   useEffect(() => { const timer = setInterval(reload, 15_000); return () => clearInterval(timer); }, [reload]);
   if (!data?.counts) return <div className="pt-5"><h1 className="text-xl font-semibold">Faults and triage</h1><div className="mt-4">{error ? <Err error={error} /> : <Empty>Loading triage…</Empty>}</div></div>;
-  const c = data.counts, on = data.fixing === 'on', admin = !!session.admin && !data.public;
+  const c = data.counts, on = switchOn(data), admin = !!session.admin && !data.public;
   const incidents = [...data.incidents].sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state));
   const waiting = incidents.filter((i) => ['new', 'worse'].includes(i.state)), yours = incidents.filter((i) => i.state === 'needs_you');
   const active = incidents.filter((i) => ['working', 'fixed', 'noted'].includes(i.state));
@@ -373,6 +384,7 @@ export default function Remediation() {
       </p>
       {data.stale && <p className="mt-2 lv-warn">Monitoring is stale or unavailable: this is the last list it produced, and nothing is opened, closed or announced until it reports again.</p>}
       {data.public && <p className="mt-2 text-dim">Public view: counts by network and area. Hosts, reasons and reports are for signed-in administrators.</p>}
+      {admin && !!data.control?.damaged?.length && <p className="mt-2 lv-warn" data-policy-damaged>The policy file has entries that cannot be read ({data.control.damaged.join(', ')}). Repair stays off until the policy is saved again; saving it drops those entries and keeps the rest.</p>}
       {admin && scopesOpen && <PolicyControls data={data} reload={reload} />}
     </div>
     {!!data.maintenance?.length && <div className="panel mt-3 p-3 text-[12px]" data-operation-maintenance><b>Operation maintenance</b> · {data.maintenance.map((m) => m.network).join(', ')}. Expected downtime stays visible; faults on these networks are held, not announced or repaired, until the operation ends and fresh monitoring arrives.</div>}

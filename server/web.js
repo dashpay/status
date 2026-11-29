@@ -97,6 +97,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   const triage = createTriage({ dataDir, clock, hooks, hook: triageHook, workersFile: triageWorkersFile,
     control: () => loadControl(dataDir),
     devnets: () => reloadSettings().networks.filter((n) => n.chainType === 'devnet').map((n) => n.name),
+    mainnets: () => reloadSettings().networks.filter((n) => n.chainType === 'mainnet').map((n) => n.name),
     ...(triageSettleMs === undefined ? {} : { settleMs: triageSettleMs }), onChange: () => {
     clearTimeout(debounce.get('triage'));
     debounce.set('triage', setTimeout(() => push('remediation', { at: new Date(clock()).toISOString() }), 300));
@@ -645,7 +646,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     for (const { issue } of sorted) {
       if (issue.domain === 'ci') {
         if (issue.code === 'queue_wait' || issue.code === 'job_failed') {
-          const repo = issue.evidence?.repo || String(issue.target || '').split('/').slice(0, 2).join('/');
+          const repo = (typeof issue.evidence?.repo === 'string' && issue.evidence.repo) || String(issue.target || '').split('/').slice(0, 2).join('/');
           if (repo.includes('/')) repoSet.add(repo);
         } else if (issue.code !== 'queue_stale' && issue.scope && !excluded.has(issue.scope) && !hostMap.has(issue.scope)) {
           hostMap.set(issue.scope, issue.scope);
@@ -665,21 +666,27 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     const ciHosts = [...hostMap.entries()].map(([id, label]) => ({ id, label })).sort((a, b) => a.id.localeCompare(b.id));
     return { networks, ciHosts, ciRepos: [...repoSet].sort(), websites: [...siteSet].sort(), awsAlarms: [...alarmSet].sort() };
   };
-  app.post('/api/remediation/dispatch', ...adminWrite, (req, res) => {
-    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
-    const control = setDispatch(dataDir, req.body.enabled, req.session.user.login, clock());
-    triage.refresh();
+  // The change is in the file: whatever the look afterwards runs into, the
+  // answer is what was saved, not an error for a change that took effect.
+  const saved = (res, control) => {
+    // Entries of a hand-edited policy that could not be read went with this write: on record.
+    if (control.dropped) console.info(JSON.stringify({ event: 'remediation-policy-entries-dropped', dropped: control.dropped, seq: control.seq, by: control.updatedBy, at: control.updatedAt }));
+    try { triage.refresh(); } catch (e) { console.info(JSON.stringify({ event: 'remediation-refresh-failed', error: String(e.message).slice(0, 200), at: new Date(clock()).toISOString() })); }
     push('remediation', { at: new Date(clock()).toISOString() });
     res.json({ control });
+  };
+  app.post('/api/remediation/dispatch', ...adminWrite, (req, res) => {
+    if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
+    let control;
+    // Refused while the policy file has entries that cannot be read.
+    try { control = setDispatch(dataDir, req.body.enabled, req.session.user.login, clock()); } catch (e) { return res.status(400).json({ error: e.message }); }
+    saved(res, control);
   });
   const savePolicy = (replace) => (req, res) => {
-    try {
-      const control = updatePolicy(dataDir, { ...(req.body || {}), ...(replace ? { replace: true } : {}) }, req.session.user.login, clock());
-      console.info(JSON.stringify({ event: 'remediation-policy-changed', dispatch: control.dispatch, seq: control.seq, by: control.updatedBy, at: control.updatedAt }));
-      triage.refresh();
-      push('remediation', { at: new Date(clock()).toISOString() });
-      res.json({ control });
-    } catch (e) { res.status(400).json({ error: e.message }); }
+    let control;
+    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    console.info(JSON.stringify({ event: 'remediation-policy-changed', dispatch: control.dispatch, seq: control.seq, by: control.updatedBy, at: control.updatedAt }));
+    saved(res, control);
   };
   app.patch('/api/remediation/policy', ...adminWrite, savePolicy(false));
   app.put('/api/remediation/policy', ...adminWrite, savePolicy(true));

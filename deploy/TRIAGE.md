@@ -9,7 +9,7 @@ Monitoring (`server/incidents.js`, the `incidents` sidecar) keeps one issue per 
 | Known | Somebody filed it with a reason. It is being lived with. |
 | Expected | It follows from something known: a known entry covers it. |
 | Held | A recognised operation is in progress on its network or host. |
-| Muted | Muted by remediation policy. Kept visible on the page; opens no incident and wakes nobody. |
+| Muted | Muted by remediation policy. Listed for administrators; opens no incident and wakes nobody. |
 | Review | Informational. Nothing to repair. |
 | New | None of the above. |
 
@@ -49,7 +49,11 @@ The token is 32 to 128 characters of `A-Z a-z 0-9 _ -` and must not begin with `
 | `PATCH /api/remediation/known/<id>` | worker, administrator | "This follows from that": `{ "incident": "<id>" }` or `{ "covers": [patterns] }` puts more under an entry as expected. `reason` and `standing` can be changed by an administrator, and by the worker on entries it filed. The entry keeps who filed it and records who changed it last. |
 | `DELETE /api/remediation/known/<id>` | administrator | Remove an entry. The worker can file a thing away and cannot bring one back. |
 
-`fixing` in the top-level answer is the administrator's master repair switch on the Remediation page (`on` or `off`), and each incident carries its own `fixing` (`on` or `off`) plus `policy` (`key`, `configured`, `effective`, `source`) resolved from `data/remediation-control.json`.
+Each incident carries its own `fixing` (`on` or `off`) and `policy` (`key`, `configured`, `effective`, `source`), resolved from `data/remediation-control.json`: that is what the worker goes by. `master` is the administrator's switch on the Remediation page. `fixing` at the top of the answer is for a worker that knows no policy and applies one value to every incident: it is `on` only when the master switch is on and every incident of that answer may be repaired (with no incident open, it is the switch). The console does not enforce any of this: the worker reads it and keeps to it.
+
+An incident's `fixing` is `on` when every fault it has now may be repaired. When its last fault has cleared, it keeps what the policy last said of it (the worker closes a repaired incident after the fault is gone), and is `off` whenever the master switch is off. The worker's closing message goes by what it told the agent when the thread started.
+
+Without an account the answer shows nothing of the policy: no `master`, no `muted` list or count, and a muted fault is counted, and waits to count, as if nothing were muted. `fixing` is the switch there, as it always was.
 
 Each target can be set to one of three modes (inheriting from its parent category or area default unless overridden):
 
@@ -57,9 +61,18 @@ Each target can be set to one of three modes (inheriting from its parent categor
 - **`observe`**: faults open incidents, wake the worker, and are diagnosed read-only (`incident.fixing: "off"`).
 - **`repair`**: faults open incidents and allow repair (`incident.fixing: "on"`) when the master switch is also `on`. Flipping the master switch off pauses every `repair` target back to `observe` without losing per-target settings or unmuting muted targets.
 
-Targets cover individual networks (`network:<name>`, including `mainnet`, `testnet`, and each devnet, plus separate `network` and `devnet` defaults), CI (`ci:host`, `ci:host:<id>`, `ci:queue`, `ci:queue:<owner/repo>`, `ci:job`, `ci:job:<owner/repo>`), AWS (`aws:alarm`, `aws:alarm:<name>`, `aws:health`, `aws:idle`, `aws:monitor`), websites (`website:pages`, `website:<host>`, `website:monitor`), and release tasks (`maintenance:platform`, `maintenance:core`, `maintenance:tenderdash`).
+Targets cover individual networks (`network:<name>`, including `mainnet`, `testnet`, and each devnet, plus separate `network` and `devnet` defaults), CI (`ci:host`, `ci:host:<id>`, `ci:queue`, `ci:queue:<owner/repo>`, `ci:job`, `ci:job:<owner/repo>`), AWS (`aws:alarm`, `aws:alarm:<name>`, `aws:health`, `aws:idle`, `aws:monitor`), websites (`website:pages`, `website:<host>`, `website:monitor`), and release tasks (`maintenance:platform`, `maintenance:core`, `maintenance:tenderdash`). A key must be one that something can carry: a network's name and a CI host's id are lower case as the console has them, so `network:Mainnet` is refused, not saved as a setting that never matches.
 
-The switch and policy live in `data/remediation-control.json` and nothing else: `POST /api/remediation/dispatch` with `{ "enabled": true | false }` toggles the master switch, and `PATCH /api/remediation/policy` / `PUT /api/remediation/policy` update `defaults`, `targets` (pass `null` to clear an override back to inherit), and optionally `dispatch` (administrator session and CSRF token; an API token cannot use them). A missing or damaged file is off and observe-only.
+Four rules on top of "the most specific setting wins":
+
+- **Mainnet never inherits repair.** A network of chain type mainnet is repaired only when `network:<its name>` itself says `repair`. A default that says `repair` reads as `observe` for it. It inherits `mute` and `observe` like any other.
+- **A fault code the policy does not know goes by its area's default** (`ci`, `aws`, `website`), not by a sub-target: nobody chose for it. `KNOWN_CODES` in `server/remediation-control.js` lists the codes that have a place, and a test fails when monitoring gains one that has none.
+- **What was said of one CI host or one website by name also holds for whatever else happens there, when it is stricter.** A failing job is governed by `ci:job` and its repository, but on a host set to `mute` or `observe` by name (`ci:host:<id>`) it is muted or looked at only. The general `ci:host` setting is about faults of hosts and does not limit jobs.
+- **Muting does not end an incident under a running agent thread.** While the worker's last report on it is `working`, a muted incident stays open (with `fixing: "off"`) and ends as muted when the worker reports what came of it. In every other state it ends as muted at once. An incident is never recorded as recovered while a fault of it is there and muted. A muted fault keeps its clock, so one that is unmuted after three minutes counts at once.
+
+The switch and policy live in `data/remediation-control.json` and nothing else: `POST /api/remediation/dispatch` with `{ "enabled": true | false }` toggles the master switch, `PATCH /api/remediation/policy` merges `defaults` and `targets` into the policy (pass `null` to clear an override back to inherit), and `PUT /api/remediation/policy` replaces the policy with what is sent. Both take `enabled` or `dispatch` for the switch as well; an unknown field, or the two disagreeing, is refused (administrator session and CSRF token; an API token cannot use them). A missing or damaged file is off and observe-only.
+
+A policy somebody edited by hand with an entry that cannot be read (a misspelt key, a mode that is none) allows no repair: the switch reads off and cannot be put on, the entries that are valid stay in force (a mute is not lost to a typing error beside it), and the page names the entries. Saving the policy drops them, says which in the answer (`dropped`) and in the log, and the switch can be put on again.
 
 "Fixed" is the worker's claim. Only monitoring ends an incident.
 
@@ -69,6 +82,25 @@ All under the data directory, written by the web process only.
 
 | File | What |
 |---|---|
-| `remediation-control.json` | The master switch and per-target policy: `seq` (a counter of changes), `dispatch` (`on` or `off`), `updatedAt`, `updatedBy`, optional `policy` (`defaults` and `targets`), and `clearSeq`, which is unused and kept so that the release before the receiver was retired can still read the file. |
+| `remediation-control.json` | The master switch and per-target policy: `seq` (a counter of changes), `master` (the switch, `on` or `off`; left out when it says the same as `dispatch`), `dispatch` (what the release before per-target policy reads as its switch: see "Rolling back"), `updatedAt`, `updatedBy`, optional `policy` (`defaults` and `targets`), and `clearSeq`, which is unused and kept so that the release before the receiver was retired can still read the file. A file without `master` is that earlier release's, and its `dispatch` is the switch. |
 | `remediation-known.json` | The known entries. |
 | `remediation-triage.json` | Open incidents with the worker's reports, those ended in the last week, and which ones the worker has been woken for. |
+
+## Deploying the per-target policy
+
+The worker first, then the console.
+
+1. **The worker** (`triage_worker.py` on its host, and the worker VM's bridge and rules). A worker that reads each incident's own `fixing` works with a console that does not send one: it falls back to the value at the top.
+2. **The console.** Until the worker is the new one, an old worker goes by the value at the top, which is `on` only when every open incident may be repaired: it can be held back from a repair it was allowed, never sent into one it was not.
+
+Nothing changes at the cutover by itself: the file of the release before (`dispatch: "off"`, no policy) reads as the switch off and every target `observe`. A file that release left at `dispatch: "on"` reads as the switch on with nothing set to `repair`, so nothing is repaired until a target is.
+
+## Rolling back
+
+The release before per-target policy reads `dispatch` and nothing else: `on` means "repair every incident" to it, and it knows no mute. So this release writes `dispatch: "on"` only when the policy says exactly that (every default and every override `repair`, mainnet by name), and `off` otherwise, with the real switch in `master`. After a rollback:
+
+- nothing is repaired that the policy did not allow: the old release reads `off` unless everything was set to `repair`;
+- **muted targets are not muted any more**: their faults open incidents and are announced. If that matters, file them as known first;
+- the policy stays in the file as long as nobody uses the switch on the old release. One click there writes the file without `master` and `policy`, and they are gone when this release comes back.
+
+Rolling forward again needs nothing: a file with `master` is read as before, and one the old release rewrote reads as its switch with no policy.
