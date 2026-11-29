@@ -35,7 +35,7 @@ async function start(userId = 9920871, extraUsers = [], options = {}) {
     await req(`/api/auth/callback?state=${state}&code=x`);
     return (await (await req('/api/session')).json()).csrf;
   };
-  return { dataDir, base, req, login, cookie: () => cookie, close: () => { app.close(); server.close(); } };
+  return { dataDir, base, req, login, app, cookie: () => cookie, close: () => { app.close(); server.close(); } };
 }
 
 test('public board needs no session and hides operator fields', async () => {
@@ -462,6 +462,19 @@ test('the repair switch is administrator-only, CSRF-protected, off by default, a
     const adminTriage = await (await w.req('/api/remediation/triage')).json();
     assert.equal(adminTriage.control.policy.targets['network:testnet'], 'repair');
     assert.ok(Array.isArray(adminTriage.catalog?.networks), 'admin view carries policy target catalog');
+    // The page asks for this answer every few seconds and after every click.
+    // Its catalog must not be built from the CI summary (hour strips over every
+    // job: seconds of the one thread on the live data), and the list of
+    // repositories with CI activity is read once in five minutes, not per answer.
+    const ciOf = w.app.ci, summary = ciOf.summary, repos = ciOf.repos;
+    let summaries = 0, listings = 0;
+    ciOf.summary = (...a) => { summaries++; return summary(...a); };
+    ciOf.repos = () => { listings++; return [...repos(), 'dashpay/only-in-the-job-history']; };
+    try {
+      for (let i = 0; i < 3; i++) assert.ok(Array.isArray((await (await w.req('/api/remediation/triage')).json()).catalog?.ciRepos));
+      assert.equal(summaries, 0, 'the catalog does not compute the CI summary');
+      assert.ok(listings <= 1, `the repository list is kept between answers (read ${listings} times in three)`);
+    } finally { ciOf.summary = summary; ciOf.repos = repos; }
     // Unauthenticated visitor sees no control policy or target catalog.
     const pubTriage = await (await fetch(`${w.base}/api/remediation/triage`)).json();
     assert.equal(pubTriage.public, true);

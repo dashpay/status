@@ -46,6 +46,8 @@ test('reporter tokens authenticate; reports are stored, deduplicated and summari
   assert.deepEqual([s.daily.at(-1).succeeded, s.daily.at(-1).failed, s.daily.at(-1).runnerHours, s.daily.at(-1).light], [1, 1, 1, 0]);
   assert.equal(s.reporters[0].id, id);
   assert.equal(ci.summary().reporters, undefined);
+  // The names alone, for a caller that needs no timings.
+  assert.deepEqual(ci.repos(), ['dashpay/platform']);
 
   now += 4 * 60_000; // no report for four minutes
   assert.equal(ci.summary().runners[0].status, 'offline');

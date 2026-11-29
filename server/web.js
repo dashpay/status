@@ -634,6 +634,17 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // Both live in remediation-control.json (server/remediation-control.js) and
   // take effect at once: triage sorts muted targets aside, computes `fixing`
   // per incident, and wakes the worker if an unmuted fault becomes new.
+  // The repositories with CI activity, for the catalog's rows: the job history
+  // and the queue are megabytes, and this list changes when a repository first
+  // runs a job. Read at most once in five minutes, and never the CI summary
+  // (hour strips over every job: seconds of this one thread, on every answer).
+  const activeRepos = ttlCache(clock, 300_000);
+  const ciActiveRepos = () => {
+    const repos = new Set();
+    try { for (const repo of ci.repos()) repos.add(repo); } catch { /* CI data optional */ }
+    try { for (const q of orgQueue.summary({ full: true })?.queued || []) if (typeof q?.repo === 'string' && q.repo) repos.add(q.repo); } catch { /* queue data optional */ }
+    return [...repos];
+  };
   const policyCatalog = (sorted = []) => {
     const s = reloadSettings();
     const excluded = new Set(Array.isArray(s.remediation?.excludedCiHosts) ? s.remediation.excludedCiHosts : []);
@@ -658,12 +669,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
         alarmSet.add(issue.target);
       }
     }
-    try {
-      const ciSum = ci.summary({ admin: true });
-      for (const w of ciSum?.workflows || []) if (w?.repo) repoSet.add(w.repo);
-      for (const j of ciSum?.recent || []) if (j?.repo) repoSet.add(j.repo);
-      for (const q of orgQueue.summary({ full: true })?.queued || []) if (q?.repo) repoSet.add(q.repo);
-    } catch { /* CI data optional */ }
+    for (const repo of activeRepos('repos', ciActiveRepos)) repoSet.add(repo);
     const ciHosts = [...hostMap.entries()].map(([id, label]) => ({ id, label })).sort((a, b) => a.id.localeCompare(b.id));
     return { networks, ciHosts, ciRepos: [...repoSet].sort(), websites: [...siteSet].sort(), awsAlarms: [...alarmSet].sort() };
   };
@@ -720,7 +726,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     // Without an account the answer is the last look, kept for a few seconds:
     // such a request sorts nothing, writes nothing and wakes nobody.
     res.set('Cache-Control', 'private, no-store').vary('Cookie').json(triage.view({ full, visibleNetworks: visible(req).map((n) => n.name),
-      control: () => loadControl(dataDir), catalog: full ? policyCatalog : null,
+      // The catalog is what the page draws its rows from: a worker has no use for it.
+      control: () => loadControl(dataDir), catalog: isAdmin(req) ? policyCatalog : null,
       maintenance: () => operationMaintenance(dataDir, settings, clock()) }));
   });
   app.post('/api/remediation/known', triageActor, (req, res) => triaged(res, () => ({ entry: triage.file(req.body, req.actor, { worker: !!req.worker }) }), 201));

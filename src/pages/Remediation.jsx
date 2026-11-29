@@ -152,7 +152,7 @@ const switchOn = (data) => (data.master ?? data.fixing) === 'on';
 
 // Master repair switch: flipping it off drops every `repair` target to
 // `observe` without discarding per-target scopes.
-function Switch({ data, reload }) {
+function Switch({ data, reload, onSaved }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const on = switchOn(data);
@@ -160,7 +160,7 @@ function Switch({ data, reload }) {
     if (!window.confirm(on ? 'Switch agent repair off? Your per-target selections are kept, muted targets stay muted, and nothing is repaired until switched back on. A repair already running finishes.'
       : 'Switch agent repair on? Targets set to Repair below will then allow autonomous repairs; targets set to Observe stay read-only.')) return;
     setBusy(true); setError(null);
-    try { await api('/api/remediation/dispatch', { method: 'POST', body: { enabled: !on } }); reload(); } catch (e) { setError(e); } finally { setBusy(false); }
+    try { const r = await api('/api/remediation/dispatch', { method: 'POST', body: { enabled: !on } }); if (r?.control) onSaved?.(r.control); reload(); } catch (e) { setError(e); } finally { setBusy(false); }
   };
   return <><button className={`btn ${on ? 'btn-danger' : 'btn-primary'}`} disabled={busy} onClick={flip} data-repair-switch>{on ? 'Switch off' : 'Switch on'}</button><Err error={error} /></>;
 }
@@ -214,7 +214,7 @@ function summarizePolicy(policy, masterOn) {
   return { repairing, muted, masterOn };
 }
 
-function PolicyControls({ data, reload }) {
+function PolicyControls({ data, reload, onSaved }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const policy = data.control?.policy || { defaults: {}, targets: {} };
@@ -225,7 +225,7 @@ function PolicyControls({ data, reload }) {
 
   const patch = async (body) => {
     setBusy(true); setError(null);
-    try { await api('/api/remediation/policy', { method: 'PATCH', body }); reload(); } catch (e) { setError(e); } finally { setBusy(false); }
+    try { const r = await api('/api/remediation/policy', { method: 'PATCH', body }); if (r?.control) onSaved?.(r.control); reload(); } catch (e) { setError(e); } finally { setBusy(false); }
   };
   const setDefault = (k, mode) => patch({ defaults: { [k]: mode } });
   const setTarget = (k, mode) => patch({ targets: { [k]: mode } });
@@ -336,10 +336,15 @@ function PolicyControls({ data, reload }) {
 
 export default function Remediation() {
   const session = useSession();
-  const { data, error, reload } = useResource(`/api/remediation/triage?view=${session.admin ? 'admin' : 'public'}`, (type) => type === 'remediation');
+  const { data: fetched, error, reload } = useResource(`/api/remediation/triage?view=${session.admin ? 'admin' : 'public'}`, (type) => type === 'remediation');
   const [scopesOpen, setScopesOpen] = useState(false);
+  // What the console answered to the last save here (the switch or a row of
+  // the scopes). It is shown at once and stands until the page's own answer is
+  // as new: a click must not look ignored while that answer is on its way.
+  const [saved, setSaved] = useState(null);
   const now = useNow(1000);
   useEffect(() => { const timer = setInterval(reload, 15_000); return () => clearInterval(timer); }, [reload]);
+  const data = fetched?.counts && saved && saved.seq >= (fetched.control?.seq ?? 0) ? { ...fetched, control: saved, master: saved.dispatch } : fetched;
   if (!data?.counts) return <div className="pt-5"><h1 className="text-xl font-semibold">Faults and triage</h1><div className="mt-4">{error ? <Err error={error} /> : <Empty>Loading triage…</Empty>}</div></div>;
   const c = data.counts, on = switchOn(data), admin = !!session.admin && !data.public;
   const incidents = [...data.incidents].sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state));
@@ -366,7 +371,7 @@ export default function Remediation() {
     <div className={`panel mt-3 px-3 py-3 text-[12px] ${data.stale ? 'border-warn/50' : ''}`} role="status">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
         <span className="font-semibold">Agent repair: <span className={on ? 'lv-ok' : 'text-dim'}>{on ? 'switched on' : 'switched off'}</span></span>
-        {admin && <Switch data={data} reload={reload} />}
+        {admin && <Switch data={data} reload={reload} onSaved={setSaved} />}
         {admin && <button type="button" className="btn" onClick={() => setScopesOpen((v) => !v)} data-scopes-toggle>{scopesOpen ? 'Hide scopes' : 'Configure scopes…'}</button>}
         <span className="text-dim">
           {admin ? (on
@@ -385,7 +390,7 @@ export default function Remediation() {
       {data.stale && <p className="mt-2 lv-warn">Monitoring is stale or unavailable: this is the last list it produced, and nothing is opened, closed or announced until it reports again.</p>}
       {data.public && <p className="mt-2 text-dim">Public view: counts by network and area. Hosts, reasons and reports are for signed-in administrators.</p>}
       {admin && !!data.control?.damaged?.length && <p className="mt-2 lv-warn" data-policy-damaged>The policy file has entries that cannot be read ({data.control.damaged.join(', ')}). Repair stays off until the policy is saved again; saving it drops those entries and keeps the rest.</p>}
-      {admin && scopesOpen && <PolicyControls data={data} reload={reload} />}
+      {admin && scopesOpen && <PolicyControls data={data} reload={reload} onSaved={setSaved} />}
     </div>
     {!!data.maintenance?.length && <div className="panel mt-3 p-3 text-[12px]" data-operation-maintenance><b>Operation maintenance</b> · {data.maintenance.map((m) => m.network).join(', ')}. Expected downtime stays visible; faults on these networks are held, not announced or repaired, until the operation ends and fresh monitoring arrives.</div>}
 
