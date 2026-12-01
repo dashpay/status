@@ -62,10 +62,20 @@ test('the same alarm on several hosts is one incident, revised when a sibling jo
   assert.notDeepEqual(groupOf(a).key, groupOf(disk('hp-masternode-19', 'eu-west-1')).key);
   // No `*` in a title: Slack reads a pair of them as bold.
   assert.equal(groupOf(a).title, 'testnet-hp-masternode-#-diskspace-monitoring (us-west-2)');
-  // Filed by name it is that one alarm; widened, the family and nothing else.
+  // Filed by name it is that one alarm; widened, the family, and no other kind of host.
   assert.equal(groupOf(a).exact.target, 'testnet-hp-masternode-13-diskspace-monitoring');
   assert.deepEqual([matches(groupOf(a).wide, b), matches(groupOf(a).wide, other)], [true, false]);
   assert.doesNotThrow(() => validPattern(groupOf(a).wide));
+  // A pattern's `*` is any text: an alarm with more words where the number is, is named too (and is no sibling).
+  const longer = issue('aws', 'us-west-2', 'testnet-hp-masternode-13-root-diskspace-monitoring', 'aws_alarm');
+  assert.deepEqual([matches(groupOf(a).wide, longer), groupOf(longer).key[3]], [true, 'testnet-hp-masternode-*-root-diskspace-monitoring']);
+  // So a number at the start or the end of a name gives a family and no pattern for it:
+  // `testnet-seed-*` would be every alarm of every seed, and `*` every alarm of the region.
+  for (const [name, family] of [['testnet-seed-1', 'testnet-seed-*'], ['1-api-errors', '*-api-errors'], ['42', '*'], ['-5-', '-*-'], ['shard-3-cpu-7', 'shard-*-cpu-*']]) {
+    const g = groupOf(issue('aws', 'us-west-2', name, 'aws_alarm'));
+    assert.deepEqual([g.key, g.wide], [['aws', 'alarms', 'us-west-2', family], null], name);
+  }
+  assert.equal(groupOf(issue('aws', 'us-west-2', 'host-3-rack-7-disk', 'aws_alarm')).wide.target, 'host-*-rack-*-disk');
   // An alarm with no number of its own stands alone, as before; so do the digits of an id, and a name with `*`.
   const scaleIn = 'TargetTracking-table/terraform_locks-AlarmLow-7db23782-e980-4761-aabf-8c962ae960b8';
   for (const name of ['testnet-vpn-diskspace-monitoring', scaleIn, 'queue-*-depth-7', 'i-0cd3dd79a3b1c362a-cpu', 'v2-api-errors']) {
@@ -73,6 +83,8 @@ test('the same alarm on several hosts is one incident, revised when a sibling jo
     assert.deepEqual(groupOf(issue('aws', 'eu-west-1', name, 'aws_alarm')).key, ['aws', 'eu-west-1', name]);
   }
   assert.equal(alarmFamily(`shard-3-${scaleIn}-7`), `shard-*-${scaleIn}-*`);
+  // A digit that touches an id is part of it, and an id that only looks like one at its start is not cut up.
+  for (const name of [`${scaleIn}7`, `7${scaleIn}`, 'x-1234567890abcdef-1234-1234-1234-123456789012', scaleIn.toUpperCase()]) assert.equal(alarmFamily(name), null, name);
   // Only alarms: an instance or a volume is its own resource whatever its name.
   assert.deepEqual(groupOf(issue('aws', 'us-west-2', 'host-13-a', 'aws_instance_impaired', 'critical')).key, ['aws', 'us-west-2', 'host-13-a']);
 
@@ -102,6 +114,46 @@ test('the same alarm on several hosts is one incident, revised when a sibling jo
     assert.deepEqual(view.incidents.map((i) => i.title), ['testnet-masternode-#-diskspace-monitoring (us-west-2)']);
     assert.deepEqual([view.counts.known, view.counts.expected], [1, 1]);
   } finally { f.done(); }
+});
+
+test('the alarms of a family are set one by one: a muted sibling does not end the incident, and one at Observe keeps it from repair', () => {
+  const disk = (n) => issue('aws', 'us-west-2', `testnet-hp-masternode-${n}-diskspace-monitoring`, 'aws_alarm');
+  const key = (n) => `aws:alarm:testnet-hp-masternode-${n}-diskspace-monitoring`;
+  const f = policed();
+  try {
+    // Host 7 is muted and in alarm the whole time. Host 13 trips and clears.
+    const seven = disk(7), thirteen = disk(13);
+    f.set('on', { 'aws:alarm': 'repair', [key(7)]: 'mute' });
+    f.state([seven, thirteen]);
+    let v = f.full();
+    assert.deepEqual([v.incidents.length, v.incidents[0].issues.map((i) => i.target), v.incidents[0].fixing, v.counts.muted], [1, [thirteen.target], 'on', 1]);
+    const id = v.incidents[0].id;
+    f.tick(60_000); f.state([seven]);
+    v = f.full();
+    assert.deepEqual([v.incidents.map((i) => i.id), !!v.incidents[0].clearSince, v.ended.length], [[id], true, 0], 'its quiet hour runs: the muted sibling was no part of it');
+    // It comes back within the hour, and another sibling with it: the same incident, one wake more, not a new one.
+    const fired = f.fired.length;
+    f.tick(10 * 60_000); f.state([seven, thirteen, disk(19)]);
+    v = f.full();
+    assert.deepEqual([v.incidents.map((i) => i.id), v.incidents[0].revision, v.incidents[0].issues.length, f.fired.length - fired], [[id], 2, 2, 1]);
+    // One of its own alarms set to Observe: the incident is not repaired, whichever is listed first.
+    f.set('on', { 'aws:alarm': 'repair', [key(7)]: 'mute', [key(19)]: 'observe' });
+    assert.equal(f.full().incidents[0].fixing, 'off');
+    // One of its own alarms muted, and nothing else left of it: it ends as muted, at once.
+    f.set('on', { 'aws:alarm': 'repair', [key(7)]: 'mute', [key(13)]: 'mute' });
+    f.tick(60_000); f.state([seven, thirteen]);
+    v = f.full();
+    assert.deepEqual([v.incidents.length, v.ended.map((e) => e.outcome)], [0, ['muted']]);
+  } finally { f.done(); }
+  // Every evonode at once, each asking the policy for itself: what was asked is kept for the time after they clear.
+  const g = policed();
+  try {
+    g.set('on', { 'aws:alarm': 'repair' });
+    g.state(Array.from({ length: 29 }, (unused, n) => disk(n + 1)));
+    assert.deepEqual([g.full().incidents.length, g.full().incidents[0].issues.length, g.full().incidents[0].fixing], [1, 29, 'on']);
+    g.tick(60_000); g.state([]);
+    assert.deepEqual([g.full().incidents[0].issues.length, g.full().incidents[0].fixing], [0, 'on']);
+  } finally { g.done(); }
 });
 
 test('one issue, one pile: known, expected, held, review or new', () => {

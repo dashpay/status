@@ -42,7 +42,8 @@ export const QUIET_MS = 60 * 60_000;
 export const THREAD_WAIT_MS = 90 * 60_000;
 // The different things an incident's faults ask the policy, kept for the time
 // after its last fault has cleared. An incident with more is not kept track of.
-const MAX_ASKED = 20;
+// (Every alarm of a family asks for itself: the largest family is 53 hosts.)
+const MAX_ASKED = 100;
 // A known entry that has matched nothing for a day is dropped, so that the
 // same fault next month is new again. A standing entry is kept.
 export const LAPSE_MS = 24 * 3600_000;
@@ -104,18 +105,27 @@ export function matches(pattern, issue) {
 // Alarms that are one check on several resources are told by their names: the
 // same but for a number that stands alone in it
 // (`testnet-hp-masternode-13-diskspace-monitoring` and `…-19-…`). The family's
-// name has `*` where the number was, which is also the pattern that names all
-// of it. An alarm with no such number has no family (null) and stands alone;
-// so does one with `*` in its name, which a pattern would read as "anything".
-// The digits of an id (`…-AlarmLow-7db23782-e980-4761-aabf-…`) are not such a
-// number: a UUID in a name is left as it is.
-const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+// name has `*` where the number was. An alarm with no such number has no family
+// (null) and stands alone; so does one with `*` in its name, which a pattern
+// would read as "anything". The digits of an id
+// (`…-AlarmLow-7db23782-e980-4761-aabf-…`) are not such a number: a UUID in a
+// name is left as it is. Names alone decide: two alarms named alike but for a
+// number are taken for the same check (`http-404-errors`, `http-500-errors`).
+const NUMBERED = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])/gi;
 export function alarmFamily(name) {
   if (typeof name !== 'string' || name.includes('*')) return null;
-  const ids = name.match(UUID) || [];
-  const family = name.split(UUID).map((part) => part.replace(/(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])/g, '*')).reduce((all, part, n) => all + ids[n - 1] + part);
+  const family = name.replace(NUMBERED, (found, id) => id ?? '*');
   return family === name ? null : family;
 }
+// The family as a pattern, for "and whatever else it causes". In a pattern `*`
+// stands for any text, not only for a number, so the pattern also names an
+// alarm with more words where the number is
+// (`testnet-hp-masternode-13-root-diskspace-monitoring`). With a name on both
+// sides of every `*` that is still an alarm of the same hosts and the same
+// kind. A number at the start or the end of the name would make it every alarm
+// of those hosts (`testnet-seed-*`): such a family has no pattern (null), and
+// is filed alarm by alarm or with patterns written out.
+const familyPattern = (family) => (/^[^A-Za-z0-9]*\*|\*[^A-Za-z0-9]*$/.test(family) ? null : family);
 
 // Which incident an issue belongs to, and how it is filed when somebody says
 // "known". `exact` names this fault only. `wide` names everything of the kind
@@ -144,8 +154,11 @@ export function groupOf(issue) {
   // The same alarm on each of several resources (the disk alarm of every
   // evonode) is one incident: what trips one is as a rule close on the
   // others, and whoever looks should look at all of them. `wide` is the family.
+  // `separate`: the policy is set for each alarm, so what is said of one of
+  // them is not said of the incident (advance).
   const family = issue.domain === 'aws' && code === 'aws_alarm' ? alarmFamily(target) : null;
-  if (family) return { key: ['aws', 'alarms', scope, family], title: `${family.replaceAll('*', '#')} (${scope})`, kind: 'AWS', exact, wide: { domain: 'aws', scope, target: family, code, severity } };
+  if (family) return { key: ['aws', 'alarms', scope, family], title: `${family.replaceAll('*', '#')} (${scope})`, kind: 'AWS', exact, separate: true,
+    wide: familyPattern(family) ? { domain: 'aws', scope, target: familyPattern(family), code, severity } : null };
   if (issue.domain === 'aws') return { key: ['aws', scope, target], title: `${target} (${scope})`, kind: 'AWS', exact, wide: null };
   if (issue.domain === 'maintenance') return { key: ['maintenance', code, target], title: `${TITLES[code] || 'Release task'}${str(e.tag) ? ` · ${str(e.tag).slice(0, 100)}` : ''}`, kind: 'Release task', exact, wide: null };
   // One incident for a website, whichever of its pages are wrong: a site that
@@ -208,8 +221,10 @@ export function advance(previous, sorted, now, settleMs = 0) {
   for (const e of open.values()) for (const id of e.issues) since.set(id, iso(0));
   // A muted fault keeps its clock and opens nothing: it counts at once when it
   // is unmuted, and for a visitor without an account it settles as any other.
-  // `mutedKeys`: the incidents (by key) that have such a fault now.
-  const pending = {}, groups = new Map(), mutedKeys = new Set();
+  // `mutedKeys`: the incidents (by key) that have such a fault now. `mutedIds`:
+  // such faults of a family of alarms, each of which is muted by itself: a
+  // muted sibling says nothing of an incident it was never part of.
+  const pending = {}, groups = new Map(), mutedKeys = new Set(), mutedIds = new Set();
   for (const s of sorted) {
     if (s.pile !== 'new' && s.pile !== 'muted') continue;
     const id = s.issue.id, severity = Object.hasOwn(RANK, s.issue.severity) ? s.issue.severity : 'warning';
@@ -221,7 +236,7 @@ export function advance(previous, sorted, now, settleMs = 0) {
     pending[id] = p;
     if (now - Date.parse(p.since) < settleMs) continue;
     const group = groupOf(s.issue), key = JSON.stringify(group.key);
-    if (s.pile === 'muted') { mutedKeys.add(key); continue; }
+    if (s.pile === 'muted') { if (group.separate) mutedIds.add(id); else mutedKeys.add(key); continue; }
     if (!groups.has(key)) groups.set(key, { group, items: [], modes: [] });
     // The severity that has held, not the one of this moment.
     groups.get(key).items.push({ ...s.issue, severity: p.level });
@@ -284,7 +299,7 @@ export function advance(previous, sorted, now, settleMs = 0) {
     // Muted: a fault of this incident is there and its target is muted, whether
     // it was open on the last look or came back during the quiet hour. An
     // incident is not called recovered while a fault of it is there.
-    const muted = !filed && mutedKeys.has(key);
+    const muted = !filed && (mutedKeys.has(key) || e.issues.some((id) => mutedIds.has(id)));
     // While the worker says an agent is at work on it, it is not ended under
     // that thread: it waits as a held one does, and ends as muted when the
     // worker has reported what came of it, or when the thread is older than
