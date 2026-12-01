@@ -84,7 +84,8 @@ test('the same alarm on several hosts is one incident, revised when a sibling jo
   }
   assert.equal(alarmFamily(`shard-3-${scaleIn}-7`), `shard-*-${scaleIn}-*`);
   // A digit that touches an id is part of it, and an id that only looks like one at its start is not cut up.
-  for (const name of [`${scaleIn}7`, `7${scaleIn}`, 'x-1234567890abcdef-1234-1234-1234-123456789012', scaleIn.toUpperCase()]) assert.equal(alarmFamily(name), null, name);
+  for (const name of [`${scaleIn}7`, 'x-77db23782-e980-4761-aabf-8c962ae960b8', 'x-9912345678-e980-4761-aabf-8c962ae960b8', 'x-1234567890abcdef-1234-1234-1234-123456789012', scaleIn.toUpperCase()])
+    assert.equal(alarmFamily(name), null, name);
   // Only alarms: an instance or a volume is its own resource whatever its name.
   assert.deepEqual(groupOf(issue('aws', 'us-west-2', 'host-13-a', 'aws_instance_impaired', 'critical')).key, ['aws', 'us-west-2', 'host-13-a']);
 

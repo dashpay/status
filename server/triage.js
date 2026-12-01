@@ -111,7 +111,8 @@ export function matches(pattern, issue) {
 // (`…-AlarmLow-7db23782-e980-4761-aabf-…`) are not such a number: a UUID in a
 // name is left as it is. Names alone decide: two alarms named alike but for a
 // number are taken for the same check (`http-404-errors`, `http-500-errors`).
-const NUMBERED = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])/gi;
+// (The last lookahead: digits glued to the front of a UUID are not a number either.)
+const NUMBERED = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])(?!-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 export function alarmFamily(name) {
   if (typeof name !== 'string' || name.includes('*')) return null;
   const family = name.replace(NUMBERED, (found, id) => id ?? '*');
@@ -120,11 +121,12 @@ export function alarmFamily(name) {
 // The family as a pattern, for "and whatever else it causes". In a pattern `*`
 // stands for any text, not only for a number, so the pattern also names an
 // alarm with more words where the number is
-// (`testnet-hp-masternode-13-root-diskspace-monitoring`). With a name on both
-// sides of every `*` that is still an alarm of the same hosts and the same
-// kind. A number at the start or the end of the name would make it every alarm
-// of those hosts (`testnet-seed-*`): such a family has no pattern (null), and
-// is filed alarm by alarm or with patterns written out.
+// (`testnet-hp-masternode-13-root-diskspace-monitoring`), and where the number
+// is all that tells one kind of host from another (`testnet-1-disk`) it names
+// the other kinds as well. That much is left to whoever ticks the box. A number
+// at the start or the end of the name would make it every alarm of those hosts
+// (`testnet-seed-*`): such a family has no pattern (null), and is filed alarm
+// by alarm or with patterns written out.
 const familyPattern = (family) => (/^[^A-Za-z0-9]*\*|\*[^A-Za-z0-9]*$/.test(family) ? null : family);
 
 // Which incident an issue belongs to, and how it is filed when somebody says
