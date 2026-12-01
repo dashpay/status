@@ -7,5 +7,9 @@ services:
       # The triage worker's token, as a digest (deploy/TRIAGE.md). Same directory:
       # what web knows about the machines that call it.
       TRIAGE_WORKERS_FILE: /hooks/triage-workers.json
+      # The secret GitHub signs release deliveries with (deploy/INCIDENTS.md,
+      # "Upstream release compatibility tasks"). Without the file the receiver
+      # answers 503 and no release becomes a task.
+      GITHUB_RELEASE_WEBHOOK_SECRET_FILE: /hooks/release-webhook.secret
     volumes:
       - /etc/dash-status/hooks:/hooks:ro
