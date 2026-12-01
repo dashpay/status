@@ -245,7 +245,12 @@ GitHub delivers to the status server:
   `/api/webhooks/github/platform-release` is the same handler and keeps
   working). The signature (`X-Hub-Signature-256`) is checked over the raw body
   with the secret in the file named by `GITHUB_RELEASE_WEBHOOK_SECRET_FILE`;
-  without it the endpoint answers 503. On each repository the webhook is:
+  without it the endpoint answers 503. `deploy/wake-hooks-compose.yml` names
+  `/hooks/release-webhook.secret`, which is
+  `/etc/dash-status/hooks/release-webhook.secret` on the host (root, group
+  1000, mode 0440, like the wake hooks' secrets): the deploy script adds that
+  compose file whenever the directory exists, so the receiver keeps its secret
+  across deploys. On each repository the webhook is:
   that URL, content type `application/json`, the shared secret, **Releases**
   events only.
 - Only `published` is acted on, for a repository whose name and ID both match
