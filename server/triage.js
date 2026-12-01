@@ -9,8 +9,9 @@
 //   new       none of the above
 //
 // and groups what is new into incidents: one per network, CI host, repository
-// queue, failing job, AWS resource or website, so that thirty jobs waiting for the same
-// runners are one thing to look at. A new incident wakes the triage worker
+// queue, failing job, AWS resource, family of sibling alarms or website, so that
+// thirty jobs waiting for the same runners are one thing to look at, and so is
+// the disk alarm of five hosts of one kind. A new incident wakes the triage worker
 // through a wake hook (server/hooks.js); the worker looks, repairs what it may,
 // and reports back here what it did. Monitoring alone decides when a fault is
 // over: nothing in this file ends an issue.
@@ -100,6 +101,22 @@ export function matches(pattern, issue) {
   return pattern.name === undefined || wildcard(pattern.name, str(issue.evidence?.jobName ?? issue.evidence?.name));
 }
 
+// Alarms that are one check on several resources are told by their names: the
+// same but for a number that stands alone in it
+// (`testnet-hp-masternode-13-diskspace-monitoring` and `…-19-…`). The family's
+// name has `*` where the number was, which is also the pattern that names all
+// of it. An alarm with no such number has no family (null) and stands alone;
+// so does one with `*` in its name, which a pattern would read as "anything".
+// The digits of an id (`…-AlarmLow-7db23782-e980-4761-aabf-…`) are not such a
+// number: a UUID in a name is left as it is.
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+export function alarmFamily(name) {
+  if (typeof name !== 'string' || name.includes('*')) return null;
+  const ids = name.match(UUID) || [];
+  const family = name.split(UUID).map((part) => part.replace(/(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])/g, '*')).reduce((all, part, n) => all + ids[n - 1] + part);
+  return family === name ? null : family;
+}
+
 // Which incident an issue belongs to, and how it is filed when somebody says
 // "known". `exact` names this fault only. `wide` names everything of the kind
 // the incident is about, for "and whatever else this causes". A job that fails
@@ -124,6 +141,11 @@ export function groupOf(issue) {
   if (issue.domain === 'ci') return { key: ['ci', 'host', scope], title: scope, kind: 'CI host', exact, wide: { domain: 'ci', scope, target: '*', code: '*', severity } };
   if (issue.domain === 'aws' && ['idle_volume', 'idle_address'].includes(code)) return { key: ['aws', 'idle'], title: 'Unused AWS resources', kind: 'AWS', exact, wide: { domain: 'aws', scope: '*', target: '*', code, severity } };
   if (issue.domain === 'aws' && ['aws_stale', 'aws_collection_failed', 'aws_health_missing'].includes(code)) return { key: ['aws', 'monitor'], title: 'AWS collection', kind: 'AWS', exact, wide: null };
+  // The same alarm on each of several resources (the disk alarm of every
+  // evonode) is one incident: what trips one is as a rule close on the
+  // others, and whoever looks should look at all of them. `wide` is the family.
+  const family = issue.domain === 'aws' && code === 'aws_alarm' ? alarmFamily(target) : null;
+  if (family) return { key: ['aws', 'alarms', scope, family], title: `${family.replaceAll('*', '#')} (${scope})`, kind: 'AWS', exact, wide: { domain: 'aws', scope, target: family, code, severity } };
   if (issue.domain === 'aws') return { key: ['aws', scope, target], title: `${target} (${scope})`, kind: 'AWS', exact, wide: null };
   if (issue.domain === 'maintenance') return { key: ['maintenance', code, target], title: `${TITLES[code] || 'Release task'}${str(e.tag) ? ` · ${str(e.tag).slice(0, 100)}` : ''}`, kind: 'Release task', exact, wide: null };
   // One incident for a website, whichever of its pages are wrong: a site that

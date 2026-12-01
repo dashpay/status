@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { advance, createTriage, groupOf, lapse, matches, pileOf, sort, unattended, validPattern, LAPSE_MS, MAX_OPEN, QUIET_MS, THREAD_WAIT_MS } from './triage.js';
+import { advance, alarmFamily, createTriage, groupOf, lapse, matches, pileOf, sort, unattended, validPattern, LAPSE_MS, MAX_OPEN, QUIET_MS, THREAD_WAIT_MS } from './triage.js';
 import { createHooks } from './hooks.js';
 import { createWeb } from './web.js';
 import { DEFAULT_SETTINGS } from '../shared/settings.js';
@@ -50,6 +50,58 @@ test('issues are grouped by what a person would call one incident', () => {
   assert.equal(groupOf(failed(7)).exact.name, 'build');
   assert.equal(groupOf(insight()).exact.target, 'insight');
   assert.equal(groupOf(insight()).wide.target, '*');
+});
+
+test('the same alarm on several hosts is one incident, revised when a sibling joins, and can be filed as one', () => {
+  const disk = (host, region = 'us-west-2') => issue('aws', region, `testnet-${host}-diskspace-monitoring`, 'aws_alarm');
+  const a = disk('hp-masternode-13'), b = disk('hp-masternode-19'), other = disk('masternode-4');
+  assert.deepEqual(groupOf(a).key, ['aws', 'alarms', 'us-west-2', 'testnet-hp-masternode-*-diskspace-monitoring']);
+  assert.deepEqual(groupOf(a).key, groupOf(b).key);
+  // Another kind of host, or the same name in another region: not siblings.
+  assert.notDeepEqual(groupOf(a).key, groupOf(other).key);
+  assert.notDeepEqual(groupOf(a).key, groupOf(disk('hp-masternode-19', 'eu-west-1')).key);
+  // No `*` in a title: Slack reads a pair of them as bold.
+  assert.equal(groupOf(a).title, 'testnet-hp-masternode-#-diskspace-monitoring (us-west-2)');
+  // Filed by name it is that one alarm; widened, the family and nothing else.
+  assert.equal(groupOf(a).exact.target, 'testnet-hp-masternode-13-diskspace-monitoring');
+  assert.deepEqual([matches(groupOf(a).wide, b), matches(groupOf(a).wide, other)], [true, false]);
+  assert.doesNotThrow(() => validPattern(groupOf(a).wide));
+  // An alarm with no number of its own stands alone, as before; so do the digits of an id, and a name with `*`.
+  const scaleIn = 'TargetTracking-table/terraform_locks-AlarmLow-7db23782-e980-4761-aabf-8c962ae960b8';
+  for (const name of ['testnet-vpn-diskspace-monitoring', scaleIn, 'queue-*-depth-7', 'i-0cd3dd79a3b1c362a-cpu', 'v2-api-errors']) {
+    assert.equal(alarmFamily(name), null, name);
+    assert.deepEqual(groupOf(issue('aws', 'eu-west-1', name, 'aws_alarm')).key, ['aws', 'eu-west-1', name]);
+  }
+  assert.equal(alarmFamily(`shard-3-${scaleIn}-7`), `shard-*-${scaleIn}-*`);
+  // Only alarms: an instance or a volume is its own resource whatever its name.
+  assert.deepEqual(groupOf(issue('aws', 'us-west-2', 'host-13-a', 'aws_instance_impaired', 'critical')).key, ['aws', 'us-west-2', 'host-13-a']);
+
+  let t = advance(null, sort([a], []), T0);
+  assert.equal(t.episodes.length, 1);
+  const id = t.episodes[0].id;
+  t.episodes[0].ledger = { state: 'noted', revision: 1 };
+  // A sibling trips: the same incident and the same thread, shown again to whoever looked.
+  t = advance(t, sort([a, b, other], []), T0 + 60_000);
+  assert.deepEqual(t.episodes.map((e) => [e.title, e.revision, e.current.length]),
+    [['testnet-hp-masternode-#-diskspace-monitoring (us-west-2)', 2, 2], ['testnet-masternode-#-diskspace-monitoring (us-west-2)', 1, 1]]);
+  assert.equal(t.episodes[0].id, id);
+  assert.deepEqual(unattended(t.episodes), [`${id}:2`, `${t.episodes[1].id}:1`]);
+
+  const f = fixture();
+  try {
+    f.state([a]);
+    const triage = f.make();
+    const [inc] = triage.view({ full: true }).incidents;
+    assert.equal(inc.canWiden, true);
+    const filed = triage.file({ incident: inc.id, wide: true, reason: 'logs fill these disks to just under the line and are rotated away' }, 'latte');
+    assert.deepEqual(filed.match.map((p) => p.target), ['testnet-hp-masternode-13-diskspace-monitoring']);
+    assert.deepEqual(filed.covers, [{ domain: 'aws', scope: 'us-west-2', target: 'testnet-hp-masternode-*-diskspace-monitoring', code: 'aws_alarm', severity: 'warning' }]);
+    // The next evonode's alarm follows from the entry; a masternode's is news.
+    f.tick(60_000); f.state([a, b, other]);
+    const view = triage.view({ full: true });
+    assert.deepEqual(view.incidents.map((i) => i.title), ['testnet-masternode-#-diskspace-monitoring (us-west-2)']);
+    assert.deepEqual([view.counts.known, view.counts.expected], [1, 1]);
+  } finally { f.done(); }
 });
 
 test('one issue, one pile: known, expected, held, review or new', () => {
