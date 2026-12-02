@@ -5,7 +5,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
-import { loadSettings, readJSON, writeAtomic } from '../shared/settings.js';
+import { neverBlockOf, readJSON, readSettings, writeAtomic } from '../shared/settings.js';
 import { createDiscovery } from './discover.js';
 import { createPool, loadOrCreateKey } from './ssh.js';
 import { createCollector } from './collector.js';
@@ -13,6 +13,7 @@ import { createOps, manifestFor } from './ops.js';
 import { createAwsInventory } from './aws.js';
 import { createAwsHealth } from './aws-health.js';
 import { createAwsEgress } from './aws-egress.js';
+import { createAwsBlocklist } from './aws-blocklist.js';
 import { createConfigWriter } from './devnet-config.js';
 
 const DATA = process.env.STATUS_DATA_DIR || '/var/lib/dash-status';
@@ -22,7 +23,8 @@ const dirs = { data: DATA, private: PRIVATE, state: join(DATA, 'state'), request
 for (const d of [dirs.state, dirs.requests, dirs.ops, dirs.work, join(PRIVATE, 'journal')]) mkdirSync(d, { recursive: true });
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
-let settings = loadSettings(join(DATA, 'settings.json'));
+// `settingsRead` says whether the settings are the file's: a never-block list that could not be read is not an empty one (neverBlockOf).
+let settingsRead = readSettings(join(DATA, 'settings.json')), settings = settingsRead.settings;
 const key = loadOrCreateKey(PRIVATE);
 const pool = createPool({ key, stateDir: PRIVATE, region: settings.aws.region, accountId: settings.aws.accountId, log });
 let discover = createDiscovery({ region: settings.aws.region, tagKey: settings.aws.tagKey });
@@ -32,7 +34,9 @@ const collector = createCollector({ pool, stateDir: dirs.state, peersDir: join(P
 const aws = createAwsInventory({ dataDir: DATA, home: settings.aws.region, tagKey: () => settings.aws.tagKey, log });
 const awsHealth = createAwsHealth({ dataDir: DATA, log });
 const awsEgress = createAwsEgress({ dataDir: DATA, peersDir: join(PRIVATE, 'peers'), tags: () => settings.networks.map((n) => n.tag), tagKey: () => settings.aws.tagKey,
-  neverBlock: () => settings.aws.neverBlock || [], log });
+  neverBlock: () => neverBlockOf(settingsRead), log });
+// The one place the console changes anything in AWS outside a devnet: denies for the addresses on the block list, on the network ACLs tagged for it. No list, no call.
+const awsBlocklist = createAwsBlocklist({ dataDir: DATA, neverBlock: () => neverBlockOf(settingsRead), log });
 // Connection facts for console devnets (members' Connect tab), from the workdirs.
 const devnetConfigs = createConfigWriter({ privateDir: PRIVATE, dataDir: DATA, registry: () => readJSON(join(DATA, 'devnets.json'), {}), log });
 const wake = new Set();
@@ -103,7 +107,7 @@ const busy = new Set();
 const lastRun = new Map();
 // Each network refreshes on its own cadence; a slow network never delays others.
 async function loop() {
-  settings = loadSettings(join(DATA, 'settings.json'));
+  settingsRead = readSettings(join(DATA, 'settings.json')); settings = settingsRead.settings;
   const nextKey = JSON.stringify([settings.aws.region, settings.aws.tagKey]);
   if (nextKey !== awsKey) { awsKey = nextKey; discover = createDiscovery({ region: settings.aws.region, tagKey: settings.aws.tagKey }); lastDiscovery = 0; log('aws settings changed; discovery rebuilt'); }
   const names = new Set(settings.networks.map((n) => n.name));
@@ -128,6 +132,8 @@ async function main() {
   setInterval(() => awsHealth.tick().catch((e) => log('aws health collection failed:', e.name)), 30_000).unref();
   // Asked every minute; it collects every half hour, and waits for an inventory.
   setInterval(() => awsEgress.tick().catch((e) => log('aws egress collection failed:', e.name)), 60_000).unref();
+  // Asked every minute; a pass every ten, or at once when the block list changed.
+  setInterval(() => awsBlocklist.tick().catch((e) => log('aws blocklist pass failed:', e.name)), 60_000).unref();
   log(`agent starting; key ${key.pub.split(' ').slice(0, 2).join(' ').slice(0, 40)}…`);
   setInterval(() => {
     try { ops.tick(); } catch (e) { log('ops:', e.message); }

@@ -1050,6 +1050,299 @@ test('data transfer out: figures for everybody; instances and peer addresses for
   }
 });
 
+test('block list: an administrator blocks and unblocks; the triage worker blocks only what a rise is made of, on an incident it may repair, and only so much of it; everybody else is told a count', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'web-blocks-'));
+  const workerToken = 'w'.repeat(40), readToken = 'r'.repeat(40), saved = process.env.INCIDENT_API_TOKEN_FILE;
+  writeFileSync(join(dir, 'workers.json'), JSON.stringify({ schemaVersion: 1, workers: { infraclaw: createHash('sha256').update(workerToken).digest('hex') } }));
+  writeFileSync(join(dir, 'read-token'), readToken);
+  process.env.INCIDENT_API_TOKEN_FILE = join(dir, 'read-token');
+  const logged = [];
+  t.mock.method(console, 'info', (line) => logged.push(JSON.parse(line)));
+  const taker = '203.0.113.7', bystander = '203.0.113.8', at = () => new Date().toISOString();
+  const w = await start(undefined, [{ id: 77, login: 'viewer', role: 'viewer', networks: ['*'] }], { triageWorkersFile: join(dir, 'workers.json'), triageSettleMs: 0 });
+  const member = await start(77, [{ id: 77, login: 'viewer', role: 'viewer', networks: ['*'] }]);
+  const json = (body, headers = {}) => ({ body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...headers } });
+  const refused = async (response, status, pattern, why) => { const body = await response.json(); assert.equal(response.status, status, `${why}: ${JSON.stringify(body)}`); assert.match(body.error, pattern, why); };
+  const peer = (address, candidate = true) => ({ network: 'testnet', group: 'testnet', address, client: 'opentxs:3.2.1', hosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000, inbound: true, at: at(), candidate });
+  const report = (ms, peers) => writeFileSync(join(w.dataDir, 'aws', 'egress.json'), JSON.stringify({ at: new Date(ms).toISOString(), windowEndsAt: at(), regions: ['us-west-2'], inventory: { at: at(), complete: true }, errors: [], groups: [], peers }));
+  const inventory = (more = {}) => writeFileSync(join(w.dataDir, 'aws', 'inventory.json'), JSON.stringify({ at: at(), regions: ['us-west-2'], errors: [], volumes: [], addresses: [{ region: 'us-west-2', publicIp: '198.51.100.200' }], natGateways: [],
+    instances: [{ region: 'us-west-2', id: 'i-0123456789abcdef0', state: 'running', publicIp: '198.51.100.1', privateIp: '10.0.0.1', tags: {} }], ...more }));
+  // A peer of a fault: its address, how much of the rise it would explain at its rate, and what the nodes there have sent it
+  // (an address alone: 0.92 and 40 GB; [address, share, takenBytes] to say). A fault is one network in one region.
+  const fault = (id, target, peers, scope = 'us-west-2') => ({ id, domain: 'aws', scope, target, code: 'aws_egress', severity: 'warning', status: 'open', firstSeen: at(), lastSeen: at(),
+    evidence: { peers: peers.map((p) => (typeof p === 'string' ? { address: p, share: 0.92, takenBytes: 40e9 } : { address: p[0], share: p[1], takenBytes: p.length > 2 ? p[2] : 40e9 })) } });
+  const monitoring = (issues, generatedAt = at()) => writeFileSync(join(w.dataDir, 'incidents', 'state.json'), JSON.stringify({ generatedAt, issues, sources: {}, outbox: [] }));
+  const asWorker = bot(w, workerToken), blocks = (who) => who('/api/aws/blocks').then((r) => r.json());
+  // The settings file: what is said of AWS, and who the accounts are.
+  const settingsFile = join(w.dataDir, 'settings.json'), original = JSON.parse(readFileSync(settingsFile, 'utf8')), ours = { neverBlock: ['192.0.2.0/24'] };
+  const configure = (aws = {}, operators = original.operators) => writeFileSync(settingsFile, JSON.stringify({ ...original, operators, aws: { ...original.aws, ...aws } }));
+  // More candidates than one: the worker's own limit is three blocks.
+  const second = '203.0.113.21', third = '203.0.113.22', fourth = '203.0.113.23', small = '203.0.113.20';
+  try {
+    mkdirSync(join(w.dataDir, 'aws'), { recursive: true }); mkdirSync(join(w.dataDir, 'incidents'), { recursive: true });
+    inventory(); report(Date.now(), [peer(taker), peer(bystander, false)]);
+    monitoring([fault('a'.repeat(24), 'egress:testnet', [taker]), fault('b'.repeat(24), 'egress:devnet-foo', [bystander])]);
+    const incidents = (await (await asWorker('/api/remediation/triage')).json()).incidents;
+    const incident = incidents.find((i) => i.title.includes('testnet')).id, elsewhere = incidents.find((i) => i.title.includes('devnet-foo')).id;
+    assert.deepEqual([incidents.length, incidents.map((i) => i.fixing)], [2, ['off', 'off']]);
+    const workerBlocks = (body, headers = {}) => asWorker('/api/aws/blocks', { method: 'POST', ...json(body, headers) });
+    const ask = { address: taker, incident, reason: 'holds inbound connections to eleven testnet nodes and pulls blocks from each' };
+
+    // ---- before anything is blocked: nobody without a right to changes the list ----
+    assert.deepEqual(await blocks(w.req), { public: true, count: 0 });
+    await refused(await w.req('/api/aws/blocks', { method: 'POST', ...json({ address: taker, reason: 'reason' }) }), 401, /Sign in required/, 'a visitor');
+    await refused(await w.req(`/api/aws/blocks/${taker}`, { method: 'DELETE' }), 401, /Sign in required/, 'a visitor');
+    const memberCsrf = await member.login();
+    mkdirSync(join(member.dataDir, 'aws'), { recursive: true });
+    await refused(await member.req('/api/aws/blocks', { method: 'POST', ...json({ address: taker, reason: 'reason' }, { 'x-csrf-token': memberCsrf }) }), 403, /Only admins and the triage worker/, 'a signed-in account that is no administrator');
+    await refused(await member.req(`/api/aws/blocks/${taker}`, { method: 'DELETE', headers: { 'x-csrf-token': memberCsrf } }), 403, /Only admins unblock/, 'a signed-in account that is no administrator');
+    const csrf = await w.login();
+    await refused(await w.req('/api/aws/blocks', { method: 'POST', ...json({ address: taker, reason: 'reason' }) }), 403, /./, 'an administrator session without its CSRF token');
+    const viewerToken = bot(w, (await issueToken(w, csrf, { label: 'viewer', role: 'viewer', networks: ['*'] })).token);
+    const operatorToken = bot(w, (await issueToken(w, csrf, { label: 'operator', role: 'operator', networks: ['*'] })).token);
+    const adminToken = bot(w, (await issueToken(w, csrf, { label: 'admin', role: 'admin', networks: ['*'] })).token);
+    for (const [who, token] of [['a viewer token', viewerToken], ['an operator token', operatorToken]]) {
+      await refused(await token('/api/aws/blocks', { method: 'POST', ...json({ address: taker, reason: 'reason' }) }), 403, /Only admins and the triage worker/, who);
+      await refused(await token(`/api/aws/blocks/${taker}`, { method: 'DELETE' }), 403, /Only admins unblock/, who);
+      assert.deepEqual(await blocks(token), { public: true, count: 0 }, who);
+    }
+    await refused(await bot(w, readToken)('/api/aws/blocks', { method: 'POST', ...json({ address: taker, reason: 'reason' }) }), 401, /Sign in required/, 'the incident reader reads and writes nothing');
+
+    // ---- the triage worker: each condition has its own refusal ----
+    // Until somebody has said which outside addresses are ours, it blocks nothing.
+    await refused(await workerBlocks(ask), 409, /nobody has said yet which outside addresses are ours \(settings: aws\.neverBlock\)/, 'settings without a never-block list');
+    configure({ neverBlock: [] });
+    await refused(await workerBlocks(ask), 409, /nobody has said yet which outside addresses are ours/, 'an empty never-block list');
+    configure(ours);
+    await refused(await workerBlocks(ask), 403, /repair is not switched on for this incident/, 'fixing is off');
+    const policy = (body) => w.req('/api/remediation/policy', { method: 'PATCH', ...json(body, { 'x-csrf-token': csrf }) });
+    assert.equal((await policy({ enabled: true })).status, 200);
+    await refused(await workerBlocks(ask), 403, /repair is not switched on for this incident/, 'the switch is on and the target is not set to repair');
+    // Repair for all of AWS is not repair for this: cutting somebody off is allowed only by the row's own word.
+    assert.equal((await policy({ defaults: { aws: 'repair' } })).status, 200);
+    await refused(await workerBlocks(ask), 403, /repair is not switched on for this incident/, 'the AWS default says repair and the target says nothing');
+    assert.equal((await policy({ enabled: false, targets: { 'aws:egress': 'repair' } })).status, 200);
+    await refused(await workerBlocks(ask), 403, /repair is not switched on for this incident/, 'the target is set to repair and the switch is off');
+    assert.equal((await policy({ enabled: true })).status, 200);
+    await refused(await workerBlocks({ ...ask, days: 365 }), 400, /does not say how long a block lasts: it is 7 days/, 'the worker cannot set days');
+    await refused(await workerBlocks({ ...ask, days: null }), 400, /does not say how long/, 'nor ask for a block that is kept');
+    await refused(await workerBlocks({ ...ask, by: { id: 1, login: 'latte' } }), 400, /unknown field "by"/, 'nor say who it is');
+    await refused(await workerBlocks({ ...ask, incident: undefined }), 400, /incident is the id/, 'no incident');
+    await refused(await workerBlocks({ ...ask, incident: 'not-an-id' }), 400, /incident is the id/, 'no incident id');
+    await refused(await workerBlocks({ ...ask, address: undefined }), 400, /address is one IPv4 address/, 'no address');
+    await refused(await workerBlocks({ ...ask, reason: undefined }), 400, /a reason of 3 to 200 characters/, 'no reason');
+    await refused(await workerBlocks({ ...ask, address: bystander }), 403, /does not measure this address as a candidate now/, 'a peer of the report that is no candidate');
+    await refused(await workerBlocks({ ...ask, address: '203.0.113.99' }), 403, /does not measure this address as a candidate now/, 'an address the report does not have');
+    await refused(await workerBlocks({ ...ask, incident: 'f'.repeat(16) }), 403, /no open incident has this id/, 'an incident that does not exist');
+    await refused(await workerBlocks({ ...ask, incident: elsewhere }), 403, /no data transfer fault that names this address/, 'an incident whose fault names another address');
+    // What it acts on is measured now: a report of the last 45 minutes, which is one collection and half of the next.
+    for (const age of [46 * 60_000, 2 * 3600_000 + 60_000]) {
+      report(Date.now() - age, [peer(taker)]);
+      await refused(await workerBlocks(ask), 409, /data transfer report is missing or more than 45 minutes old/, `a report ${age / 60_000} minutes old`);
+    }
+    rmSync(join(w.dataDir, 'aws', 'egress.json'));
+    await refused(await workerBlocks(ask), 409, /data transfer report is missing or more than 45 minutes old/, 'no report');
+    const candidates = [peer(taker), peer(bystander, false), peer('198.51.100.200'), peer(small), peer(second), peer(third), peer(fourth)];
+    report(Date.now() - 40 * 60_000, candidates);
+    // An incident that is not about data transfer, though something in it names the address.
+    monitoring([{ ...fault('c'.repeat(24), 'some-alarm', [taker]), code: 'aws_alarm' }, fault('a'.repeat(24), 'egress:testnet', [taker, '198.51.100.200'])]);
+    const alarm = (await (await asWorker('/api/remediation/triage')).json()).incidents.find((i) => i.title.includes('some-alarm')).id;
+    await refused(await workerBlocks({ ...ask, incident: alarm }), 403, /no data transfer fault that names this address/, 'an incident of another kind');
+    // The guard rails hold for the worker as for anybody: a candidate that is one of ours, and an inventory that cannot say.
+    await refused(await workerBlocks({ ...ask, address: '198.51.100.200' }), 409, /Not blocked: this is one of our own addresses/, 'our own Elastic IP');
+    inventory({ errors: [{ region: 'us-west-2', scope: 'ec2:DescribeAddresses', error: 'throttled' }] });
+    await refused(await workerBlocks(ask), 409, /cannot tell which addresses are ours right now/, 'an incomplete inventory');
+    inventory();
+    monitoring([fault('a'.repeat(24), 'egress:testnet', [taker])], new Date(Date.now() - 10 * 60_000).toISOString());
+    await refused(await workerBlocks(ask), 409, /monitoring is stale/, 'monitoring that has stopped');
+    // A candidate that is on the nodes and is not what the rise is made of: 400 kB/s against a rise of 180 GB is a twentieth of it.
+    // (What the nodes have sent it is 40 GB unless it is said, and saying `undefined` is saying that the evidence has no such figure.)
+    const rise = (share, ...rest) => monitoring([fault('a'.repeat(24), 'egress:testnet', [taker, [small, share, rest.length ? rest[0] : 40e9], [second, 0.2, 5e9], third, fourth]), ...(rest[1] || [])]);
+    for (const [share, why] of [[0.05, 'a bystander'], [0.19, 'just under a fifth'], [0.195, 'what rounding would make a fifth'], [0.1999, 'a hair under'], [0, 'nothing of it'], [undefined, 'evidence that does not say'], ['0.9', 'a share that is no number'], [null, 'no share']]) {
+      rise(share);
+      await refused(await workerBlocks({ ...ask, address: small }), 403, /at the rate it is taking, this address would explain less than 20% of the rise; the worker blocks what the rise is made of/, why);
+    }
+    // A rate alone is not enough. A connection twenty minutes old at 6 MB/s would explain 0.72 of the rise and has taken 7.2 GB;
+    // one that is five minutes old has the same rate and has taken next to nothing. The nodes there must have sent it 5 GB.
+    for (const [taken, why] of [[4.9e9, 'under 5 GB'], [1.8e9, 'five minutes of it'], [0, 'nothing'], [undefined, 'evidence that does not say'], ['9e9', 'bytes that are no number'], [null, 'no bytes']]) {
+      rise(0.72, taken);
+      await refused(await workerBlocks({ ...ask, address: small }), 403, /the nodes that measure this address have sent it less than 5 GB so far; a fast connection that is young is not yet what the rise is made of/, why);
+    }
+    // A network in two regions is two faults and two incidents, each with the figures of its own region. Fast and young here, old and slow
+    // there: it is weighed where the worker says the rise is, and neither rise is one it would explain and has really been taking from.
+    rise(0.9, 1e9, [fault('d'.repeat(24), 'egress:testnet', [[small, 0.05, 50e9]], 'eu-west-1')]);
+    const there = (await (await asWorker('/api/remediation/triage')).json()).incidents.find((i) => i.title.includes('testnet') && i.title.includes('eu-west-1')).id;
+    assert.notEqual(there, incident);
+    await refused(await workerBlocks({ ...ask, address: small }), 403, /have sent it less than 5 GB so far/, 'in the region where it is fast');
+    await refused(await workerBlocks({ ...ask, address: small, incident: there }), 403, /would explain less than 20% of the rise/, 'in the region where it has taken much');
+    rise(null);
+    // The address the request itself comes from is refused for the worker as for an administrator.
+    await refused(await workerBlocks(ask, { 'x-forwarded-for': taker }), 409, /Not blocked: this is the address your own request comes from/, 'the worker\'s own address');
+    await refused(await workerBlocks(ask, { 'x-forwarded-for': `198.18.0.1, ::ffff:${taker}` }), 409, /your own request comes from/, 'as nginx hands it on');
+    // A never-block list that cannot be read protects everything, for the worker as for anybody. The rest of the settings stands.
+    configure({ neverBlock: ['192.0.2.0/24', 'not an address'] });
+    await refused(await workerBlocks(ask), 409, /never-block list in the settings cannot be read/, 'a never-block entry that is no address');
+    configure(ours);
+    assert.deepEqual(await blocks(w.req).then((b) => b.count), 0, 'nothing was blocked by any of that');
+    assert.equal(logged.filter((l) => l.event?.startsWith('aws-block')).length, 0);
+
+    // ---- allowed: 201, seven days, on record as the worker's ----
+    const before = Date.now(), done = await workerBlocks(ask, { 'x-forwarded-for': '198.18.0.1' });
+    assert.equal(done.status, 201);
+    const { block } = await done.json();
+    assert.deepEqual({ ...block, addedAt: null, expiresAt: null }, { address: taker, addedAt: null, by: { worker: 'infraclaw' }, reason: ask.reason, incident, expiresAt: null });
+    assert.ok(Date.parse(block.expiresAt) - Date.parse(block.addedAt) === 7 * 86400_000 && Date.parse(block.addedAt) >= before, 'the worker\'s blocks last a week');
+    assert.deepEqual(logged.filter((l) => l.event === 'aws-block-added').map((l) => [l.address, l.actor, l.incident, l.expiresAt]), [[taker, { worker: 'infraclaw' }, incident, block.expiresAt]]);
+    await refused(await workerBlocks(ask), 409, /blocked already/, 'a candidate is blocked once');
+    // The worker cannot unblock, and what it reads says the address is dealt with.
+    await refused(await asWorker(`/api/aws/blocks/${taker}`, { method: 'DELETE' }), 403, /blocks and cannot unblock/, 'the worker');
+    assert.deepEqual((await (await asWorker('/api/aws/egress')).json()).peers.filter((p) => p.blocked).map((p) => p.address), [taker]);
+
+    // ---- who reads what ----
+    for (const [who, reader] of [['the worker', asWorker], ['the incident reader', bot(w, readToken)], ['an administrator', w.req], ['an admin API token', adminToken]]) {
+      const response = await reader('/api/aws/blocks'), full = await response.json();
+      assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie'], who);
+      assert.deepEqual([full.public, full.count, full.max, full.blocks.map((b) => [b.address, b.by, b.incident, b.inPlace, b.acls]), full.applied], [false, 1, 12, [[taker, { worker: 'infraclaw' }, incident, 0, 0]], null], who);
+    }
+    for (const [who, reader] of [['a visitor', bot(w)], ['an invented token', bot(w, 'x'.repeat(40))], ['a viewer token', viewerToken], ['a member who is no administrator', member.req]]) {
+      const response = await reader('/api/aws/blocks'), text = await response.text();
+      assert.deepEqual([response.status, response.headers.get('cache-control'), response.headers.get('vary')], [200, 'no-store', 'Cookie'], who);
+      assert.deepEqual(JSON.parse(text), who.startsWith('a member') ? { public: true, count: 0 } : { public: true, count: 1 }, who);
+    }
+
+    // ---- the worker's part is narrow: three blocks of its own, and never against a person's unblock ----
+    const adminBlocks = (body, who = w.req, headers = {}) => who('/api/aws/blocks', { method: 'POST', ...json(body, who === w.req ? { 'x-csrf-token': csrf, ...headers } : headers) });
+    const unblocks = (address, who = w.req) => who(`/api/aws/blocks/${address}`, { method: 'DELETE', headers: who === w.req ? { 'x-csrf-token': csrf } : {} });
+    // A fifth of the rise is enough, and so is the second and the third block.
+    assert.deepEqual([(await workerBlocks({ ...ask, address: second })).status, (await workerBlocks({ ...ask, address: third })).status], [201, 201]);
+    await refused(await workerBlocks({ ...ask, address: fourth }), 409, /the worker's three blocks are in use; an administrator has to look/, 'a fourth block');
+    // An administrator looks, and lets one go: the worker has room for another, and not for the one a person let go.
+    assert.equal((await unblocks(third, adminToken)).status, 200);
+    await refused(await workerBlocks({ ...ask, address: third }), 409, new RegExp(`lifted by an administrator on ${new Date().toISOString().slice(0, 4)}-\\d\\d-\\d\\d; an administrator's unblock holds for 30 days`), 'what an administrator unblocked');
+    assert.equal((await workerBlocks({ ...ask, address: fourth })).status, 201);
+    await refused(await workerBlocks({ ...ask, address: third }), 409, /lifted by an administrator/, 'and that is said before the limit is');
+    await refused(await workerBlocks({ ...ask, address: small }), 409, /three blocks are in use/, 'three again');
+    // The administrator may: block it again, and unblock it again.
+    assert.deepEqual([(await adminBlocks({ address: third, reason: 'on second thoughts' })).status, (await unblocks(third)).status], [201, 200]);
+    await refused(await workerBlocks({ ...ask, address: third }), 409, /lifted by an administrator/, 'the last word on it is still a person\'s');
+    assert.deepEqual((await blocks(w.req)).blocks.map((b) => [b.address, b.by.worker]), [[taker, 'infraclaw'], [second, 'infraclaw'], [fourth, 'infraclaw']]);
+
+    // ---- an administrator: a session, or an admin API token ----
+    // Its own block needs no candidate, no incident, and no never-block list in the settings; and the worker's three do not stand in its way.
+    configure();
+    const kept = await adminBlocks({ address: bystander, reason: 'asked for by the owner', days: null });
+    configure(ours);
+    assert.equal(kept.status, 201);
+    assert.deepEqual(await kept.json().then((r) => [r.block.by, r.block.expiresAt, r.block.incident]), [{ id: 9920871, login: 'someone' }, null, null], 'no candidate needed, and kept until removed');
+    const week = await adminBlocks({ address: '203.0.113.9', reason: 'a week', days: 7 }, adminToken);
+    assert.equal(week.status, 201);
+    const weekBlock = (await week.json()).block;
+    assert.deepEqual([weekBlock.by.login, typeof weekBlock.by.token, Date.parse(weekBlock.expiresAt) - Date.parse(weekBlock.addedAt)], ['someone', 'string', 7 * 86400_000], 'on record with the token it was done through');
+    assert.equal((await adminBlocks({ address: '203.0.113.10', reason: 'the default' })).status, 201);
+    await refused(await adminBlocks({ address: '203.0.113.11', reason: 'reason', incident }), 400, /unknown field "incident"/, 'an administrator names no incident');
+    await refused(await adminBlocks({ address: '203.0.113.11', reason: 'reason', days: 366 }), 400, /days is 1 to 365/, 'days');
+    await refused(await adminBlocks({ address: '203.0.113.11' }), 400, /a reason of 3 to 200 characters/, 'no reason');
+    await refused(await adminBlocks([]), 400, /a JSON object is needed/, 'not an object');
+    for (const [address, pattern] of [['198.51.100.1', /one of our own addresses/], ['10.0.0.1', /not an address of the public internet/], ['100.64.0.9', /not an address of the public internet/], ['2001:db8::7', /IPv6/], ['203.0.113.0/24', /not a range/], [taker, /blocked already/]])
+      await refused(await adminBlocks({ address, reason: 'reason' }), 409, pattern, address);
+    // Nobody blocks the address their own request comes from: the one nginx hands on, which is the last one somebody outside could not have written.
+    const mine = '203.0.113.77';
+    for (const [from, who] of [[mine, w.req], [mine, adminToken], [`::ffff:${mine}`, w.req], [`198.18.0.1, ${mine}`, w.req], [`${mine}, 10.0.0.5`, adminToken]])
+      await refused(await adminBlocks({ address: mine, reason: 'reason' }, who, { 'x-forwarded-for': from }), 409, /Not blocked: this is the address your own request comes from/, `from ${from}`);
+    // From anywhere else it gets as far as the next question; an address written in front of the real one is not where the request comes from.
+    for (const from of ['203.0.113.78', `${mine}, 203.0.113.78`]) await refused(await adminBlocks({ address: mine, reason: 'reason', days: 366 }, w.req, { 'x-forwarded-for': from }), 400, /days is 1 to 365/, `from ${from}`);
+    // The never-block list of the settings.
+    configure({ neverBlock: ['203.0.113.64/26'] });
+    await refused(await adminBlocks({ address: '203.0.113.100', reason: 'reason' }, adminToken), 409, /never-block list/, 'an address in a protected range');
+    // One entry of it that is no address: the list cannot be read, which protects everything. It is not an empty list, and the other settings stand.
+    configure({ neverBlock: ['203.0.113.64/26', '203.0.113.300'] });
+    await refused(await adminBlocks({ address: '203.0.113.12', reason: 'reason' }), 409, /never-block list in the settings cannot be read/, 'a never-block list with an entry that is no address');
+    assert.deepEqual([(await blocks(w.req)).public, (await blocks(viewerToken)).public, (await unblocks('203.0.113.12')).status], [false, true, 404], 'administrators are who they were, and unblocking goes on');
+    // And it does not stand in the way of any other change to the settings, least of all of taking somebody's access away: a write that
+    // does not touch the list saves, and the list goes through as the file has it, entry for entry, for whoever comes to correct it.
+    const raw = ['203.0.113.64/26', '203.0.113.300'], onDisk = () => JSON.parse(readFileSync(settingsFile, 'utf8'));
+    const access = (id, method, body) => w.req(`/api/access/${id}`, { method, ...(body ? json(body, { 'x-csrf-token': csrf }) : { headers: { 'x-csrf-token': csrf } }) });
+    assert.equal((await access(583231, 'PUT', { login: 'octocat', role: 'operator', networks: ['testnet'] })).status, 200, 'access is given');
+    assert.deepEqual([onDisk().operators.map((o) => o.id), onDisk().aws.neverBlock], [[9920871, 77, 583231], raw]);
+    assert.equal((await access(583231, 'PUT', { login: 'octocat', role: 'viewer', networks: ['testnet'] })).status, 200, 'and changed');
+    assert.deepEqual([(await access(583231, 'DELETE')).status, (await access(77, 'DELETE')).status], [200, 200], 'and taken away');
+    assert.deepEqual([onDisk().operators.map((o) => o.id), onDisk().aws.neverBlock], [[9920871], raw]);
+    const page = (await (await w.req('/api/settings')).json()).settings, save = (settings) => w.req('/api/settings', { method: 'PUT', ...json({ settings }, { 'x-csrf-token': csrf }) });
+    assert.equal(page.aws.neverBlock, 'unreadable', 'the page is told that there is a list and that it cannot be read');
+    assert.equal((await save({ ...page, pollSeconds: 45 })).status, 200, 'the page saves what it changed');
+    assert.deepEqual([onDisk().pollSeconds, onDisk().aws.neverBlock], [45, raw]);
+    // Still unreadable to the block list; and only a write that itself sets a list that is none is refused.
+    await refused(await adminBlocks({ address: '203.0.113.12', reason: 'reason' }), 409, /never-block list in the settings cannot be read/, 'after those writes');
+    await refused(await save({ ...page, aws: { ...page.aws, neverBlock: ['203.0.113.64/26', 'x'] } }), 400, /aws\.neverBlock/, 'a write that sets a list that is none');
+    assert.deepEqual(onDisk().aws.neverBlock, raw);
+    // A write that sets a list that is one puts it right.
+    assert.equal((await save({ ...page, aws: { ...page.aws, neverBlock: ['203.0.113.64/26'] } })).status, 200);
+    await refused(await adminBlocks({ address: '203.0.113.100', reason: 'reason' }), 409, /this address is on the never-block list/, 'the list is a list again');
+    // Settings that cannot be read at all: nothing is blocked on the built-in defaults.
+    writeFileSync(settingsFile, '{');
+    await refused(await adminBlocks({ address: '203.0.113.12', reason: 'reason' }), 503, /Settings unavailable/, 'settings that cannot be read');
+    configure(ours);
+    // Unblock: a session, or an admin API token; then it is gone and can be blocked again.
+    await refused(await w.req(`/api/aws/blocks/${bystander}`, { method: 'DELETE' }), 403, /./, 'a session without its CSRF token');
+    const lifted = await unblocks(bystander);
+    assert.deepEqual([lifted.status, await lifted.json()], [200, { removed: bystander }]);
+    assert.deepEqual([(await unblocks(taker, adminToken)).status, (await unblocks(taker, adminToken)).status], [200, 404]);
+    await refused(await adminToken('/api/aws/blocks/not-an-address', { method: 'DELETE' }), 404, /not blocked/, 'nothing by that name');
+    const left = [second, fourth, '203.0.113.9', '203.0.113.10'];
+    assert.deepEqual((await blocks(w.req)).blocks.map((b) => b.address), left);
+    assert.deepEqual(logged.filter((l) => l.event === 'aws-block-removed').map((l) => [l.address, l.actor.login, typeof l.actor.token]),
+      [[third, 'someone', 'string'], [third, 'someone', 'undefined'], [bystander, 'someone', 'undefined'], [taker, 'someone', 'string']]);
+    assert.equal(logged.filter((l) => l.event === 'aws-block-added').length, 8);
+    assert.ok(logged.filter((l) => l.event?.startsWith('aws-block')).every((l) => Number.isFinite(Date.parse(l.at))));
+    const listFile = () => JSON.parse(readFileSync(join(w.dataDir, 'aws', 'blocklist.json'), 'utf8')), file = listFile();
+    assert.deepEqual([file.schemaVersion, file.seq, file.blocks.length], [1, 12, 4], 'eight blocks and four unblocks: twelve changes, and no refusal counted');
+    // What was let go is on record, by whom: the agent removes a deny for these, and for nothing else.
+    assert.deepEqual(file.lifted.map((l) => [l.address, l.by.login, typeof l.by.token]).sort(), [[bystander, 'someone', 'undefined'], [taker, 'someone', 'string'], [third, 'someone', 'undefined']].sort());
+    assert.ok(file.lifted.every((l) => Number.isFinite(Date.parse(l.at)) && l.by.id === 9920871));
+
+    // ---- an administrator who was demoted a moment ago is none on the very next request ----
+    const demoted = [{ id: 1, login: 'other', role: 'admin', networks: ['*'] }, ...original.operators.map((o) => (o.id === 9920871 ? { ...o, role: 'viewer' } : o))];
+    for (const [what, attempt, said] of [
+      ['reading the list', () => w.req('/api/aws/blocks'), async (r) => assert.deepEqual([r.status, r.headers.get('cache-control'), await r.json()], [200, 'no-store', { public: true, count: 4 }])],
+      ['reading it with the token', () => adminToken('/api/aws/blocks'), async (r) => assert.deepEqual(await r.json(), { public: true, count: 4 })],
+      ['blocking', () => adminBlocks({ address: '203.0.113.12', reason: 'reason' }), (r) => refused(r, 403, /Only admins and the triage worker block an address/, 'blocking')],
+      ['blocking with the token', () => adminBlocks({ address: '203.0.113.12', reason: 'reason' }, adminToken), (r) => refused(r, 403, /Only admins and the triage worker block an address/, 'blocking with the token')],
+      ['unblocking', () => unblocks(second), (r) => refused(r, 403, /Only admins unblock an address/, 'unblocking')],
+      ['unblocking with the token', () => unblocks(second, adminToken), (r) => refused(r, 403, /Only admins unblock an address/, 'unblocking with the token')]]) {
+      // An administrator on the request before; then the settings change, and nothing else is asked in between.
+      configure(ours);
+      assert.equal((await blocks(w.req)).public, false, what);
+      configure(ours, demoted);
+      await said(await attempt());
+    }
+    configure(ours);
+    assert.deepEqual([(await blocks(w.req)).blocks.map((b) => b.address), listFile().seq], [left, 12], 'none of that changed the list');
+
+    // ---- no address in anything a visitor or a member is served ----
+    const handMade = [{ number: 10, direction: 'inbound', address: '203.0.113.200' }, { number: 10, direction: 'outbound', address: '203.0.113.200' }];
+    writeFileSync(join(w.dataDir, 'aws', 'blocklist-state.json'), JSON.stringify({ at: at(), seq: 12, errors: [], refused: [], regions: [
+      { region: 'us-west-2', read: true, errors: [], acls: [{ id: 'acl-00000001', vpcId: 'vpc-00000001', inbound: ['203.0.113.9', '203.0.113.10'], outbound: ['203.0.113.9'], foreign: [], unowned: handMade, errors: [] },
+        { id: 'acl-00000002', vpcId: 'vpc-00000002', untagged: true, inbound: ['203.0.113.9'], outbound: ['203.0.113.9'], foreign: [], unowned: [], errors: ['NetworkAclNotTagged'] }] },
+      { region: 'eu-west-1', read: false, errors: ['RequestExpired'], acls: [] }] }));
+    const shown = await blocks(adminToken);
+    assert.deepEqual(shown.blocks.map((b) => [b.address, b.inPlace, b.acls]), [[second, 0, 1], [fourth, 0, 1], ['203.0.113.9', 1, 1], ['203.0.113.10', 0, 1]]);
+    // In place, not on the list: an administrator is shown where; which region the last pass could not read; and an ACL that holds denies and lost its tag.
+    assert.deepEqual([shown.applied.unowned, shown.applied.unread, shown.applied.untagged], [handMade.map((u) => ({ region: 'us-west-2', acl: 'acl-00000001', ...u })), ['eu-west-1'], [{ region: 'us-west-2', acl: 'acl-00000002', addresses: ['203.0.113.9'] }]]);
+    await w.req('/api/auth/logout', { method: 'POST', headers: { 'x-csrf-token': csrf } });
+    writeFileSync(join(member.dataDir, 'aws', 'egress.json'), readFileSync(join(w.dataDir, 'aws', 'egress.json')));
+    for (const file_ of ['blocklist.json', 'blocklist-state.json', 'inventory.json']) writeFileSync(join(member.dataDir, 'aws', file_), readFileSync(join(w.dataDir, 'aws', file_)));
+    for (const [who, reader] of [['a visitor', w.req], ['a member', member.req], ['a viewer token', viewerToken]]) for (const path of ['/api/aws/blocks', '/api/aws/egress', '/api/overview', '/api/networks/testnet', '/api/issues', '/api/remediation', '/api/remediation/triage', '/api/ci', '/api/settings', '/api/me']) {
+      const text = await (await reader(path)).text();
+      assert.ok(!text.includes('203.0.113.'), `${who}, ${path}`);
+    }
+    assert.deepEqual(await blocks(member.req), { public: true, count: 4 });
+  } finally {
+    w.close(); member.close();
+    if (saved === undefined) delete process.env.INCIDENT_API_TOKEN_FILE; else process.env.INCIDENT_API_TOKEN_FILE = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('API tokens: an open operation log and event stream end when the token is revoked', async () => {
   const w = await start();
   try {

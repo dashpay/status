@@ -20,6 +20,9 @@ import { createTriage } from './triage.js';
 import { loadControl, setDispatch, updatePolicy } from './remediation-control.js';
 import { clearActivity, loadActivity } from './remediation-activity.js';
 import { egressView, publicInventory } from './aws-public.js';
+import { createBlocklist, refusal } from './blocklist.js';
+import { WORKER } from '../shared/blocklist.js';
+import { peerAddress, validNeverBlock } from '../shared/egress.js';
 import { COMPONENTS, COMPONENT_REPOS, accessFor, adminFor, keepNewerDevnetVersions, memberOf, operatorFor, patchDevnetVersions, readJSON, readSettings, saveSettings, validateSettings, writeAtomic } from '../shared/settings.js';
 import { expectations } from '../shared/monitoring.js';
 import { evaluateNetwork, projectNetwork } from '../shared/evaluate.js';
@@ -103,6 +106,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     clearTimeout(debounce.get('triage'));
     debounce.set('triage', setTimeout(() => push('remediation', { at: new Date(clock()).toISOString() }), 300));
   } });
+  const blocklist = createBlocklist({ dataDir, clock });
   const clients = new Set();
   const cache = new Map();
   // Each module reads the other only when a request is served, so ci gets a late-bound runningJobs.
@@ -379,7 +383,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   }
   const onAwsFile = (file) => {
     // The event says only that something changed: each viewer then asks for what it may see.
-    if (file !== 'inventory.json' && file !== 'egress.json') return;
+    if (!['inventory.json', 'egress.json', 'blocklist.json', 'blocklist-state.json'].includes(file)) return;
     clearTimeout(debounce.get('aws'));
     debounce.set('aws', setTimeout(() => push('aws', { at: new Date(clock()).toISOString() }), 500));
   };
@@ -801,7 +805,107 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     // Who is an administrator is read afresh, as for the issues and triage answers.
     reloadSettings();
     const full = isAdmin(req) || apiAuthorized(req.get('authorization'), readSecret(process.env.INCIDENT_API_TOKEN_FILE)) || !!triage.workerOf(req.get('authorization'));
-    res.set('Cache-Control', full ? 'private, no-store' : 'no-store').vary('Cookie').json(egressView(report, { full, now: clock() }));
+    res.set('Cache-Control', full ? 'private, no-store' : 'no-store').vary('Cookie').json(egressView(report, { full, now: clock(), blocked: full ? blocklist.blocked() : undefined }));
+  });
+
+  // The block list (server/blocklist.js): outside addresses the agent denies at
+  // the network ACLs. Everybody is told how many; which, by whom and why are
+  // for an administrator, the incident reader and the triage worker. An
+  // administrator (a session, or an admin API token) blocks and unblocks
+  // whatever the guard rails allow (shared/blocklist.js). The triage worker
+  // blocks only what monitoring itself measured, on an incident it may repair,
+  // and cannot unblock: it can cut an address off and cannot quietly let one
+  // back in.
+  const blockReader = (req) => isAdmin(req) || apiAuthorized(req.get('authorization'), readSecret(process.env.INCIDENT_API_TOKEN_FILE)) || !!triage.workerOf(req.get('authorization'));
+  app.get('/api/aws/blocks', (req, res) => {
+    // Who is an administrator is read afresh, as for the issues and triage answers.
+    reloadSettings();
+    const full = blockReader(req);
+    res.set('Cache-Control', full ? 'private, no-store' : 'no-store').vary('Cookie').json(blocklist.view({ full }));
+  });
+  // An administrator: a signed-in session with its CSRF token, or an admin API token.
+  const blockAdmin = (req, res, next, message) => {
+    const s = principal(req);
+    if (!s) return res.status(401).json({ error: 'Sign in required' });
+    req.session = s;
+    // Read afresh: somebody who was demoted a moment ago blocks and unblocks nothing.
+    csrf(req, res, () => { reloadSettings(); return isAdmin(req) ? next() : res.status(403).json({ error: message }); });
+  };
+  // What the worker may block: an address the current report measures as a
+  // candidate, named by the data transfer fault of an open incident that the
+  // policy and the switch let it repair, and that accounts for a material part
+  // of the rise. And only so much of it: three blocks of its own at a time,
+  // never an address an administrator unblocked in the last 30 days, and not
+  // before somebody has said which outside addresses are ours. Each refusal
+  // says which of these failed. (The numbers: WORKER in shared/blocklist.js.)
+  const workerMayBlock = (body) => {
+    if (typeof body.address !== 'string') throw refusal(400, 'address is one IPv4 address');
+    if (typeof body.incident !== 'string' || !/^[a-f0-9]{16}$/.test(body.incident)) throw refusal(400, 'incident is the id of the open incident this block is for');
+    // An empty never-block list means nobody has looked at this yet; one that cannot be read is refused by the guard rails below.
+    let never = null;
+    try { never = validNeverBlock(settings.aws.neverBlock); } catch { /* the guard rails say so */ }
+    if (never && !never.length) throw refusal(409, 'Not blocked: nobody has said yet which outside addresses are ours (settings: aws.neverBlock); until then an administrator blocks');
+    const lifted = blocklist.liftedByAdministrator(body.address);
+    if (lifted) throw refusal(409, `Not blocked: this address was lifted by an administrator on ${lifted.slice(0, 10)}; an administrator's unblock holds for ${WORKER.liftHoldsMs / 86400_000} days`);
+    if (blocklist.byWorker() >= WORKER.maxBlocks) throw refusal(409, `Not blocked: the worker's ${['no', 'one', 'two', 'three'][WORKER.maxBlocks] || WORKER.maxBlocks} blocks are in use; an administrator has to look`);
+    const report = readJSON(join(awsDir, 'egress.json')), measured = report ? egressView(report, { full: true, now: clock() }) : null;
+    if (!measured || measured.stale || clock() - Date.parse(measured.at) > WORKER.reportMaxAgeMs)
+      throw refusal(409, `Not blocked: the data transfer report is missing or more than ${WORKER.reportMaxAgeMs / 60_000} minutes old, and the worker acts only on what is measured now`);
+    if (!measured.peers.some((p) => p.candidate && p.address === body.address)) throw refusal(403, 'Not blocked: monitoring does not measure this address as a candidate now, and the triage worker blocks candidates only');
+    // The same answer the worker reads its incidents from: what it may repair is decided there, once.
+    const answer = triage.view({ full: true, control: () => loadControl(dataDir), maintenance: () => operationMaintenance(dataDir, settings, clock()) });
+    if (answer.stale) throw refusal(409, 'Not blocked: monitoring is stale, and nothing moves on an old list');
+    const incident = answer.incidents.find((i) => i.id === body.incident && i.state !== 'ended');
+    if (!incident) throw refusal(403, 'Not blocked: no open incident has this id');
+    const named = incident.issues.filter((i) => i.code === 'aws_egress' && Array.isArray(i.evidence?.peers)).flatMap((i) => i.evidence.peers).filter((p) => p?.address === body.address);
+    if (!named.length) throw refusal(403, 'Not blocked: this incident has no data transfer fault that names this address');
+    if (incident.fixing !== 'on') throw refusal(403, 'Not blocked: repair is not switched on for this incident');
+    // A bystander that happens to be on three nodes is not what the rise is made of: at the rate it is taking, the address would
+    // explain a fifth of the rise of the group it is measured in (each fault is one network in one region, and carries its own
+    // figures). And a rate alone is not enough: a connection that is twenty minutes old and fast has that rate too, so the nodes
+    // there must really have sent it 5 GB. Neither is proof; together they are what the owner asked the worker to act on.
+    const weighed = named.filter((p) => typeof p.share === 'number' && p.share >= WORKER.minShare);
+    if (!weighed.length) throw refusal(403, `Not blocked: at the rate it is taking, this address would explain less than ${WORKER.minShare * 100}% of the rise; the worker blocks what the rise is made of, and an administrator decides the rest`);
+    if (!weighed.some((p) => typeof p.takenBytes === 'number' && p.takenBytes >= WORKER.minTakenBytes))
+      throw refusal(403, `Not blocked: the nodes that measure this address have sent it less than ${WORKER.minTakenBytes / 1e9} GB so far; a fast connection that is young is not yet what the rise is made of`);
+  };
+  const blockChanged = (res, status, body, entry) => {
+    console.info(JSON.stringify({ ...entry, at: new Date(clock()).toISOString() }));
+    push('aws', { at: new Date(clock()).toISOString() });
+    res.status(status).json(body);
+  };
+  const blockFailed = (res, e) => {
+    if (!e.status) console.error(JSON.stringify({ event: 'aws-block-failed', error: String(e.message).slice(0, 200), at: new Date(clock()).toISOString() }));
+    res.status(e.status || 500).json({ error: e.status ? e.message : 'The block list could not be changed' });
+  };
+  app.post('/api/aws/blocks', (req, res, next) => {
+    const worker = triage.workerOf(req.get('authorization'));
+    if (!worker) return blockAdmin(req, res, next, 'Only admins and the triage worker block an address');
+    req.worker = worker; next();
+  }, (req, res) => {
+    // Never on the built-in defaults: they have no never-block list.
+    if (!settingsValid()) return res.status(503).json({ error: 'Settings unavailable' });
+    try {
+      const body = req.body, fields = req.worker ? ['address', 'incident', 'reason'] : ['address', 'reason', 'days'];
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) throw refusal(400, 'a JSON object is needed');
+      const unknown = Object.keys(body).find((k) => !fields.includes(k));
+      if (unknown) throw refusal(400, req.worker && unknown === 'days' ? `the triage worker does not say how long a block lasts: it is ${WORKER.days} days` : `unknown field ${JSON.stringify(unknown).slice(0, 40)}`);
+      // Nobody blocks the address their own request comes from, the worker no more than an administrator. `req.ip` is the
+      // client's as nginx hands it on, as for the rate limits: nginx is the one proxy hop here, and a second hop in front
+      // of it (a CDN, another balancer) would make this the address of that hop and is not provided for.
+      if (typeof body.address === 'string' && peerAddress(req.ip) === body.address.trim()) throw refusal(409, 'Not blocked: this is the address your own request comes from');
+      if (req.worker) workerMayBlock(body);
+      const block = blocklist.add({ address: body.address, reason: body.reason, days: req.worker ? WORKER.days : body.days, incident: req.worker ? body.incident : null,
+        by: req.worker ? { worker: req.worker } : identity(req.session.user) }, { inventory: readJSON(join(awsDir, 'inventory.json')), neverBlock: settings.aws.neverBlock });
+      blockChanged(res, 201, { block }, { event: 'aws-block-added', address: block.address, expiresAt: block.expiresAt, incident: block.incident, actor: block.by });
+    } catch (e) { blockFailed(res, e); }
+  });
+  app.delete('/api/aws/blocks/:address', (req, res, next) => (triage.workerOf(req.get('authorization'))
+    ? res.status(403).json({ error: 'The triage worker blocks and cannot unblock; an administrator does' }) : blockAdmin(req, res, next, 'Only admins unblock an address')), (req, res) => {
+    try {
+      blocklist.remove(req.params.address, identity(req.session.user));
+      blockChanged(res, 200, { removed: req.params.address }, { event: 'aws-block-removed', address: req.params.address, actor: identity(req.session.user) });
+    } catch (e) { blockFailed(res, e); }
   });
 
   // GitHub account lookup so admins can grant access by login.

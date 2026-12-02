@@ -9,14 +9,15 @@ import { reportErrors, reportGroups, reportPeers } from '../shared/egress.js';
 // the most, and the peers, whose addresses are third parties'. Both answers
 // are built field by field (shared/egress.js): nothing rides along.
 export const EGRESS_STALE_MS = 2 * 3600_000;
-export function egressView(report, { full = false, now = Date.now() } = {}) {
+// `blocked`: the addresses on the block list, so that a reader of the full answer sees which peers are dealt with already.
+export function egressView(report, { full = false, now = Date.now(), blocked = new Set() } = {}) {
   const at = Number.isFinite(Date.parse(report?.at)) ? new Date(report.at).toISOString() : null, errors = reportErrors(report);
   return {
     public: !full, at, windowEndsAt: Number.isFinite(Date.parse(report?.windowEndsAt)) ? new Date(report.windowEndsAt).toISOString() : null,
     stale: !at || now - Date.parse(at) > EGRESS_STALE_MS || Date.parse(at) > now + 60_000,
     regions: Array.isArray(report?.regions) ? report.regions.length : 0, incomplete: errors.length,
     groups: reportGroups(report, full),
-    ...(full ? { errors, peers: reportPeers(report) } : {}),
+    ...(full ? { errors, peers: reportPeers(report).map((p) => ({ ...p, blocked: blocked.has(p.address) })) } : {}),
   };
 }
 
