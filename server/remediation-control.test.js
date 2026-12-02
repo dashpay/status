@@ -46,10 +46,10 @@ test('the file keeps the form the release before this one wrote and reads', (t) 
 
 test('per-target policy validates keys, merges and clears overrides, and resolves specificity chains', (t) => {
   const root = fixture(t);
-  for (const good of ['network:mainnet', 'network:testnet', 'network:devnet-humid', 'ci:host', 'ci:host:ubuntu-server-2', 'ci:queue', 'ci:queue:dashpay/platform', 'ci:job', 'ci:job:dashpay/dash', 'aws:alarm', 'aws:alarm:testnet-hp-13-disk', 'aws:health', 'aws:idle', 'aws:monitor', 'website:pages', 'website:monitor', 'website:www.dash.org', 'maintenance:platform', 'maintenance:core', 'maintenance:tenderdash']) {
+  for (const good of ['network:mainnet', 'network:testnet', 'network:devnet-humid', 'ci:host', 'ci:host:ubuntu-server-2', 'ci:queue', 'ci:queue:dashpay/platform', 'ci:job', 'ci:job:dashpay/dash', 'aws:alarm', 'aws:alarm:testnet-hp-13-disk', 'aws:health', 'aws:idle', 'aws:monitor', 'aws:egress', 'website:pages', 'website:monitor', 'website:www.dash.org', 'maintenance:platform', 'maintenance:core', 'maintenance:tenderdash']) {
     assert.equal(validTargetKey(good), true, good);
   }
-  for (const bad of ['', 'network:', 'network:../etc', 'ci:queue:dashpay/..', 'ci:job:only', 'aws:unknown', 'aws:alarm:*', 'website:https://dash.org', 'maintenance:other']) {
+  for (const bad of ['', 'network:', 'network:../etc', 'ci:queue:dashpay/..', 'ci:job:only', 'aws:unknown', 'aws:egress:testnet', 'aws:alarm:*', 'website:https://dash.org', 'maintenance:other']) {
     assert.equal(validTargetKey(bad), false, bad);
   }
   assert.throws(() => updatePolicy(root, { targets: { 'bad:key': 'repair' } }, 'latte', now));
@@ -183,6 +183,8 @@ test('a fault code nobody chose for goes by its area, and a job by the stricter 
   for (const code of Object.keys(TITLES)) assert.ok(KNOWN_CODES.includes(code), `${code} has no place in the policy`);
   assert.deepEqual([of({ domain: 'aws', scope: 'us-west-2', target: 'i-1', code: 'aws_instance_impaired' }).fixing, of({ domain: 'aws', scope: 'us-west-2', target: 'x', code: 'aws_future_signal' })],
     ['on', { key: 'aws', configured: 'observe', effective: 'observe', fixing: 'off', source: 'default:aws' }]);
+  // Data transfer out has a row of its own: what was set for instance health or alarms says nothing of it.
+  assert.deepEqual(of({ domain: 'aws', scope: 'us-west-2', target: 'egress:testnet', code: 'aws_egress' }), { key: 'aws:egress', configured: 'observe', effective: 'observe', fixing: 'off', source: 'default:aws' });
   assert.deepEqual([of({ domain: 'ci', scope: 'runner-a', target: 'r', code: 'runner_offline' }).fixing, of({ domain: 'ci', scope: 'runner-a', target: 'x', code: 'workflow_future_signal' }).source], ['on', 'default:ci']);
   assert.equal(of({ domain: 'website', scope: 'new.example.org', target: '/', code: 'page_future_signal' }).source, 'default:website');
   // What was said of one host or one site by name holds for a code nobody knows yet, when it is stricter.

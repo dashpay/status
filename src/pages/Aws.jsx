@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { ago, bytes, clock, useNow, useResource, useSession } from '../lib.js';
 import { Empty, Err, Section, Stat } from '../ui.jsx';
-import { Columns, HBars, TipLayer, TipRow } from '../charts.jsx';
+import { Columns, HBars, MiniColumns, TipLayer, TipRow } from '../charts.jsx';
 import { SERIES, useTip } from '../viz.js';
 
 const usd = (v, digits = 0) => (v == null ? '—' : `$${Number(v).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })}`);
@@ -18,11 +18,12 @@ export default function Aws() {
   if (!session.loaded) return <div className="mt-6 text-dim">Loading…</div>;
   if (error) return <div className="mt-6">{error.status === 404 ? <Empty>{error.message}</Empty> : <Err error={error} />}</div>;
   if (!data) return <div className="mt-6 text-dim">Loading…</div>;
-  if (data.public) return <PublicInventory inv={data} now={now} bind={bind} tip={tip} signedIn={!!session.user} />;
-  return <Inventory inv={data} now={now} bind={bind} tip={tip} />;
+  const viewer = session.user?.id || 'public';
+  if (data.public) return <PublicInventory inv={data} now={now} bind={bind} tip={tip} signedIn={!!session.user} viewer={viewer} />;
+  return <Inventory inv={data} now={now} bind={bind} tip={tip} viewer={viewer} />;
 }
 
-function Inventory({ inv, now, bind, tip }) {
+function Inventory({ inv, now, bind, tip, viewer }) {
   const running = inv.instances.filter((i) => i.state === 'running');
   const vcpus = running.reduce((a, i) => a + (i.vcpus || 0), 0);
   const ebsGiB = inv.volumes.reduce((a, v) => a + (v.sizeGiB || 0), 0);
@@ -71,6 +72,8 @@ function Inventory({ inv, now, bind, tip }) {
         </div>
       )}
 
+      <Egress viewer={viewer} now={now} bind={bind} />
+
       {waste.length > 0 && (
         <Section title={`Worth a look (${waste.length})`} right={<span className="text-dim text-[11px]">idle resources that still bill; monthly figures are list-price estimates</span>}>
           <div className="panel overflow-x-auto max-h-[360px]">
@@ -109,7 +112,7 @@ function Inventory({ inv, now, bind, tip }) {
 }
 
 // Resource aggregates remain public; dollar amounts are only shown after sign-in.
-function PublicInventory({ inv, now, bind, tip, signedIn }) {
+function PublicInventory({ inv, now, bind, tip, signedIn, viewer }) {
   const c = signedIn ? inv.costs : null;
   const s = inv.storage;
   const breakdown = (title, rows) => (
@@ -142,6 +145,7 @@ function PublicInventory({ inv, now, bind, tip, signedIn }) {
           <DailyCost c={c} bind={bind} />
         </div>
       )}
+      <Egress viewer={viewer} now={now} bind={bind} />
       <div className="grid grid-cols-1 gap-x-4 lg:grid-cols-2">
         {breakdown('Running instances by network', inv.byNetwork)}
         {breakdown('Running instances by region', inv.byRegion)}
@@ -165,6 +169,82 @@ function PublicInventory({ inv, now, bind, tip, signedIn }) {
         </Section>
       </div>
     </div>
+  );
+}
+
+// Data transfer out per network and region against its own baseline
+// (agent/aws-egress.js). Everybody sees the figures; an administrator also the
+// instances that send the most and the outside addresses taking it.
+const EGRESS_STATE = { normal: ['ok', 'normal'], above: ['warn', 'above baseline'], high: ['down', 'far above baseline'], learning: ['stopped', 'no baseline yet'] };
+const raised = (g) => g.state === 'above' || g.state === 'high';
+function Egress({ viewer, now, bind }) {
+  const { data } = useResource(`/api/aws/egress?as=${viewer}`, (t) => t === 'aws');
+  // No report yet (the agent makes the first one within minutes): no section.
+  if (!data?.groups) return null;
+  const groups = [...data.groups].sort((a, b) => Number(raised(b)) - Number(raised(a)) || b.last24hBytes - a.last24hBytes);
+  const candidates = (data.peers || []).filter((p) => p.candidate);
+  const end = Date.parse(data.windowEndsAt);
+  const dayEnds = (g, i) => (Number.isFinite(end) ? clock(end - (g.daily.length - 1 - i) * 86400_000).slice(5, 16) + 'Z' : '—');
+  return (
+    <Section title="Data transfer out" right={<span className="text-dim text-[11px]">
+      NetworkOut · 6 h against the 14-day median · <span className={data.stale ? 'lv-warn' : ''} title={clock(data.at)}>collected {ago(data.at, now)} ago</span>
+      {data.incomplete > 0 && <span className="lv-warn"> · {data.incomplete} region(s) not read</span>}</span>}>
+      <div className="panel overflow-x-auto max-h-[420px]">
+        <table className="grid w-full text-[12px]">
+          <thead><tr><th>Network</th><th>Region</th><th className="num">Instances</th><th className="num">Baseline / day</th><th className="num">Last 24 h</th><th className="num">Last 6 h</th><th className="num">Expected</th><th className="num">Ratio</th><th>15 days</th><th>State</th></tr></thead>
+          <tbody>
+            {groups.map((g) => {
+              const [level, label] = EGRESS_STATE[g.state] || EGRESS_STATE.learning;
+              return (
+                <Fragment key={`${g.region}/${g.group}`}>
+                  <tr>
+                    <td className="mono">{g.group}</td>
+                    <td className="mono text-dim">{g.region}</td>
+                    <td className="num">{g.instances}</td>
+                    <td className="num">{bytes(g.baselinePerDayBytes)}</td>
+                    <td className="num">{bytes(g.last24hBytes)}</td>
+                    <td className={`num ${raised(g) ? `lv-${level}` : ''}`}>{bytes(g.recent6hBytes)}</td>
+                    <td className="num text-dim">{bytes(g.expected6hBytes)}</td>
+                    <td className={`num ${raised(g) ? `lv-${level}` : ''}`}>{g.ratio != null ? g.ratio.toFixed(1) : '—'}</td>
+                    <td><MiniColumns values={g.daily} reference={g.baselinePerDayBytes} bind={bind} color={SERIES[0]} label={`${g.group} ${g.region}: bytes sent per day, 15 days`}
+                      tip={(v, i) => (<><div className="text-dim mb-0.5">24 h to {dayEnds(g, i)}</div><TipRow value={bytes(v)} label="sent" />{g.baselinePerDayBytes != null && <TipRow value={bytes(g.baselinePerDayBytes)} label="baseline (dashed)" />}</>)} /></td>
+                    <td><span className={`inline-flex items-center gap-1.5 lv-${level}`}><span className={`dot bg-lv-${level}`} />{label}</span>{g.since && <span className="text-dim ml-2" title={clock(g.since)}>for {ago(g.since, now)}</span>}</td>
+                  </tr>
+                  {raised(g) && g.top?.length > 0 && (
+                    <tr className="detail"><td colSpan={10}>
+                      <div className="flex flex-wrap gap-x-5 gap-y-1 text-[11.5px]">
+                        <span className="text-dim">Above their own median, last 6 h:</span>
+                        {g.top.map((i) => <span key={i.id} className="mono" title={i.id}>{i.name || i.id} <span className="text-fg">{bytes(i.recent6hBytes)}</span> <span className="text-faint">/ {bytes(i.expected6hBytes)}</span></span>)}
+                      </div>
+                    </td></tr>
+                  )}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+        {!groups.length && <div className="p-4 text-dim text-center">No group was read.</div>}
+      </div>
+      {candidates.length > 0 && (
+        <div className="panel overflow-x-auto max-h-[300px] mt-2">
+          <table className="grid w-full text-[12px]">
+            <thead><tr><th>Outside address on several nodes at once</th><th>Network</th><th>Client</th><th className="num">Nodes</th><th className="num">Sent on open connections</th><th className="num">As blocks</th><th className="num">Rate</th><th>Seen</th></tr></thead>
+            <tbody>{candidates.map((p) => (
+              <tr key={`${p.network}/${p.address}`}>
+                <td className="mono">{p.address}{p.inbound ? <span className="tag ml-1">inbound</span> : null}</td>
+                <td className="mono text-dim">{p.network}</td>
+                <td className="mono">{p.client}</td>
+                <td className="num">{p.hosts}</td>
+                <td className="num">{bytes(p.sentBytes)}</td>
+                <td className="num text-dim">{bytes(p.blockBytes)}</td>
+                <td className="num">{bytes(p.bytesPerSecond)}/s</td>
+                <td className="mono text-dim" title={clock(p.at)}>{ago(p.at, now)} ago</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        </div>
+      )}
+    </Section>
   );
 }
 

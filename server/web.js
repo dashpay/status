@@ -19,7 +19,7 @@ import { createHooks } from './hooks.js';
 import { createTriage } from './triage.js';
 import { loadControl, setDispatch, updatePolicy } from './remediation-control.js';
 import { clearActivity, loadActivity } from './remediation-activity.js';
-import { publicInventory } from './aws-public.js';
+import { egressView, publicInventory } from './aws-public.js';
 import { COMPONENTS, COMPONENT_REPOS, accessFor, adminFor, keepNewerDevnetVersions, memberOf, operatorFor, patchDevnetVersions, readJSON, readSettings, saveSettings, validateSettings, writeAtomic } from '../shared/settings.js';
 import { expectations } from '../shared/monitoring.js';
 import { evaluateNetwork, projectNetwork } from '../shared/evaluate.js';
@@ -378,7 +378,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     }, 250));
   }
   const onAwsFile = (file) => {
-    if (file !== 'inventory.json') return;
+    // The event says only that something changed: each viewer then asks for what it may see.
+    if (file !== 'inventory.json' && file !== 'egress.json') return;
     clearTimeout(debounce.get('aws'));
     debounce.set('aws', setTimeout(() => push('aws', { at: new Date(clock()).toISOString() }), 500));
   };
@@ -708,7 +709,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // triage worker; everyone else gets counts by network and area. Writes come
   // from a signed-in administrator or from the worker, which presents a token
   // of its own (TRIAGE_WORKERS_FILE) and is no account: it reaches these
-  // routes and nothing else. Only an administrator removes a known entry, so
+  // routes, reads the data transfer report in full (/api/aws/egress), and
+  // nothing else. Only an administrator removes a known entry, so
   // the worker can file a thing away and cannot quietly bring it back. The
   // administrator may be an admin API token: an entry the worker filed while it
   // could repair nothing keeps hiding its fault once repair is switched on, and
@@ -784,6 +786,20 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     // A token narrowed to some networks gets the anonymous projection, without costs.
     const browser = !!viewer && !req.bot;
     res.vary('Cookie').json(seesInfrastructure(viewer) ? inv : cached(`aws|${browser ? 'signed-in' : 'public'}|${inv.at}`, () => publicInventory(inv, { includeCosts: browser })));
+  });
+
+  // Data transfer out against its baseline. A route of its own, not a part of
+  // /api/aws: that one hands the whole inventory to any account with access,
+  // and here the line is drawn at administrators. Everybody gets the figures
+  // per group; the instances and the peers (third parties' addresses) are for
+  // an administrator, the incident reader and the triage worker, as the
+  // evidence of the issue is. A member who is no administrator gets the
+  // public answer.
+  app.get('/api/aws/egress', (req, res) => {
+    const report = readJSON(join(awsDir, 'egress.json'));
+    if (!report) return res.status(404).json({ error: 'No data transfer report yet; the agent makes one every 30 minutes' });
+    const full = isAdmin(req) || apiAuthorized(req.get('authorization'), readSecret(process.env.INCIDENT_API_TOKEN_FILE)) || !!triage.workerOf(req.get('authorization'));
+    res.set('Cache-Control', full ? 'private, no-store' : 'no-store').vary('Cookie').json(egressView(report, { full, now: clock() }));
   });
 
   // GitHub account lookup so admins can grant access by login.

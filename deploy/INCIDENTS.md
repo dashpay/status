@@ -75,9 +75,10 @@ Three kinds of case still wait for their own proof and can stay open: an
 | Reason | Rule |
 |---|---|
 | `network_removed` | The network is no longer configured. |
-| `target_removed` | The host, endpoint, disk, runner, reporter, volume, address, instance, alarm or checked website page has been absent for 10 minutes (`GONE_AFTER_MS`), judged only by complete, current inventories of its kind. The 10 minutes are measured between the inventories' own times, so it takes a later inventory to end a case; the same one read again counts once. The collector and discovery cases of a network generation that a reset replaced end the same way. An inventory with an error, a failed discovery, a stale report, or a host report that lists only the first six of more disks is not evidence of absence, and does not restart the clock. A replaced instance is a new identity: its predecessor's case closes this way, never because the successor is healthy. |
+| `target_removed` | The host, endpoint, disk, runner, reporter, volume, address, instance, alarm, data transfer group or checked website page has been absent for 10 minutes (`GONE_AFTER_MS`), judged only by complete, current inventories of its kind. The 10 minutes are measured between the inventories' own times, so it takes a later inventory to end a case; the same one read again counts once. The collector and discovery cases of a network generation that a reset replaced end the same way. An inventory with an error, a failed discovery, a stale report, or a host report that lists only the first six of more disks is not evidence of absence, and does not restart the clock. A replaced instance is a new identity: its predecessor's case closes this way, never because the successor is healthy. |
 | `expired` | `job_failed`: 24 hours after the failure with no later pass on record (the producer sees finished jobs for a day). `queue_wait`: not seen waiting for 24 hours while the queue was being observed. |
 | `ignored_job` | `job_failed` for a job listed in `remediation.ignoredCiJobs` (see the README). |
+| `no_baseline` | `aws_egress`: every instance of the group was replaced, so it has no baseline to be compared with ("Data transfer out" below). |
 | `superseded` | A release compatibility task whose release has a newer one in the same `major.minor` line. A release is superseded only by a newer release; a prerelease by any newer version. A superseded release is never opened as a task. |
 
 A maintenance hold does not keep a closed case open: an operation on a network
@@ -102,8 +103,9 @@ for it; an alarm that fails verification is filed as `aws_alarm` as before.
 The unprivileged `STATUS_MODE=incidents` sidecar is the **single writer** of
 `data/incidents/state.json`. The rest of `/data` is read-only to it; it has no
 cloud, SSH or Docker credentials and makes no network request. Every minute it
-evaluates network state, CI reporters, the GitHub queue, the AWS inventory
-and runtime-health results and the website page checks, and writes the file. Its container is healthy while
+evaluates network state, CI reporters, the GitHub queue, the AWS inventory,
+runtime-health results and data transfer report and the website page checks,
+and writes the file. Its container is healthy while
 the file is less than three minutes old.
 
 Deploy `compose.yml` together with `incident-compose.yml`. The deployment
@@ -226,6 +228,82 @@ read through an allowlist (`pageChecks` in `server/websites.js`), and a detail
 that does not have the form of its code is dropped. A console whose collector
 writes no page checks has no website issues at all, stale or otherwise.
 
+## Data transfer out
+
+Every 30 minutes the agent (`agent/aws-egress.js`) asks CloudWatch for
+`NetworkOut` of every instance, by the hour, for the last 15 days, in each
+region that has something running, and writes what each network sent against
+what it usually sends: `data/aws/egress.json`. The sidecar turns that into
+issues of the domain `aws`, with the region as scope and `egress:<group>` as
+target. The definitions are constants at the top of the collector:
+
+- **Group**: the instances of one region that belong to one network, as
+  discovery tells it: the tag `dashnet:network`, else `DashNetwork`, else a
+  name `dn-<network>-<role>-…`. Everything else is the group `other`.
+- **Hours and days**: only complete hours count, and an hour with no datapoint
+  is 0. Days are 24-hour blocks counted back from the last complete hour.
+- **Baseline per day**: the median of the 14 days before the last 24 hours,
+  counting only days that begin after the group's first datapoint. With fewer
+  than 7 such days the group is `learning`.
+- **Recent**: the last 6 complete hours, against a quarter of the baseline day.
+
+| Code | Severity | When |
+| --- | --- | --- |
+| `aws_egress` | warning | `above`: the last 6 hours are at least 1.5 times what was expected **and** at least 25 GB more. |
+| `aws_egress` | critical | `high`: at least 4 times **and** at least 100 GB more. |
+| `aws_collection_failed` | warning | A region did not answer (target `cloudwatch:GetMetricData`); or the report is older than two hours, dated ahead of the clock or cannot be read (scope `account`, target `egress`). |
+
+A group that is above stays so until it is under 1.25 times **or** under 15 GB
+more: a rise that hovers at the threshold is one case. The case ends, as a
+recovery, on a later report that says `normal` for the group. Two endings are
+closures: `target_removed`, when the group has been absent for ten minutes from
+reports in which every region answered and that were made from a whole instance
+listing; and `no_baseline`, when all of a group's instances were replaced and
+it is `learning` again, so that nothing would ever say the transfer came down.
+A region that did not answer has no group in the report at all: its cases
+neither end nor recover, and what the report before said of it is not repeated
+(only that it was above is remembered, for when it answers again).
+
+The evidence is the figures (baseline per day, last 24 hours, last 6 hours and
+what was expected, the ratio, since when), up to eight instances that are
+furthest above their own median of the same days, and **who is taking it**: the
+host probe lists, for each node, the peers on Dash Core's P2P port that are not
+masternodes and have been sent 256 MiB or more on their connection as it
+stands (at most five a node). The agent adds them up per network and address
+and marks one a `candidate` when monitoring measured that address taking bulk
+data from several of our nodes at once: on at least 3 hosts of the network,
+2 GB or more in all at 250 kB/s or more, an address of the public internet,
+and not one of ours (no instance's public or private address, no Elastic IP,
+no NAT gateway; with an inventory that is not whole there are no candidates).
+Only candidates are in the evidence. A candidate is a measurement, not a
+verdict.
+
+Peer addresses are third parties'. The collector takes them out of the probe
+result before it is kept (`takeBulkPeers`): they are never in
+`state/<network>.json`, so no view of a network can show them, and wait in a
+file of the agent's own (`<AGENT_PRIVATE_DIR>/peers/`). From the report they
+reach administrators, the incident reader and the triage worker only
+(`GET /api/aws/egress`, the evidence of the issue). A peer's client name is
+text it chose itself: the probe reduces it to `name:version` (letters, digits
+and `._-`, at most 24 and 16 characters) or `other`, and every reader checks
+that form again (`shared/egress.js`).
+
+A console whose agent has made no report has no faults of this kind, stale or
+otherwise, and none of its cases ends. An agent whose role may not read the
+metric (`cloudwatch:GetMetricData` in the status IAM policy) writes a report
+with one error for each region: warnings, in the incident of the other AWS
+collection faults.
+
+Not noticed: a group younger than 7 days; a rise slow enough, or one that has
+lasted more than a week, since it is the baseline by then; a rise under 25 GB
+in six hours. `NetworkOut` counts traffic inside AWS as well as to the
+internet, so the figures move with the bill and are not the bill. An instance
+that no longer exists is not in the past either: after a host is replaced its
+group's baseline is short of what the old one sent. Peers are known only for
+networks the console probes (not mainnet), only for Dash Core's P2P port, and
+only as they are when a report is made: a taker that reconnects often stays
+under 256 MiB a connection and is not listed.
+
 ## Upstream release compatibility tasks
 
 A network is built from three components: Dash Core, Platform and Tenderdash. A
@@ -280,7 +358,7 @@ Not covered: images with no GitHub release (nightlies, forks, patched tags).
 | --- | --- | --- |
 | Networks | Fresh collector/discovery, per-host evaluated faults, endpoints, Core/Platform/DAPI/service checks | Existing inventory scope; mainnet remains a limited observer, not fleet ownership. No production payment/transaction sent as a synthetic check. |
 | CI | Every registered reporter including never-seen hosts, measured freshness, disk/memory, unavailable runners, failed jobs and stale/long queue | Only registered reporters/known repositories; failed tests are not necessarily infrastructure faults. No human-idleness inference from runner-idle alone. |
-| AWS | Inventory freshness/errors, EC2 system/instance checks and scheduled events, existing CloudWatch alarms, review-only unattached resources | Existing alarms only, not automatic alarm provisioning. No target-group health, AWS Health API, S3/application SLO checks or cost-anomaly/budget detector yet. Empty alarm sets are not proof of service health. |
+| AWS | Inventory freshness/errors, EC2 system/instance checks and scheduled events, existing CloudWatch alarms, review-only unattached resources, data transfer out of each network against its own baseline with the outside peers taking it | Existing alarms only, not automatic alarm provisioning. No target-group health, AWS Health API, S3/application SLO checks or cost-anomaly/budget detector yet: data transfer is measured in bytes sent by instances, not in dollars, and not for load balancers, NAT gateways, CloudFront or S3. Empty alarm sets are not proof of service health. |
 | Websites | Ten pages of dash.org every five minutes from the status host: reachable, at their own address, with their title and text, no defacement marker, download links where they should be, no sudden change of most of the text | One vantage point, HTML only: no scripts run, no images or styles are fetched, and what a visitor's browser renders is not looked at. dash.dev is timed on the Websites page and not checked. Not noticed: a change that keeps a page's title, phrases and most of its words; a page that is wrong on every other reading; a download behind a link with no file extension. |
 | Pipeline | Freshness of the sidecar's state: `stale` in every answer, HTTP 503 from `GET /api/issues`, the container health check. Triage moves nothing on a stale state. | Nothing outside the status host notices that the host, or the sidecar, has stopped. |
 

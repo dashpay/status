@@ -14,7 +14,7 @@ export async function cycle({ dataDir, ci, now = Date.now() }) {
   const settings = loadSettings(join(dataDir, 'settings.json'));
   const states = Object.fromEntries(settings.networks.map((n) => [n.name, readJSON(join(dataDir, 'state', `${n.name}.json`))]));
   const aws = readJSON(join(dataDir, 'aws', 'inventory.json'));
-  if (aws) aws.health = readJSON(join(dataDir, 'aws', 'health.json'));
+  if (aws) Object.assign(aws, { health: readJSON(join(dataDir, 'aws', 'health.json')), egress: readJSON(join(dataDir, 'aws', 'egress.json')) });
   const operations = operationRecords(dataDir);
   const maintenance = operationMaintenance(dataDir, settings, now, operations);
   const previous = loadIncidentState(dataDir);

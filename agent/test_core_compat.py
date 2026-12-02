@@ -184,6 +184,9 @@ class CoreCompat(unittest.TestCase):
                 self.assertIsInstance(out.get('ibd'), bool)
                 self.assertIsInstance(out.get('synced'), bool, 'mnsync status')
                 self.assertIsInstance(out.get('peerDiversity'), dict)
+                self.assertIsInstance(out.get('bulkPeers'), list, 'getpeerinfo')
+                for key in ['bytesSent', 'bytesReceived', 'uptime']:
+                    self.assertIsInstance((out.get('netTotals') or {}).get(key), int, 'getnettotals and uptime: %s' % key)
                 if role == 'seed':
                     self.assertIsInstance(out.get('quorums'), dict)
                 if role in ('validator', 'masternode'):

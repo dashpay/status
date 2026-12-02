@@ -12,6 +12,7 @@ import { createCollector } from './collector.js';
 import { createOps, manifestFor } from './ops.js';
 import { createAwsInventory } from './aws.js';
 import { createAwsHealth } from './aws-health.js';
+import { createAwsEgress } from './aws-egress.js';
 import { createConfigWriter } from './devnet-config.js';
 
 const DATA = process.env.STATUS_DATA_DIR || '/var/lib/dash-status';
@@ -26,9 +27,11 @@ const key = loadOrCreateKey(PRIVATE);
 const pool = createPool({ key, stateDir: PRIVATE, region: settings.aws.region, accountId: settings.aws.accountId, log });
 let discover = createDiscovery({ region: settings.aws.region, tagKey: settings.aws.tagKey });
 let awsKey = JSON.stringify([settings.aws.region, settings.aws.tagKey]);
-const collector = createCollector({ pool, stateDir: dirs.state, log });
+// Peer addresses the probe reports stay in the agent's own directory.
+const collector = createCollector({ pool, stateDir: dirs.state, peersDir: join(PRIVATE, 'peers'), log });
 const aws = createAwsInventory({ dataDir: DATA, home: settings.aws.region, log });
 const awsHealth = createAwsHealth({ dataDir: DATA, log });
+const awsEgress = createAwsEgress({ dataDir: DATA, peersDir: join(PRIVATE, 'peers'), tags: () => settings.networks.map((n) => n.tag), log });
 // Connection facts for console devnets (members' Connect tab), from the workdirs.
 const devnetConfigs = createConfigWriter({ privateDir: PRIVATE, dataDir: DATA, registry: () => readJSON(join(DATA, 'devnets.json'), {}), log });
 const wake = new Set();
@@ -121,6 +124,8 @@ async function loop() {
 
 async function main() {
   setInterval(() => awsHealth.tick().catch((e) => log('aws health collection failed:', e.name)), 30_000).unref();
+  // Asked every minute; it collects every half hour, and waits for an inventory.
+  setInterval(() => awsEgress.tick().catch((e) => log('aws egress collection failed:', e.name)), 60_000).unref();
   log(`agent starting; key ${key.pub.split(' ').slice(0, 2).join(' ').slice(0, 40)}…`);
   setInterval(() => {
     try { ops.tick(); } catch (e) { log('ops:', e.message); }

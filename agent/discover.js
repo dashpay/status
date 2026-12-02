@@ -30,6 +30,17 @@ export function classify(tagValue, nameTag) {
   return { role: 'other', name: m[1].replace(/[^a-z0-9-]/gi, '-').toLowerCase().slice(0, 63), variant: m[1] };
 }
 
+// The network in a `dn-<network>-<role>-<n>` name, for an instance of a network
+// that is not configured (classify needs to be told the tag): the text before
+// the first known role. Network names hold hyphens themselves, so the role is
+// what ends them.
+export function networkOfName(nameTag) {
+  const m = /^d[nh]-(.+)$/.exec(nameTag || '');
+  if (!m) return null;
+  for (let i = m[1].indexOf('-'); i > 0; i = m[1].indexOf('-', i + 1)) if (ROLES.some(([re]) => re.test(m[1].slice(i + 1)))) return m[1].slice(0, i);
+  return null;
+}
+
 export function createDiscovery({ region, tagKey }, client = new EC2Client({ region })) {
   async function describe(filters) {
     const out = [];

@@ -23,6 +23,7 @@
         "ce:GetCostForecast",
         "ec2:DescribeInstanceStatus",
         "cloudwatch:DescribeAlarms",
+        "cloudwatch:GetMetricData",
         "application-autoscaling:DescribeScalingPolicies"
       ],
       "Resource": "*"

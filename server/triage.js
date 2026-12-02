@@ -161,6 +161,9 @@ export function groupOf(issue) {
   const family = issue.domain === 'aws' && code === 'aws_alarm' ? alarmFamily(target) : null;
   if (family) return { key: ['aws', 'alarms', scope, family], title: `${family.replaceAll('*', '#')} (${scope})`, kind: 'AWS', exact, separate: true,
     wide: familyPattern(family) ? { domain: 'aws', scope, target: familyPattern(family), code, severity } : null };
+  // Data transfer out: one incident per network and region. Nothing follows
+  // from it that could be filed along with it, so it cannot be widened.
+  if (issue.domain === 'aws' && code === 'aws_egress') return { key: ['aws', 'egress', scope, target], title: `Data transfer out: ${target.replace(/^egress:/, '')} (${scope})`, kind: 'AWS', exact, wide: null };
   if (issue.domain === 'aws') return { key: ['aws', scope, target], title: `${target} (${scope})`, kind: 'AWS', exact, wide: null };
   if (issue.domain === 'maintenance') return { key: ['maintenance', code, target], title: `${TITLES[code] || 'Release task'}${str(e.tag) ? ` · ${str(e.tag).slice(0, 100)}` : ''}`, kind: 'Release task', exact, wide: null };
   // One incident for a website, whichever of its pages are wrong: a site that

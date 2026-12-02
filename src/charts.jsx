@@ -1,5 +1,6 @@
 // Small chart kit for the infrastructure pages: one hover tooltip, a 48-hour
-// utilisation strip, stacked daily columns and labelled horizontal bars.
+// utilisation strip, stacked daily columns, a row's own small columns against a
+// reference line, and labelled horizontal bars.
 // Colours are validated for the dark surface (dataviz validator): a one-hue
 // blue ramp for magnitude and fixed categorical slots for series.
 import { SEQ } from './viz.js';
@@ -109,6 +110,24 @@ export function Columns({ rows, series, xLabel, bind, height = 150, format = (v)
           {rows.map((r, i) => <div key={i} className="flex-1 text-center text-[10.5px] text-faint mono whitespace-nowrap overflow-visible">{(rows.length - 1 - i) % step ? '' : xLabel(r)}</div>)}
         </div>
       </div>
+    </div>
+  );
+}
+
+// A table row's own small columns with one reference line across them (the
+// row's baseline). One hue, 2px gaps, rounded caps; the scale is the row's own.
+export function MiniColumns({ values, reference, bind, tip, label, color, height = 26 }) {
+  const max = Math.max(1, reference || 0, ...values);
+  return (
+    <div className="relative w-[140px]" style={{ height }} role="img" aria-label={label}>
+      <div className="absolute inset-0 flex items-end gap-[2px]">
+        {values.map((v, i) => (
+          <div key={i} tabIndex={0} className="flex-1 h-full flex items-end outline-none group" {...bind(() => tip(v, i))}>
+            <div className="w-full rounded-t-[2px] group-hover:brightness-125" style={{ height: v > 0 ? `max(2px, ${(v / max) * 100}%)` : 0, background: color }} />
+          </div>
+        ))}
+      </div>
+      {reference != null && <div className="absolute left-0 right-0 border-t border-dashed border-dim pointer-events-none" style={{ bottom: `${(reference / max) * 100}%` }} />}
     </div>
   );
 }

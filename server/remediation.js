@@ -34,6 +34,7 @@ const ENDED = { network_removed: 'The network no longer exists', target_removed:
   expired: 'Closed by age; no recovery was observed', ignored_job: 'This job is a policy check; its failure is not a CI fault',
   superseded: 'Superseded by a newer release in the same line',
   accepted_change: 'The page changed most of its text at once and stayed that way for a day; it is taken as it is now',
+  no_baseline: 'The instances of this group were replaced and it has no baseline yet; nothing says the transfer came down',
   cannot_be_checked: 'The page can no longer be checked from the status host (Cloudflare challenges it); nothing says it recovered' };
 // Recovered and closed cases stay listed this long, newest first, up to a limit:
 // the list is for reading, and the first cycle of a new rule can end thousands.
@@ -72,6 +73,11 @@ export function describe(issue) {
     case 'idle_address': return { detail: 'not associated with an instance or interface' };
     case 'aws_instance_impaired': return { detail: join([text(e.instanceStatus, 20) && `instance check ${text(e.instanceStatus, 20)}`, text(e.systemStatus, 20) && `system check ${text(e.systemStatus, 20)}`]) };
     case 'aws_alarm': return { detail: join([text(e.state, 30) && `state ${text(e.state, 30)}`]) };
+    // Numbers of the report, and how many outside addresses were measured taking it. No text of anybody's.
+    case 'aws_egress': return { detail: join([typeof e.ratio === 'number' && Number.isFinite(e.ratio) ? `${e.ratio.toFixed(1)} times its baseline` : null,
+      gib(e.recent6hBytes) && `${gib(e.recent6hBytes)} in 6 h${gib(e.expected6hBytes) ? `, ${gib(e.expected6hBytes)} expected` : ''}`,
+      gib(e.baselinePerDayBytes) && `baseline ${gib(e.baselinePerDayBytes)} a day`, iso(e.since) ? `since ${iso(e.since).replace('T', ' ').slice(0, 16)}Z` : null,
+      Array.isArray(e.peers) && e.peers.length ? `${e.peers.length} outside ${e.peers.length === 1 ? 'address' : 'addresses'} on several nodes at once` : null]) };
     case 'aws_scheduled_event': return { detail: join((Array.isArray(e.events) ? e.events : []).slice(0, 5).map((v) => text(v?.code, 60))) };
     default: return {};
   }
