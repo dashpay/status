@@ -661,11 +661,12 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
     refresh(); changed();
     return entry;
   }
-  function remove(id, by) {
+  // `token` is the id of the API token the account acted through, when it did.
+  function remove(id, by, token) {
     const entries = loadKnown();
     if (!entries.some((e) => e.id === id)) throw Object.assign(new Error('No known entry has this id'), { status: 404 });
     saveKnown(entries.filter((e) => e.id !== id));
-    log({ event: 'triage-known-removed', entry: id, by: str(by).slice(0, 39), at: iso(clock()) });
+    log({ event: 'triage-known-removed', entry: id, by: str(by).slice(0, 39), ...(token ? { token: str(token).slice(0, 16) } : {}), at: iso(clock()) });
     refresh(); changed();
   }
 

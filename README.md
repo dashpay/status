@@ -398,6 +398,10 @@ api -X POST https://status.testnet.networks.dash.org/api/ops/$id/confirm -d "{\"
   devnet keys; those answer `403` and need a signed-in account.
 - One exception in the settings: an `admin` token may change **the versions a new
   devnet starts with**, because it already picks each of them per devnet.
+- One exception in remediation: an `admin` token may **remove a known entry**
+  (`DELETE /api/remediation/known/<id>`), which puts the faults it covered back
+  in front of triage. It files and changes none, and the switch and the policy
+  stay with the signed-in account.
   `PATCH /api/settings/devnet-versions` takes only the keys to change, under
   `images` (`core`, `drive`, `tenderdash`, `dapi`, `gateway`, `helper`, `acme`)
   and `services` (`quorumServer`, `insightImage`, `explorerVersion`); anything
