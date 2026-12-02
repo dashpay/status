@@ -229,13 +229,18 @@ try {
       const saved = JSON.parse(readFileSync(blockFile, 'utf8'));
       assert.deepEqual([saved.seq, saved.blocks.map((b) => [b.address, b.by.login, b.incident, Math.round((Date.parse(b.expiresAt) - Date.parse(b.addedAt)) / 86400_000)])], [1, [['203.0.113.7', 'fixture-operator', null, 7]]]);
       await peerRow.getByText('blocked', { exact: true }).waitFor();
-      // What the agent writes after its pass: denied in both directions on both network ACLs, and one rule in the range that is somebody else's.
-      const aclState = (id, more = {}) => ({ id: `acl-0000000${id}`, vpcId: `vpc-0000000${id}`, inbound: ['203.0.113.7'], outbound: ['203.0.113.7'], foreign: [], errors: [], ...more });
-      writeFileSync(join(dataDir, 'aws', 'blocklist-state.json'), JSON.stringify({ at: new Date().toISOString(), seq: 1, errors: [], refused: [], regions: [{ region: 'us-west-2', errors: [], acls: [aclState(1), aclState(2, { foreign: [{ number: 5, direction: 'inbound' }] })] }] }));
+      // What the agent writes after its pass: denied in both directions on both tagged network ACLs; one rule in the range that is somebody
+      // else's; a deny somebody made by hand for an address the list never held; and a region it could not read this time.
+      const aclState = (id, more = {}) => ({ id: `acl-0000000${id}`, vpcId: `vpc-0000000${id}`, inbound: ['203.0.113.7'], outbound: ['203.0.113.7'], foreign: [], unowned: [], errors: [], ...more });
+      const handMade = [{ number: 10, direction: 'inbound', address: '198.18.0.9' }, { number: 10, direction: 'outbound', address: '198.18.0.9' }];
+      writeFileSync(join(dataDir, 'aws', 'blocklist-state.json'), JSON.stringify({ at: new Date().toISOString(), seq: 1, errors: [], refused: [], regions: [
+        { region: 'us-west-2', read: true, errors: [], acls: [aclState(1), aclState(2, { foreign: [{ number: 5, direction: 'inbound' }], unowned: handMade })] }, { region: 'eu-west-1', read: false, errors: ['RequestExpired'], acls: [] }] }));
       await blockRow.getByText('in place on 2 of 2 network ACLs').waitFor();
     }
     const blockedText = await page.locator('[data-blocked]').innerText();
-    for (const shown of ['203.0.113.7', 'fixture-operator', 'pulls blocks from each', 'in place on 2 of 2 network ACLs', '1 other entry in rules 1 to 40 left alone']) assert.ok(blockedText.includes(shown), `blocked addresses, for an administrator: ${shown}`);
+    for (const shown of ['203.0.113.7', 'fixture-operator', 'pulls blocks from each', 'in place on 2 of 2 network ACLs', '1 other entry in rules 1 to 40 left alone', 'eu-west-1: RequestExpired', 'not read on the last pass, shown as last seen: eu-west-1',
+      'In place, not on the list', '198.18.0.9 on acl-00000002 in us-west-2 (rule 10 inbound, rule 10 outbound)']) assert.ok(blockedText.includes(shown), `blocked addresses, for an administrator: ${shown}`);
+    assert.equal(await page.locator('[data-block]').count(), 1, 'what is in place and not on the list is no block of the list, and has no Unblock');
     assert.ok(await blockRow.getByRole('button', { name: 'Unblock' }).isVisible());
     await page.screenshot({ path: `artifacts/aws-${label}.png`, fullPage: true });
     // Webhooks: deliveries arrive; three listeners have asked (two still hold their request, the one whose hook woke
@@ -280,7 +285,7 @@ try {
   assert.ok(awsText.includes('devnet-moutai') && awsText.includes('no baseline yet') && !awsText.includes('203.0.113.') && !awsText.includes('hp-masternode-13') && !awsText.includes('opentxs'), 'public data transfer has figures only');
   // Of the block list a visitor is told how many, and nothing more: no address, no reason, nobody's name.
   assert.equal(await anon.locator('[data-blocked-count]').innerText(), '1 address blocked at the network ACLs');
-  assert.ok(!awsText.includes('pulls blocks') && !awsText.includes('fixture-operator') && !awsText.includes('Unblock') && !awsText.includes('Block…') && !awsText.includes('acl-'), 'public block list is a count');
+  assert.ok(!awsText.includes('pulls blocks') && !awsText.includes('fixture-operator') && !awsText.includes('Unblock') && !awsText.includes('Block…') && !awsText.includes('acl-') && !awsText.includes('198.18.0.9') && !awsText.includes('not on the list'), 'public block list is a count');
   assert.deepEqual(await (await fetch(`${origin}/api/aws/blocks`)).json(), { public: true, count: 1 });
   await anon.screenshot({ path: 'artifacts/aws-public.png', fullPage: true });
   // The administrator unblocks: asked once, then the address is off the list, and the visitor's count line is gone.
@@ -288,8 +293,11 @@ try {
   page.once('dialog', (dialog) => { assert.match(dialog.message(), /Unblock 203\.0\.113\.7\?/); dialog.accept(); });
   await page.locator('[data-block="203.0.113.7"]').getByRole('button', { name: 'Unblock' }).click();
   await page.locator('[data-block="203.0.113.7"]').waitFor({ state: 'detached' });
-  assert.deepEqual(JSON.parse(readFileSync(join(dataDir, 'aws', 'blocklist.json'), 'utf8')).blocks, []);
-  assert.ok((await page.locator('[data-blocked]').innerText()).includes('unblocked and still denied: 203.0.113.7'), 'until the agent has removed it, the page says the deny is still there');
+  const unblocked = JSON.parse(readFileSync(join(dataDir, 'aws', 'blocklist.json'), 'utf8'));
+  assert.deepEqual([unblocked.blocks, unblocked.lifted.map((l) => [l.address, l.by.login])], [[], [['203.0.113.7', 'fixture-operator']]], 'off the list, and on record as let go: that is what lets the agent remove its deny');
+  const afterText = await page.locator('[data-blocked]').innerText();
+  assert.ok(afterText.includes('unblocked and still denied: 203.0.113.7'), 'until the agent has removed it, the page says the deny is still there');
+  assert.ok(afterText.includes('198.18.0.9 on acl-00000002'), 'and what was made by hand is as it was');
   assert.deepEqual(await (await fetch(`${origin}/api/aws/blocks`)).json(), { public: true, count: 0 });
   await anon.goto(origin + '/webhooks');
   await anon.getByText('Public view: counts only').waitFor();

@@ -79,7 +79,7 @@ Three kinds of case still wait for their own proof and can stay open: an
 | `expired` | `job_failed`: 24 hours after the failure with no later pass on record (the producer sees finished jobs for a day). `queue_wait`: not seen waiting for 24 hours while the queue was being observed. |
 | `ignored_job` | `job_failed` for a job listed in `remediation.ignoredCiJobs` (see the README). |
 | `no_baseline` | `aws_egress`: every instance of the group was replaced, so it has no baseline to be compared with ("Data transfer out" below). |
-| `no_blocks` | `aws_collection_failed` for the block list: no address is blocked any more and no deny was left in place, so there is nothing left to apply ("The block list" below). |
+| `no_blocks` | `aws_collection_failed` for the block list: no address is blocked any more, and a pass that read every region left no deny on record, so there is nothing left to apply ("The block list" below). |
 | `superseded` | A release compatibility task whose release has a newer one in the same `major.minor` line. A release is superseded only by a newer release; a prerelease by any newer version. A superseded release is never opened as a task. |
 
 A maintenance hold does not keep a closed case open: an operation on a network
@@ -357,38 +357,106 @@ A taker on fewer than three of our nodes is listed and is no candidate.
 
 ### The block list
 
-A **block** is one outside IPv4 address that the console denies at the network
+A **block** is one outside IPv4 address that the console denies at network
 ACLs: one entry, `deny`, all protocols, `<address>/32`, inbound and outbound (a
 network ACL is stateless, so both directions are denied), on **every network
-ACL of every region the account runs instances in**. The list is
-`data/aws/blocklist.json`, written by the web process alone
+ACL that somebody tagged for it**, in the regions the account runs instances
+in. The list is `data/aws/blocklist.json`, written by the web process alone
 (`server/blocklist.js`); each block records the address, since when, by whom,
-why, for which incident, and until when. The agent applies it
-(`agent/aws-blocklist.js`): asked every minute, it makes a pass every ten
-minutes, and at once when the list changed. **Without a list file it makes no
-call at all**: a console that never blocked anything never reads or touches an
-ACL. (Once the file exists, an emptied list is still a list: the agent goes on
-reading the ACLs every ten minutes, to remove what has run out.)
+why, for which incident, and until when, and the list keeps what it let go
+(`lifted`, below). The agent applies it (`agent/aws-blocklist.js`): asked every
+minute, it makes a pass every ten minutes, and at once when the list changed.
+**Without a list file it makes no call at all**: a console that never blocked
+anything never reads or touches an ACL. (Once the file exists, an emptied list
+is still a list: the agent goes on reading the tagged ACLs every ten minutes,
+to remove what has run out.)
 
-**The managed range** is rule numbers 1 to 40, in each direction. Nothing
-outside it is ever created, changed or deleted. Inside it:
+**Which ACLs: a tag, and IAM holds the console to it.** The list is applied to
+the network ACLs that carry the tag `DashStatusBlocklist` = `managed`, and to
+no other. The agent asks AWS for those alone (the filter
+`tag:DashStatusBlocklist`), checks the tag again on what comes back, and never
+looks further at any other ACL. Which ACLs are tagged is the operator's choice,
+and it is how mainnet's VPCs are kept out: **a measurement on one network must
+never change another network's ACLs unless somebody tagged them.** The IAM
+policy (`deploy/iam/status-blocklist.json`) says the same where the console
+cannot unsay it: `ec2:DescribeNetworkAcls` on `*` (it has no resource-level
+form), and `ec2:CreateNetworkAclEntry` and `ec2:DeleteNetworkAclEntry` on
+`arn:aws:ec2:*:*:network-acl/*` only under the condition
+`aws:ResourceTag/DashStatusBlocklist` = `managed`. To put a VPC in:
 
-- an entry that is such a deny for an address on the list is adopted as it is,
-  whatever its number, and never duplicated (a rule somebody made by hand at
-  number 10 simply becomes the console's);
-- an entry that is such a deny for an address **not** on the list is deleted:
-  that is how an unblock, an expiry, and a rule left over from before reach the
-  ACLs. So a deny of this exact kind that a person adds by hand in rules 1 to
-  40 is removed on the next pass unless the address is on the list;
-- anything else in the range (an allow, another protocol, a wider CIDR, IPv6)
-  is somebody else's: left alone, and reported by number and direction;
-- a missing entry is created at the lowest free number of the range.
+```sh
+aws ec2 create-tags --region us-west-2 --resources acl-0123456789abcdef0 --tags Key=DashStatusBlocklist,Value=managed
+```
 
-A failure on one entry or one ACL is recorded and does not stop the others. What
-the agent found is in `data/aws/blocklist-state.json`: when, for which `seq` of
-the list, and for each region and ACL its id, its VPC, the addresses in place
-in each direction, foreign entries (number and direction only) and errors
-(names only).
+To take one out, remove the tag: the denies in that ACL stay as they are, the
+console can no longer see or change them, and they are deleted by hand. With
+an address on the list and no tagged ACL in any region it looked at, a pass
+does nothing and says so (`NoTaggedNetworkAcl`, "no network ACL is tagged for
+the block list"): a fault for the account, until an ACL is tagged or the list
+is empty. (A pass that could not read a region, or had no region to look at,
+does not say it.)
+
+**It removes only what it has a record of.** The console works in rule numbers
+1 to 40 of each direction. Nothing outside them is ever created, changed or
+deleted. Inside them, for an entry that is a deny of every protocol for one
+IPv4 address:
+
+- the address is **on the list**: adopted as it is, whatever its number, and
+  never duplicated;
+- the address is one **the list let go**: deleted. The list let an address go
+  when somebody unblocked it, when its block ran out, or when the guard rails
+  refuse it now. The record is in the list itself: `lifted` is
+  `[{ address, at, by }]`, written when an administrator unblocks (`by` is the
+  account) and when a write drops a block that has run out (`by` is
+  `{ "expiry": true }`); a block that has run out and is still in `blocks`
+  counts as let go too. `lifted` is kept for 90 days, the newest 200, and an
+  address that is blocked again leaves it;
+- the address is one **the list has no record of**: `unowned`. It is left
+  where it is, reported in the state (number, direction, address), and shown to
+  administrators on the AWS page as "in place, not on the list". **It is never
+  deleted.** That is a rule somebody made by hand, or one whose record is gone
+  (a list file restored from a backup, a lift older than 90 days that could
+  not be applied). To make it the console's to remove, block the address (the
+  rule is adopted) and unblock it.
+
+Anything else in those rule numbers (an allow, another protocol, a wider CIDR,
+IPv6) is `foreign`: left alone, reported by number and direction. A missing
+entry is created at the lowest free number.
+
+What that means for a deny of one address that a person made by hand at rule
+10, inbound and outbound:
+
+| The list | The rule made by hand |
+|---|---|
+| there is no list file | untouched: no call is made at all |
+| is there and empty | untouched; reported as `unowned` |
+| holds that address | adopted as the block; nothing is added beside it |
+| holds another address | untouched and `unowned`; the other address gets its own rule |
+| held that address, and the block ran out | deleted |
+| held that address, and it was unblocked | deleted |
+
+**"In place" means in effect.** The first rule that matches decides, so a deny
+that sits behind a lower-numbered entry of the same direction that allows a
+range the address is in does nothing. Such a deny is kept (it takes effect the
+moment the allow goes) and is **not** counted as in place: the ACL reports
+`ShadowedByLowerRule`, which is a fault for its region. A block is in place on
+an ACL only when it is in effect inbound and outbound. (Any allow whose IPv4
+range holds the address counts, whatever its protocol and ports: the console
+does not work out which traffic still gets through.)
+
+**A region that could not be read keeps its record.** When the ACLs of a region
+cannot be listed, the state carries that region's ACLs as the pass before left
+them, marked `read: false`: a deny that was in place there is in place until a
+pass has seen otherwise, also after the address was unblocked. A region is
+looked at while instances run in it, and for as long as the last pass could not
+read it or left a deny on record there.
+
+A failure on one entry or one ACL is recorded and does not stop the others.
+What the agent found is in `data/aws/blocklist-state.json`: when, for which
+`seq` of the list, account-level errors, and for each region whether it was
+read, and for each tagged ACL its id, its VPC, the addresses in effect in each
+direction, `foreign` entries (number and direction only), `unowned` denies
+(number, direction, address) and errors (names only).
 
 **Guard rails** (`blockRefusal` in `shared/blocklist.js`, one function for
 every path that writes, and asked again by the agent when it applies the
@@ -397,58 +465,120 @@ address (no CIDR; **IPv6 cannot be blocked in this version**); when it is not
 an address of the public internet; when it is one of ours (an instance's public
 or private address, an Elastic IP, a NAT gateway); when the inventory cannot
 say which addresses are ours right now (a listing missing, or older than 30
-minutes): then **every** block is refused, and the agent changes nothing; when
-it is inside `aws.neverBlock` of the settings; when it is blocked already; and
+minutes): then **every** block is refused; when it is inside `aws.neverBlock`
+of the settings, or that list cannot be read; when it is blocked already; and
 when 12 addresses are blocked (`MAX_BLOCKS`: an ACL holds 20 rules a direction,
 its default rules included). These are the rules that make a peer a
 `candidate` or not, so what monitoring offers can be blocked, and what cannot
 be blocked is never offered. An address that becomes ours, or is put on the
 never-block list, after it was blocked is lifted from the ACLs on the next pass
-and reported (`AddressRefused`).
+and reported (`AddressRefused`). The cap holds when the list is applied as
+well: whatever the file holds, the agent applies the 12 oldest blocks in force
+and reports the rest (`TooManyBlocks`).
+
+**Lifting does not need the inventory; putting a deny in place does.** With an
+inventory that is missing, incomplete or old, or a never-block list that cannot
+be read, a pass creates nothing and still removes what the list let go
+(unblocked, run out), and what is on the list and already denied stays. With
+blocks in force it says which of the two is in the way (`InventoryIncomplete`,
+`NeverBlockUnreadable`): a fault for the account. So one listing that fails in
+one region never keeps an unblocked address denied.
+
+**A never-block list that cannot be read is not an empty one.** When an entry
+of `aws.neverBlock` in `settings.json` is no address or CIDR, the rest of the
+settings stands and the list is taken as unreadable by the agent and the web
+process alike: no peer is a candidate, nothing is blocked by anybody, lifting
+goes on, and no change to the settings is saved (the Settings page, access,
+devnet versions) until the entry is corrected in the file. The same holds for
+the agent when `settings.json` cannot
+be read at all (the built-in defaults have no list, and that is not "nothing is
+ours").
 
 **Expiry.** A block lasts 30 days unless an administrator says otherwise (1 to
 365 days, or kept until removed). One that has run out is not in force from
-that moment: the agent removes it on its next pass, and the list drops it with
-its next write.
+that moment: the agent removes it on its next pass, and the list moves it to
+`lifted` with its next write.
 
 **Who may block.** An administrator (a signed-in session, or an admin API
-token) blocks and unblocks any address the guard rails allow, with a reason.
-**The triage worker blocks only what monitoring itself measured**, and only
-where it may repair: the data transfer report is fresh; the address is a
-`candidate` in it; the incident it names is open and has an `aws_egress` fault
-whose evidence names that address; and that incident's `fixing` is `on`, which
-for this fault means `aws:egress` is set to `repair` by name and the master
-switch is on. Its blocks always last 30 days. **It cannot unblock**: it can cut
-an address off and cannot let one back in. A candidate is blocked once: the
-evidence and `GET /api/aws/egress` mark a peer `blocked`, and a blocked
-address is no reason to act again. A block does not end the fault; monitoring
-does, when the transfer comes down.
+token) blocks and unblocks any address the guard rails allow, with a reason;
+who is an administrator is read from the settings on each of these requests.
+One more refusal is the administrator's alone: **the address the request
+itself comes from** (as nginx hands it on, which is what the rate limits go
+by), so that nobody cuts off the connection they are working through.
+
+**The triage worker's part is narrower.** It blocks only what monitoring
+itself measured, where it may repair, and only so much. All of these hold, and
+each has its own refusal:
+
+- somebody has said which outside addresses are ours: `aws.neverBlock` in the
+  settings is **not empty** ("nobody has said yet which outside addresses are
+  ours (settings: aws.neverBlock)"). An administrator's own block does not
+  need this;
+- no administrator unblocked this address in the last **30 days** ("lifted by
+  an administrator on <date>"). A person's unblock holds against the worker; an
+  administrator may block the address again. A block that merely ran out holds
+  nothing;
+- the worker has fewer than **3** blocks of its own in force ("the worker's
+  three blocks are in use; an administrator has to look");
+- the data transfer report is at most **45 minutes** old (one collection and
+  half of the next), and the address is a `candidate` in it;
+- the incident it names is open and has an `aws_egress` fault whose evidence
+  names that address, and that incident's `fixing` is `on`, which for this
+  fault means `aws:egress` is set to `repair` by name and the master switch is
+  on;
+- the address accounts for at least **0.2** of the rise. The evidence gives
+  each peer a `share` (0 to 1, two decimals): what its counting hosts send it
+  in six hours at the rate they measured, over the group's `excessBytes`. A
+  bystander that happens to be on three nodes at 400 kB/s is 0.05 of a rise of
+  180 GB, and is an administrator's to decide.
+
+The four numbers are `WORKER` in `shared/blocklist.js`. Its blocks always last
+30 days. **It cannot unblock**: it can cut an address off and cannot let one
+back in. A candidate is blocked once: the evidence and `GET /api/aws/egress`
+mark a peer `blocked`, and a blocked address is no reason to act again. A block
+does not end the fault; monitoring does, when the transfer comes down.
 
 **Lifting one by hand.** On the AWS page (Unblock), or
 `DELETE /api/aws/blocks/<address>`; the agent removes the entries within a
-minute or two. If the console is not to be had: remove the address's entry from
-`blocklist.json` and add 1 to `seq` (the agent then lifts it everywhere), or
-delete the deny entries in the VPC console. Deleting the entries alone does not
-last: the agent puts them back while the address is on the list. To stop the
-console changing ACLs altogether, withhold the IAM policy
+minute or two, also when the AWS inventory is stale. If the console is not to
+be had: in `blocklist.json`, set the block's `expiresAt` to a time in the past
+and add 1 to `seq`. The agent then lifts it everywhere, because a block that
+has run out is one the list let go. **Do not simply delete the block from the
+file**: the list then has no record of the address, and its denies stay in
+place as `unowned`. (To repair that: add
+`{ "address": "…", "at": "<now, ISO>", "by": { "expiry": true } }` to `lifted`
+and add 1 to `seq`.) Deleting the deny entries in the VPC console works at
+once and does not last while the address is on the list: the agent puts them
+back. A rule that is "in place, not on the list" is removed in the VPC console,
+or by blocking and unblocking its address. To stop the console changing an ACL,
+remove the ACL's tag; to stop it changing any, withhold the IAM policy
 (`deploy/iam/status-blocklist.json`): passes then fail, and say so.
 
 **When the list is not applied** monitoring files `aws_collection_failed`
 (warning, target `blocklist`, in the incident of the other AWS collection
-faults): for the account when the agent made no pass in 30 minutes or a change
-was not applied within 10; for a region when a pass ran into an error there.
-They end on a fresh pass that applied the list as it is now without an error,
-and are closed as `no_blocks` when nothing is blocked any more and no deny was
-left in place. An address that was unblocked and is still denied keeps the
-fault open.
+faults): for the account when the agent made no pass in 30 minutes, a change
+was not applied within 10, or a pass reported something that concerns the whole
+list (no tagged ACL, an inventory or never-block list that keeps blocks from
+being put in place, more blocks than are applied, an address refused); for a
+region when a pass could not read it or ran into an error there (a call
+refused, no free rule number, a deny that is not in effect). They end on a
+fresh pass that applied the list as it is now without an error; a region that
+was not read is never called recovered. They are closed as `no_blocks` only
+when nothing is blocked any more and a pass that applied the list as it is now,
+and read every region it knows of, left no deny on record. An address that was
+unblocked and is still denied, or was in place in a region that cannot be read,
+keeps the fault open.
 
 Limits: IPv4 only. One address, not a range: somebody who moves to another
 address is a new address, and an address can pass to somebody else, which is
 why blocks expire. 12 at a time. A network ACL cuts the address off from
 everything in those subnets, in both directions, not only from Dash Core's
-port. Regions with nothing running are not looked at (a region where a deny was
-left is, until it is removed). Nothing is blocked at security groups,
-CloudFront or load balancers.
+port; subnets whose ACL is not tagged are not protected at all. Regions with
+nothing running are not looked at (a region where a deny was left is, until it
+is removed). A new ACL is not tagged by anybody but its operator: a VPC made
+after the tagging is outside the list until its ACL is tagged. Whether an ACL
+is associated with any subnet is not checked. Nothing is blocked at security
+groups, CloudFront or load balancers.
 
 **Rolling back.** The release before data transfer out was monitored knows
 neither `aws_egress` nor the target `aws:egress`. Put back, it cannot end an
@@ -460,7 +590,16 @@ back: clear the `aws:egress` override on the Remediation page, and file those
 cases as known or wait them out. That release has no block list either: its
 agent applies nothing and removes nothing, so denies that are in place stay in
 place, past their expiry, until this release returns or somebody deletes them
-in the VPC console. Unblock what should not outlast the rollback first.
+in the VPC console. Unblock what should not outlast the rollback first, and
+wait for the pass that removes it (the AWS page says "in place on 0 of …" no
+more, and nothing is "unblocked and still denied"). `blocklist.json` and
+`blocklist-state.json` are left where they are: the older release reads
+neither, and this one, when it returns, finds its record of what it let go and
+removes those denies then. A list file that is deleted or restored from an
+older copy takes that record with it: what is still denied is then "in place,
+not on the list", and stays until somebody removes it by hand. The tags on the
+network ACLs and the IAM policy can stay through a rollback; a release that
+does not know the block list makes no call that they allow.
 
 ## Upstream release compatibility tasks
 

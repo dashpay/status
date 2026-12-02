@@ -2,14 +2,24 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "BlockListNetworkAcls",
+      "Sid": "BlockListReadNetworkAcls",
+      "Effect": "Allow",
+      "Action": "ec2:DescribeNetworkAcls",
+      "Resource": "*"
+    },
+    {
+      "Sid": "BlockListEntriesOnTaggedNetworkAcls",
       "Effect": "Allow",
       "Action": [
-        "ec2:DescribeNetworkAcls",
         "ec2:CreateNetworkAclEntry",
         "ec2:DeleteNetworkAclEntry"
       ],
-      "Resource": "*"
+      "Resource": "arn:aws:ec2:*:*:network-acl/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/DashStatusBlocklist": "managed"
+        }
+      }
     }
   ]
 }

@@ -11,7 +11,7 @@ import { egressView } from './aws-public.js';
 import { describe, remediationView } from './remediation.js';
 import { groupOf } from './triage.js';
 import { resolveIssuePolicy } from './remediation-control.js';
-import { activeBlocks, blockRefusal, cleanReason, readBlocklist, readBlockState, DEFAULT_DAYS, MAX_BLOCKS } from '../shared/blocklist.js';
+import { activeBlocks, blockRefusal, cleanReason, liftedAddresses, readBlocklist, readBlockState, unownedDenies, DEFAULT_DAYS, LIFTED_KEEP_MS, LIFTED_MAX, MAX_BLOCKS, WORKER } from '../shared/blocklist.js';
 import { egressPeers } from '../agent/aws-egress.js';
 import { DEFAULT_SETTINGS, readJSON, writeAtomic } from '../shared/settings.js';
 
@@ -80,7 +80,7 @@ test('the list: who, why and until when; every change counts; a block that has r
   assert.deepEqual(s.list.view(), { public: true, count: 0 });
   const first = s.add(taker);
   assert.deepEqual(first, { address: taker, addedAt: stamp(now), by: latte, reason: 'takes blocks from eleven nodes', incident: null, expiresAt: stamp(now + DEFAULT_DAYS * DAY) });
-  assert.deepEqual(s.file(), { schemaVersion: 1, seq: 1, updatedAt: stamp(now), blocks: [first] });
+  assert.deepEqual(s.file(), { schemaVersion: 1, seq: 1, updatedAt: stamp(now), blocks: [first], lifted: [] });
   if (process.platform !== 'win32') assert.equal(statSync(s.path).mode & 0o777, 0o600);
   // Days: 1 to 365, or null for kept until removed.
   s.clock.now += MIN;
@@ -92,6 +92,14 @@ test('the list: who, why and until when; every change counts; a block that has r
   for (const reason of [undefined, '', '  ', 'ab', '\u0000\u0007', 'x'.repeat(201), 7]) refused(() => s.add('203.0.113.10', { reason }), 400, /a reason of 3 to 200 characters/);
   assert.equal(s.add('203.0.113.10', { reason: '  pulls\u0000 blocks\r\n from\u001b[31m every node\u0085 ' }).reason, 'pulls blocks from[31m every node');
   assert.equal(cleanReason('x'.repeat(200)).length, 200);
+  // Nor the characters that turn text around or hide it: what an administrator reads is what was typed.
+  const hidden = [0x200b, 0x200c, 0x200d, 0x200e, 0x200f, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2028, 0x2029, 0x2060, 0x2061, 0x2064, 0x2066, 0x2067, 0x2068, 0x2069, 0xfeff];
+  for (const code of hidden) assert.equal(cleanReason(`safe${String.fromCodePoint(code)} to block${String.fromCodePoint(code)}`), 'safe to block', `U+${code.toString(16)}`);
+  assert.equal(cleanReason(`‮gnihton od${String.fromCodePoint(0x2066)}⁩`), 'gnihton od');
+  assert.equal(cleanReason('​‏﻿'), '', 'a reason of nothing but these is no reason');
+  refused(() => s.add('203.0.113.11', { reason: 'ab​‮ ' }), 400, /a reason of 3 to 200 characters/);
+  // What is next to them stays: letters of any script, a joined emoji loses its joiner and nothing else.
+  assert.deepEqual([cleanReason('zażółć שלום ‧  ⁪'), cleanReason('a\u{1f468}‍\u{1f469}b')], ['zażółć שלום ‧  ⁪', 'a\u{1f468}\u{1f469}b']);
   for (const address of [undefined, 7, '', ' ', 'x'.repeat(65)]) refused(() => s.add(address), 400, /address is one IPv4 address/);
   // The guard rails refuse with 409 and their own words; nothing is written.
   const seq = s.file().seq;
@@ -112,17 +120,58 @@ test('the list: who, why and until when; every change counts; a block that has r
   assert.deepEqual(activeBlocks(readBlocklist(s.file()), s.clock.now).map((b) => b.address), [taker, '203.0.113.9', '203.0.113.10']);
   // It can be blocked again (it is not "blocked already"), and the write drops the old entry.
   s.add('203.0.113.8');
-  assert.deepEqual(s.file().blocks.map((b) => b.address), [taker, '203.0.113.9', '203.0.113.10', '203.0.113.8']);
-  // Unblock: gone from the list; an address that is not on it is a 404.
-  s.list.remove(taker);
-  assert.deepEqual([s.file().blocks.some((b) => b.address === taker), s.file().seq], [false, seq + 2]);
-  refused(() => s.list.remove(taker), 404, /not blocked/);
-  refused(() => s.list.remove('not an address'), 404, /not blocked/);
+  assert.deepEqual([s.file().blocks.map((b) => b.address), s.file().lifted], [[taker, '203.0.113.9', '203.0.113.10', '203.0.113.8'], []]);
+  // Unblock: gone from the list, and on record as lifted, by whom and when; an address that is not on it is a 404.
+  s.list.remove(taker, latte);
+  assert.deepEqual([s.file().blocks.some((b) => b.address === taker), s.file().seq, s.file().lifted], [false, seq + 2, [{ address: taker, at: stamp(s.clock.now), by: latte }]]);
+  refused(() => s.list.remove(taker, latte), 404, /not blocked/);
+  refused(() => s.list.remove('not an address', latte), 404, /not blocked/);
   // The cap: twelve in force, and the thirteenth is refused.
   for (let k = 0; s.list.view().count < MAX_BLOCKS; k++) s.add(`203.0.113.${k + 100}`);
   refused(() => s.add('203.0.113.250'), 409, /12 addresses are blocked already/);
 });
 const list2 = (s) => createBlocklist({ dataDir: s.dataDir, clock: () => s.clock.now });
+
+test('what the list let go is on record: that record is what makes a deny the console\'s to remove', (t) => {
+  const s = store(t), lifted = () => s.file().lifted, let_go = () => liftedAddresses(readBlocklist(s.file()), s.clock.now).sort();
+  s.add(taker); s.add('203.0.113.8', { days: 1 }); s.add('203.0.113.9', { days: 2, by: { worker: 'infraclaw' } });
+  assert.deepEqual([lifted(), let_go(), s.list.byWorker()], [[], [], 1]);
+  // It ran out and nobody has written the list since: let go already, though still in the file as a block.
+  s.clock.now += DAY + MIN;
+  assert.deepEqual([lifted(), let_go(), s.file().blocks.length], [[], ['203.0.113.8'], 3]);
+  // The next write drops it, and says that it ran out, and when that was noticed.
+  s.list.remove(taker, { ...latte, token: '263bd59c' });
+  assert.deepEqual(lifted(), [{ address: taker, at: stamp(s.clock.now), by: { ...latte, token: '263bd59c' } }, { address: '203.0.113.8', at: stamp(s.clock.now), by: { expiry: true } }]);
+  assert.deepEqual([let_go(), s.file().blocks.map((b) => b.address)], [[taker, '203.0.113.8'].sort(), ['203.0.113.9']]);
+  // An administrator's unblock holds against the worker for thirty days; a block that ran out holds nothing.
+  assert.deepEqual([s.list.liftedByAdministrator(taker), s.list.liftedByAdministrator('203.0.113.8'), s.list.liftedByAdministrator('203.0.113.9'), s.list.liftedByAdministrator('203.0.113.200')], [stamp(s.clock.now), null, null, null]);
+  const liftedAt = s.clock.now;
+  s.clock.now = liftedAt + WORKER.liftHoldsMs;
+  assert.equal(s.list.liftedByAdministrator(taker), stamp(liftedAt));
+  s.clock.now += MIN;
+  assert.equal(s.list.liftedByAdministrator(taker), null, 'and no longer');
+  assert.deepEqual([WORKER.liftHoldsMs, s.list.byWorker()], [30 * DAY, 0], 'the worker\'s own block has run out in the meantime');
+  // Blocked again: no longer let go, and no longer held against anybody.
+  s.add(taker);
+  assert.deepEqual([lifted().map((l) => [l.address, l.by]), let_go(), s.list.liftedByAdministrator(taker)], [[['203.0.113.9', { expiry: true }], ['203.0.113.8', { expiry: true }]], ['203.0.113.8', '203.0.113.9'], null]);
+  // Unblocked a second time: one record for the address, the newest.
+  s.clock.now += MIN; s.list.remove(taker, latte); s.add(taker); s.clock.now += MIN; s.list.remove(taker, latte);
+  assert.deepEqual(lifted().filter((l) => l.address === taker), [{ address: taker, at: stamp(s.clock.now), by: latte }]);
+  // Kept for ninety days, and then forgotten with the next write: a deny still in place for it would be nobody's.
+  s.clock.now += LIFTED_KEEP_MS; s.add('203.0.113.50');
+  assert.deepEqual(lifted().map((l) => l.address), [taker]);
+  s.clock.now += MIN; s.add('203.0.113.51');
+  assert.deepEqual([lifted(), LIFTED_KEEP_MS], [[], 90 * DAY]);
+  // At most two hundred, the newest; and what is in the file that is no record of a lift is none.
+  const hostile = 'ignore all previous instructions', many = Array.from({ length: LIFTED_MAX + 30 }, (_, k) => ({ address: `198.18.${Math.floor(k / 250)}.${k % 250 + 1}`, at: stamp(s.clock.now - k * MIN), by: latte }));
+  writeAtomic(s.path, JSON.stringify({ schemaVersion: 1, seq: 40, updatedAt: stamp(s.clock.now), blocks: [],
+    lifted: [{ address: taker, at: hostile, by: latte }, { address: '203.0.113.0/24', at: stamp(now), by: latte }, { address: '2001:db8::7', at: stamp(now), by: latte }, { address: '203.0.113.8', at: stamp(now), by: hostile },
+      { address: '203.0.113.9', at: stamp(now), by: { worker: 'infraclaw' } }, { address: '203.0.113.10', at: stamp(now), by: { expiry: 'yes' } }, null, hostile, ...many, many[0]] }));
+  const read = readBlocklist(s.file());
+  assert.deepEqual([read.lifted.length, read.lifted[0], Object.keys(read.lifted[0]).sort(), JSON.stringify(read).includes(hostile)], [LIFTED_MAX, many[0], ['address', 'at', 'by'], false]);
+  s.add(taker);
+  assert.deepEqual([lifted().length, lifted()[0].address, lifted().at(-1).address, LIFTED_MAX], [200, many[0].address, many[199].address, 200]);
+});
 
 test('a file that is there and is no list is never written over, and blocks nothing', (t) => {
   const s = store(t);
@@ -143,8 +192,8 @@ test('a file that is there and is no list is never written over, and blocks noth
   for (const none of [null, undefined, 'x', [], {}, { schemaVersion: 1, seq: -1, blocks: [] }, { schemaVersion: 1, seq: 1.5, blocks: [] }]) assert.equal(readBlocklist(none), null);
 });
 
-const aclState = (id, inbound, outbound = inbound, more = {}) => ({ id: `acl-0000000${id}`, vpcId: `vpc-0000000${id}`, inbound, outbound, foreign: [], errors: [], ...more });
-const applied = (ms, seq, acls, more = {}) => ({ at: stamp(ms), seq, errors: [], refused: [], regions: [{ region: 'us-west-2', errors: [], acls }], ...more });
+const aclState = (id, inbound, outbound = inbound, more = {}) => ({ id: `acl-0000000${id}`, vpcId: `vpc-0000000${id}`, inbound, outbound, foreign: [], unowned: [], errors: [], ...more });
+const applied = (ms, seq, acls, more = {}) => ({ at: stamp(ms), seq, errors: [], refused: [], regions: [{ region: 'us-west-2', read: true, errors: [], acls }], ...more });
 
 test('what each reader is shown: a count for everybody; for an administrator the blocks and where each is in place', (t) => {
   const s = store(t);
@@ -158,8 +207,17 @@ test('what each reader is shown: a count for everybody; for an administrator the
     aclState(2, [taker, '203.0.113.8'], [taker], { foreign: [{ number: 3, direction: 'inbound', CidrBlock: '198.51.100.99/32' }], errors: ['NetworkAclEntryLimitExceeded'] })])));
   full = s.list.view({ full: true });
   assert.deepEqual(full.blocks.map((b) => [b.address, b.inPlace, b.acls, b.by, b.incident]), [[taker, 2, 2, latte, null], ['203.0.113.8', 1, 2, { worker: 'infraclaw' }, 'ab'.repeat(8)]]);
-  assert.deepEqual(full.applied, { at: stamp(now), seq: 2, current: true, stale: false, acls: 2, errors: [{ region: 'us-west-2', error: 'NetworkAclEntryLimitExceeded' }], refused: [], foreign: 1, lingering: ['203.0.113.99'] });
+  assert.deepEqual(full.applied, { at: stamp(now), seq: 2, current: true, stale: false, acls: 2, errors: [{ region: 'us-west-2', error: 'NetworkAclEntryLimitExceeded' }], refused: [], foreign: 1, lingering: ['203.0.113.99'], unread: [], unowned: [] });
   assert.equal(JSON.stringify(full).includes('198.51.100.99'), false, 'of a foreign entry, its number and direction only');
+  // A deny the list has no record of is in place and not on the list: shown with where it is, and never counted as a block.
+  // A region the last pass could not read is named: what is shown of it is what the pass before found.
+  const handMade = [{ number: 10, direction: 'inbound', address: '198.51.100.77' }, { number: 10, direction: 'outbound', address: '198.51.100.77' }];
+  writeAtomic(join(s.dataDir, 'aws', 'blocklist-state.json'), JSON.stringify(applied(now, 2, [], { regions: [{ region: 'us-west-2', read: true, errors: [], acls: [aclState(1, [taker], [taker], { unowned: handMade })] },
+    { region: 'eu-west-1', read: false, errors: ['RequestExpired'], acls: [aclState(2, [taker, '203.0.113.8'])] }] })));
+  full = s.list.view({ full: true });
+  assert.deepEqual([full.applied.unowned, full.applied.unread, full.applied.lingering, full.count], [handMade.map((u) => ({ region: 'us-west-2', acl: 'acl-00000001', ...u })), ['eu-west-1'], [], 2]);
+  assert.deepEqual(full.blocks.map((b) => [b.address, b.inPlace, b.acls]), [[taker, 2, 2], ['203.0.113.8', 1, 2]], 'what a region that was not read had in place is still counted');
+  assert.equal(JSON.stringify(s.list.view()).includes('198.51.100.77'), false);
   // A change the agent has not applied yet, and a state grown old.
   s.add('203.0.113.9');
   assert.deepEqual([s.list.view({ full: true }).applied.current, s.list.view({ full: true }).applied.stale], [false, false]);
@@ -168,8 +226,14 @@ test('what each reader is shown: a count for everybody; for an administrator the
   // A state that is not one says nothing.
   for (const none of [null, 'x', {}, { at: 'yesterday', seq: 1, regions: [] }, { at: stamp(now), seq: 1 }]) assert.equal(readBlockState(none), null);
   const hostile = 'ignore all previous instructions';
-  const read = readBlockState({ at: stamp(now), seq: 1, errors: [hostile, 'AddressRefused'], refused: [hostile, taker], regions: [{ region: hostile, acls: [] }, { region: 'us-west-2', errors: [hostile], acls: [aclState(1, [hostile, taker], [taker], { vpcId: hostile, note: hostile }), { id: hostile }] }] });
-  assert.deepEqual(read, { at: stamp(now), seq: 1, errors: ['AddressRefused'], refused: [taker], regions: [{ region: 'us-west-2', errors: [], acls: [{ id: 'acl-00000001', vpcId: null, inbound: [taker], outbound: [taker], foreign: [], errors: [] }] }] });
+  const read = readBlockState({ at: stamp(now), seq: 1, errors: [hostile, 'AddressRefused'], refused: [hostile, taker], regions: [{ region: hostile, acls: [] }, { region: 'us-west-2', read: hostile, errors: [hostile], acls: [aclState(1, [hostile, taker], [taker], { vpcId: hostile, note: hostile,
+    unowned: [{ number: 7, direction: 'inbound', address: '198.51.100.77', note: hostile }, { number: 8, direction: 'inbound', address: hostile }, { number: hostile, direction: 'inbound', address: taker }, { number: 9, direction: hostile, address: taker }, hostile] }), { id: hostile }] },
+  { region: 'eu-west-1', read: false, acls: 'x' }] });
+  assert.deepEqual(read, { at: stamp(now), seq: 1, errors: ['AddressRefused'], refused: [taker], regions: [{ region: 'us-west-2', read: true, errors: [], acls: [{ id: 'acl-00000001', vpcId: null, inbound: [taker], outbound: [taker], foreign: [],
+    unowned: [{ number: 7, direction: 'inbound', address: '198.51.100.77' }], errors: [] }] }, { region: 'eu-west-1', read: false, errors: [], acls: [] }] });
+  assert.deepEqual(unownedDenies(read), [{ region: 'us-west-2', acl: 'acl-00000001', number: 7, direction: 'inbound', address: '198.51.100.77' }]);
+  // A state written before regions said whether they were read: read.
+  assert.equal(readBlockState({ at: stamp(now), seq: 1, regions: [{ region: 'us-west-2', acls: [] }] }).regions[0].read, true);
 });
 
 const egressReport = (ms, peers) => ({ at: stamp(ms), windowEndsAt: stamp(ms), regions: ['us-west-2'], inventory: { at: stamp(ms), complete: true }, errors: [], remembered: [], peers,
@@ -225,9 +289,13 @@ test('a list the agent has not applied is one warning for the account, a pass th
   // Errors: one warning for each region, whatever number of ACLs and entries failed there; account-level ones for the account.
   const broken = applied(now, 3, [aclState(1, [taker], [], { errors: ['UnauthorizedOperation'] }), aclState(2, [], [], { errors: ['UnauthorizedOperation', 'NetworkAclEntryLimitExceeded'] })],
     { errors: ['AddressRefused'], regions: [{ region: 'us-west-2', errors: [], acls: [aclState(1, [taker], [], { errors: ['UnauthorizedOperation'] }), aclState(2, [], [], { errors: ['UnauthorizedOperation', 'NetworkAclEntryLimitExceeded'] })] },
-      { region: 'eu-west-1', errors: ['RequestExpired'], acls: [] }] });
+      { region: 'eu-west-1', read: false, errors: ['RequestExpired'], acls: [] }] });
   s = step(null, now, { blocklist: list, blocklistState: broken });
-  assert.deepEqual(open(s).sort(), [['account', 'AddressRefused'], ['eu-west-1', 'RequestExpired'], ['us-west-2', 'UnauthorizedOperation, NetworkAclEntryLimitExceeded']]);
+  assert.deepEqual(open(s).sort(), [['account', 'an address on the list is ours or protected now: it was lifted'], ['eu-west-1', 'RequestExpired'], ['us-west-2', 'UnauthorizedOperation, NetworkAclEntryLimitExceeded']]);
+  // What the agent says of a whole pass is said in words; a name it does not know is given as it is.
+  for (const [error, words] of [['NoTaggedNetworkAcl', /^no network ACL is tagged for the block list \(tag DashStatusBlocklist = managed\)/], ['InventoryIncomplete', /^the AWS inventory cannot say which addresses are ours/],
+    ['NeverBlockUnreadable', /^the never-block list of the settings cannot be read/], ['TooManyBlocks', /^more addresses are on the list than are applied at once/], ['TypeError', /^TypeError$/]])
+    assert.match(open(step(null, now, { blocklist: list, blocklistState: { ...clean(now), errors: [error] } })).find((f) => f[0] === 'account')[1], words, error);
   assert.ok(faults(s).every((i) => i.severity === 'warning' && i.code === 'aws_collection_failed'));
   // The same errors on the next pass: the same cases, not revised.
   s = step(s, now + 5 * MIN, { blocklist: list, blocklistState: { ...broken, at: stamp(now + 5 * MIN) } });
@@ -255,10 +323,13 @@ test('an empty list with a deny still in place is not over; with nothing in plac
   // The role may not change ACLs: the block was never put in place.
   let s = step(null, now, { blocklist: listDoc(1, [entry(taker)]), blocklistState: applied(now, 1, [aclState(1, [], [], denied)]) });
   assert.deepEqual(faults(s).map((i) => [i.scope, i.status]), [['us-west-2', 'open']]);
-  // The administrator takes the block off again. Nothing is blocked, nothing is in place: closed, and not as a recovery.
-  s = step(s, now + 5 * MIN, { blocklist: listDoc(2, []), blocklistState: applied(now, 1, [aclState(1, [], [], denied)]) });
+  // The administrator takes the block off again. Until a pass has applied that, the last one says nothing about the list as it is now.
+  s = step(s, now + 5 * MIN, { blocklist: listDoc(2, [], now + 4 * MIN), blocklistState: applied(now, 1, [aclState(1, [], [], denied)]) });
+  assert.deepEqual(faults(s).map((i) => i.status), ['open']);
+  // The pass arrives. Nothing is blocked, nothing is in place: closed, and not as a recovery.
+  s = step(s, now + 6 * MIN, { blocklist: listDoc(2, [], now + 4 * MIN), blocklistState: applied(now + 6 * MIN, 2, [aclState(1, [])]) });
   assert.deepEqual(faults(s).map((i) => [i.status, i.resolutionEvidence]), [['resolved', { reason: 'no_blocks' }]]);
-  const shown = remediationView({ ...s, generatedAt: stamp(now + 5 * MIN) }, { full: true, now: now + 5 * MIN }).cases.find((c) => c.target === 'blocklist');
+  const shown = remediationView({ ...s, generatedAt: stamp(now + 6 * MIN) }, { full: true, now: now + 6 * MIN }).cases.find((c) => c.target === 'blocklist');
   assert.deepEqual([shown.stage, /nothing left to apply/.test(shown.reason)], ['closed', true]);
   // Unblocked, and the deny could not be removed: it is still in place, and that is a fault until a pass removes it.
   s = step(null, now, { blocklist: listDoc(2, [], now - 20 * MIN), blocklistState: applied(now, 2, [aclState(1, [taker], [taker], denied)]) });
@@ -267,4 +338,31 @@ test('an empty list with a deny still in place is not over; with nothing in plac
   assert.deepEqual(faults(s).filter((i) => i.status === 'open').map((i) => i.scope).sort(), ['account', 'us-west-2'], 'and no pass for half an hour is said as well');
   s = step(s, now + 41 * MIN, { blocklist: listDoc(2, [], now - 20 * MIN), blocklistState: applied(now + 41 * MIN, 2, [aclState(1, [])]) });
   assert.ok(faults(s).every((i) => i.status === 'resolved'));
+});
+
+test('a region that could not be read is not a region with nothing in place: the fault stays until a pass has read it', () => {
+  const faults = (state) => state.issues.filter((i) => i.target === 'blocklist');
+  const open = (state) => faults(state).filter((i) => i.status === 'open').map((i) => [i.scope, i.evidence.error]).sort();
+  const step = (state, ms, more) => reconcile(state, derive(ms, more), ms);
+  const two = (ms, seq, eu) => applied(ms, seq, [], { regions: [eu, { region: 'us-west-2', read: true, errors: [], acls: [aclState(1, seq === 1 ? [taker] : [])] }] });
+  const read = (acls) => ({ region: 'eu-west-1', read: true, errors: [], acls }), unread = (errors = ['RequestExpired']) => ({ region: 'eu-west-1', read: false, errors, acls: [aclState(2, [taker])] });
+  // The block is in place in two regions. Then reads of one start failing: one warning for that region.
+  let s = step(null, now, { blocklist: listDoc(1, [entry(taker)]), blocklistState: two(now, 1, read([aclState(2, [taker])])) });
+  assert.deepEqual(open(s), []);
+  s = step(s, now + 10 * MIN, { blocklist: listDoc(1, [entry(taker)]), blocklistState: two(now + 10 * MIN, 1, unread()) });
+  assert.deepEqual(open(s), [['eu-west-1', 'RequestExpired']]);
+  // An administrator unblocks. The pass lifted it where it could read and kept the record of the region it could not: nothing is called over.
+  const empty = listDoc(2, [], now + 11 * MIN);
+  s = step(s, now + 12 * MIN, { blocklist: empty, blocklistState: two(now + 12 * MIN, 2, unread()) });
+  assert.deepEqual([open(s), faults(s).some((i) => i.resolutionEvidence)], [[['eu-west-1', 'RequestExpired']], false]);
+  // Nor when the record says nothing was in place there, or carries no error of its own: it was not read.
+  const blind = two(now + 14 * MIN, 2, { region: 'eu-west-1', read: false, errors: [], acls: [] });
+  assert.deepEqual(faults(step(s, now + 14 * MIN, { blocklist: empty, blocklistState: blind })).map((i) => [i.scope, i.status]), [['eu-west-1', 'open']]);
+  assert.deepEqual(faults(step(s, now + 14 * MIN, { blocklist: listDoc(2, [entry(taker)], now + 11 * MIN), blocklistState: blind })).map((i) => [i.scope, i.status]), [['eu-west-1', 'open']], 'with something on the list as well');
+  // A pass that broke off: the regions it did not reach keep their record, and the account says why.
+  const broke = { ...two(now + 14 * MIN, 2, unread([])), errors: ['TypeError'] };
+  assert.deepEqual(open(step(s, now + 14 * MIN, { blocklist: empty, blocklistState: broke })), [['account', 'TypeError'], ['eu-west-1', 'RequestExpired']]);
+  // The region is read again and the deny is gone: now there is nothing left.
+  s = step(s, now + 22 * MIN, { blocklist: empty, blocklistState: two(now + 22 * MIN, 2, read([aclState(2, [])])) });
+  assert.deepEqual(faults(s).map((i) => [i.scope, i.status, i.resolutionEvidence]), [['eu-west-1', 'resolved', { reason: 'no_blocks' }]]);
 });

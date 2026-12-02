@@ -254,44 +254,62 @@ although this AWS account does not list them: hosts elsewhere, people,
 services that must never be cut off. An address inside it is never marked a
 candidate in the data transfer report, and can never be put on the block list;
 one that is put there afterwards is lifted from the network ACLs on the agent's
-next pass. An entry that is not an address or a CIDR makes the settings
-invalid, as any other bad value does, and with settings that cannot be read
-nothing is blocked at all.
+next pass. **Fill it in before the triage worker is to block anything**: while
+it is empty or not set the worker blocks nothing (an administrator still can).
+An entry that is not an address or a CIDR does not take the other settings down
+with it and does not read as an empty list: the list is then "cannot be read",
+which means no candidates and no new blocks from anybody, while unblocking
+goes on, until the entry is corrected in the file.
 
 ```json
 "aws": { "accountId": "…", "region": "us-west-2", "tagKey": "DashNetwork", "stateTable": "…", "neverBlock": ["198.51.100.7", "203.0.113.0/24"] }
 ```
 
 **The block list.** The console can deny an outside IPv4 address at the network
-ACLs of every region it runs instances in (one `deny` for `<address>/32`,
-inbound and outbound, in rule numbers 1 to 40, which it owns): see
-[INCIDENTS.md](deploy/INCIDENTS.md#the-block-list) for what a block is, the
-guard rails and how to lift one by hand.
+ACLs that somebody tagged `DashStatusBlocklist` = `managed` (one `deny` for
+`<address>/32`, inbound and outbound, in rule numbers 1 to 40): see
+[INCIDENTS.md](deploy/INCIDENTS.md#the-block-list) for what a block is, which
+rules the console removes and which it only reports, the guard rails and how
+to lift one by hand.
 
 - `GET /api/aws/blocks`: the active blocks and what the agent found at the
-  ACLs, for an administrator, the incident reader and the triage worker;
-  `{ "count" }` for everybody else.
+  ACLs (denies that are "in place, not on the list" included), for an
+  administrator, the incident reader and the triage worker; `{ "count" }` for
+  everybody else.
 - `POST /api/aws/blocks`: an administrator session or an admin API token sends
   `{ "address", "reason", "days" }` (`days` 1 to 365, 30 by default, `null` for
-  kept until removed). The triage worker sends
-  `{ "address", "incident", "reason" }` and may block only an address the
-  current data transfer report measures as a candidate, for an open incident
-  that names it and that it is allowed to repair; its blocks last 30 days.
-  201 with the block; 400 malformed, 403 not allowed for this caller, 409
-  refused by a guard rail or by the state of things.
+  kept until removed); the address the request comes from is refused. The
+  triage worker sends `{ "address", "incident", "reason" }` and may block only
+  an address that a data transfer report of the last 45 minutes measures as a
+  candidate and that accounts for a fifth of the rise or more, for an open
+  incident that names it and that it is allowed to repair; at most three
+  blocks of its own at a time, never an address an administrator unblocked in
+  the last 30 days, and not while `aws.neverBlock` is empty. Its blocks last
+  30 days. 201 with the block; 400 malformed, 403 not allowed for this caller,
+  409 refused by a guard rail or by the state of things.
 - `DELETE /api/aws/blocks/<address>`: an administrator session or an admin API
   token. The worker cannot unblock.
 
-The agent changes network ACLs only with the inline policy
-[status-blocklist](deploy/iam/status-blocklist.json) on `dash-status-server`
-(`ec2:DescribeNetworkAcls`, `ec2:CreateNetworkAclEntry`,
-`ec2:DeleteNetworkAclEntry`), which is separate from the read-only inventory
-policy on purpose. **Without it the block list does nothing**: blocks are kept
-on the list, every pass of the agent fails, and the console says so (a warning,
-`aws_collection_failed` with target `blocklist`). Withholding that policy is
-the way to keep the console from ever changing an ACL. A console on which
-nobody has blocked anything makes no ACL call at all, policy or no policy. The
-list is `data/aws/blocklist.json`; what the agent found is in
+Two things have to be in place before a block reaches an ACL, and both are the
+operator's:
+
+1. **Tag the network ACLs the list may be applied to**
+   (`DashStatusBlocklist` = `managed`). The agent asks for those alone and
+   never looks at another. Leave mainnet's untagged: a measurement on one
+   network must not change another network's ACLs unless somebody tagged them.
+2. **The inline policy** [status-blocklist](deploy/iam/status-blocklist.json)
+   on `dash-status-server`: `ec2:DescribeNetworkAcls`, and
+   `ec2:CreateNetworkAclEntry` and `ec2:DeleteNetworkAclEntry` on network ACLs
+   that carry that tag only (`aws:ResourceTag/DashStatusBlocklist`). It is
+   separate from the read-only inventory policy on purpose.
+
+**Without them the block list does nothing**: blocks are kept on the list, and
+the console says why they are not in place (a warning, `aws_collection_failed`
+with target `blocklist`: no tagged ACL, or the call that was refused).
+Removing an ACL's tag, or withholding the policy, is the way to keep the
+console from changing an ACL. A console on which nobody has blocked anything
+makes no ACL call at all, policy or no policy. The list is
+`data/aws/blocklist.json`; what the agent found is in
 `data/aws/blocklist-state.json`.
 
 ## Develop

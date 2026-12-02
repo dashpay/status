@@ -285,7 +285,10 @@ const seenOn = (n, peers, more = {}) => ({ network: 'testnet', group: 'testnet',
 test('a candidate is an outside address taking bulk data from several of our nodes at once', () => {
   const taker = '203.0.113.7';
   const [p] = egressPeers({ observations: [1, 2, 3].map((n) => seenOn(n, [conn(taker)])), inventory, now });
-  assert.deepEqual(p, { network: 'testnet', group: 'testnet', address: taker, client: 'opentxs:3.2.1', hosts: 3, countingHosts: 3, sentBytes: 3 * GB, blockBytes: 3 * GB - 3000, bytesPerSecond: 3_000_000, inbound: true, at, candidate: true });
+  assert.deepEqual(p, { network: 'testnet', group: 'testnet', address: taker, client: 'opentxs:3.2.1', hosts: 3, countingHosts: 3, sentBytes: 3 * GB, blockBytes: 3 * GB - 3000, bytesPerSecond: 3_000_000, countingBytesPerSecond: 3_000_000, inbound: true, at, candidate: true });
+  // What the counting hosts send it is kept apart from what every host says: a share of a rise is made of the first alone.
+  const [mixed] = egressPeers({ observations: [...[1, 2, 3].map((n) => seenOn(n, [conn(taker)])), seenOn(4, [conn(taker, 100 * 2 ** 20, 10)])], inventory, now });
+  assert.deepEqual([mixed.hosts, mixed.countingHosts, mixed.countingBytesPerSecond, mixed.bytesPerSecond], [4, 3, 3_000_000, 3_000_000 + 10_485_760]);
   const peers = (observations, more = {}) => egressPeers({ observations, inventory, now, ...more });
   const candidate = (observations, more) => peers(observations, more).some((x) => x.candidate);
   assert.equal(candidate([1, 2, 3].map((n) => seenOn(n, [conn(taker)]))), true);

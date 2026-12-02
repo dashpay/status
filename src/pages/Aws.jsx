@@ -279,21 +279,27 @@ function BlockAddress({ address, reload }) {
 }
 
 // The addresses the console denies at the network ACLs. Everybody: how many. An administrator: which, since
-// when and until when, who blocked each and why, on how many ACLs the agent has it in place, and Unblock.
+// when and until when, who blocked each and why, on how many of the tagged ACLs the agent has it in effect, and
+// Unblock; and what is denied there that the list has no record of.
 function Blocked({ blocks, now, admin, reload }) {
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
-  if (!blocks?.count && !blocks?.applied?.lingering?.length) return null;
+  if (!blocks?.count && !blocks?.applied?.lingering?.length && !blocks?.applied?.unowned?.length) return null;
   if (blocks.public) return <div className="mt-2 text-[12px] text-dim" data-blocked-count>{blocks.count} address{blocks.count === 1 ? '' : 'es'} blocked at the network ACLs</div>;
   const applied = blocks.applied;
   const unblock = async (b) => {
-    if (!window.confirm(`Unblock ${b.address}? The agent removes its deny from every network ACL within a minute or two.`)) return;
+    if (!window.confirm(`Unblock ${b.address}? The agent removes its deny from every network ACL tagged for the list within a minute or two.`)) return;
     setBusy(b.address); setError(null);
     try { await api(`/api/aws/blocks/${b.address}`, { method: 'DELETE' }); reload(); } catch (e) { setError(e); } finally { setBusy(null); }
   };
   const who = (by) => (by.worker ? `${by.worker} (triage worker)` : `${by.login}${by.token ? ' · API token' : ''}`);
-  const place = (b) => (!applied ? ['warn', 'not applied yet'] : !applied.current ? ['info', 'waiting for the agent']
-    : [b.acls > 0 && b.inPlace === b.acls ? 'ok' : 'warn', `in place on ${b.inPlace} of ${b.acls} network ACL${b.acls === 1 ? '' : 's'}`]);
+  // "In place" is in effect, inbound and outbound: a deny behind a rule that allows the address does not count.
+  const place = (b) => (!applied ? ['warn', 'not applied yet'] : !applied.current ? ['info', 'waiting for the agent'] : !b.acls ? ['warn', 'not in place: no tagged network ACL found']
+    : [b.inPlace === b.acls ? 'ok' : 'warn', `in place on ${b.inPlace} of ${b.acls} network ACL${b.acls === 1 ? '' : 's'}`]);
+  // Denies in rules 1 to 40 for an address the list never held: somebody made them by hand. One line for each address on each ACL.
+  const byHand = new Map();
+  for (const u of applied?.unowned || []) { const where = `${u.address} on ${u.acl} in ${u.region}`; byHand.set(where, [...(byHand.get(where) || []), `rule ${u.number} ${u.direction}`]); }
+  const unowned = [...byHand].map(([where, rules]) => `${where} (${rules.join(', ')})`);
   return (
     <div className="mt-2" data-blocked>
       <div className="panel overflow-x-auto max-h-[300px]">
@@ -316,13 +322,20 @@ function Blocked({ blocks, now, admin, reload }) {
         </table>
         {!blocks.blocks.length && <div className="p-3 text-dim text-[12px]">No address is blocked.</div>}
       </div>
-      {applied && (applied.stale || applied.errors.length > 0 || applied.lingering.length > 0 || applied.refused.length > 0 || applied.foreign > 0) && (
+      {applied && (applied.stale || applied.errors.length > 0 || applied.unread.length > 0 || applied.lingering.length > 0 || applied.refused.length > 0 || applied.foreign > 0) && (
         <div className="mt-1 text-[11.5px] text-dim">
           {applied.stale && <span className="lv-warn mr-3">the agent's last pass over the network ACLs was {ago(applied.at, now)} ago</span>}
           {applied.errors.length > 0 && <span className="lv-warn mr-3 mono">{applied.errors.slice(0, 6).map((e) => `${e.region}: ${e.error}`).join(' · ')}</span>}
+          {applied.unread.length > 0 && <span className="lv-warn mr-3" data-unread>not read on the last pass, shown as last seen: <span className="mono">{applied.unread.join(', ')}</span></span>}
           {applied.refused.length > 0 && <span className="lv-warn mr-3">not applied, ours or protected now: <span className="mono">{applied.refused.join(', ')}</span></span>}
           {applied.lingering.length > 0 && <span className="lv-warn mr-3">unblocked and still denied: <span className="mono">{applied.lingering.join(', ')}</span></span>}
           {applied.foreign > 0 && <span>{applied.foreign} other {applied.foreign === 1 ? 'entry' : 'entries'} in rules 1 to 40 left alone</span>}
+        </div>
+      )}
+      {unowned.length > 0 && (
+        <div className="mt-1 text-[11.5px] text-dim" data-unowned>
+          <span className="lv-warn">In place, not on the list</span> (a deny the console has no record of; it stays until somebody removes it by hand, or blocks and unblocks the address here):{' '}
+          <span className="mono">{unowned.slice(0, 8).join(' · ')}</span>{unowned.length > 8 ? ` and ${unowned.length - 8} more` : ''}
         </div>
       )}
       <Err error={error} />

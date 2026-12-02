@@ -230,18 +230,36 @@ export function loadSettings(path) { return readSettings(path).settings; }
 // is there and could not be read. A caller that keeps the answer must not keep
 // one that is not from the files: a read can fail once, and the defaults name
 // an admin.
+//
+// The never-block list is the one setting that does not take the others down
+// with it. When it alone does not validate, the rest of the file stands
+// (`fromFile` true) and `aws.neverBlock` is NEVER_BLOCK_UNREADABLE: no list at
+// all, which every reader takes as "cannot be read" (nothing is a candidate,
+// nothing is blocked, lifting goes on), and never as an empty list. A save is
+// refused until it is corrected in the file. `fileMissing`: there is no
+// settings.json (a new installation), which is not the same as one that cannot be read.
+export const NEVER_BLOCK_UNREADABLE = 'unreadable';
 export function readSettings(path) {
-  let settings, fromFile = true, registry = {}, registryRead = true;
-  try { settings = validateSettings(JSON.parse(readFileSync(path, 'utf8'))); }
+  let settings, fromFile = true, fileMissing = false, registry = {}, registryRead = true, raw = null;
+  try { raw = JSON.parse(readFileSync(path, 'utf8')); settings = validateSettings(raw); }
   catch (e) {
-    if (e.code !== 'ENOENT') console.error(`settings: ${e.message}; using defaults`);
-    settings = structuredClone(DEFAULT_SETTINGS); fromFile = false;
+    let rest = null;
+    if (raw?.aws && typeof raw.aws === 'object' && raw.aws.neverBlock !== undefined) try { rest = validateSettings({ ...raw, aws: { ...raw.aws, neverBlock: undefined } }); } catch { /* something else is wrong too */ }
+    if (rest) { console.error(`settings: ${e.message}; the never-block list is taken as unreadable`); settings = { ...rest, aws: { ...rest.aws, neverBlock: NEVER_BLOCK_UNREADABLE } }; }
+    else {
+      if (e.code !== 'ENOENT') console.error(`settings: ${e.message}; using defaults`);
+      settings = structuredClone(DEFAULT_SETTINGS); fromFile = false; fileMissing = e.code === 'ENOENT';
+    }
   }
   try { registry = JSON.parse(readFileSync(join(dirname(path), 'devnets.json'), 'utf8')); }
   catch (e) { registry = {}; registryRead = e.code === 'ENOENT'; }
   if (!registry || typeof registry !== 'object' || Array.isArray(registry)) { registry = {}; registryRead = false; }
-  return { settings: mergeDevnets(settings, registry), fromFile, registryRead };
+  return { settings: mergeDevnets(settings, registry), fromFile, fileMissing, registryRead };
 }
+// The never-block list as whoever asks must take it: the list of the file; or,
+// when the file is there and could not be read, no list at all. Defaults that
+// stand in for a file that cannot be read have no list, and must not read as an empty one.
+export const neverBlockOf = ({ settings, fromFile, fileMissing }) => (fromFile || fileMissing ? settings.aws.neverBlock ?? [] : NEVER_BLOCK_UNREADABLE);
 
 // Devnets created from the console are registered by the agent in devnets.json
 // and appear as networks without anyone editing settings. Deleted ones drop out.

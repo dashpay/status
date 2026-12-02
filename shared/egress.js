@@ -101,8 +101,12 @@ export function reportPeer(p) {
   const address = peerAddress(p?.address), hosts = count(p?.hosts), sentBytes = count(p?.sentBytes), bytesPerSecond = count(p?.bytesPerSecond);
   if (!address || !is(GROUP, p.network) || hosts === null || sentBytes === null || bytesPerSecond === null) return null;
   return { network: p.network, group: is(GROUP, p.group) ? p.group : p.network, address, client: client(p.client), hosts, countingHosts: Math.min(hosts, count(p.countingHosts) ?? 0),
-    sentBytes, blockBytes: count(p.blockBytes) ?? 0, bytesPerSecond, inbound: p.inbound === true, at: time(p.at), candidate: p.candidate === true && isIP(address) === 4 };
+    sentBytes, blockBytes: count(p.blockBytes) ?? 0, bytesPerSecond, countingBytesPerSecond: Math.min(bytesPerSecond, count(p.countingBytesPerSecond) ?? 0), inbound: p.inbound === true, at: time(p.at),
+    candidate: p.candidate === true && isIP(address) === 4 };
 }
+// How much of a group's rise one peer accounts for, 0 to 1 to two decimals: what its counting
+// hosts send it in six hours at the rate they measured, over the bytes the group is above what was expected.
+export const peerShare = (peer, excessBytes) => (count(excessBytes) > 0 ? Math.min(1, Math.round((count(peer?.countingBytesPerSecond) ?? 0) * 6 * 3600 / excessBytes * 100) / 100) : 0);
 
 const STATES = ['normal', 'above', 'high', 'learning'];
 const series = (v, size) => (Array.isArray(v) ? v.slice(-size).map((x) => count(x) ?? 0) : []);

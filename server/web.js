@@ -21,7 +21,8 @@ import { loadControl, setDispatch, updatePolicy } from './remediation-control.js
 import { clearActivity, loadActivity } from './remediation-activity.js';
 import { egressView, publicInventory } from './aws-public.js';
 import { createBlocklist, refusal } from './blocklist.js';
-import { DEFAULT_DAYS } from '../shared/blocklist.js';
+import { DEFAULT_DAYS, WORKER } from '../shared/blocklist.js';
+import { peerAddress, validNeverBlock } from '../shared/egress.js';
 import { COMPONENTS, COMPONENT_REPOS, accessFor, adminFor, keepNewerDevnetVersions, memberOf, operatorFor, patchDevnetVersions, readJSON, readSettings, saveSettings, validateSettings, writeAtomic } from '../shared/settings.js';
 import { expectations } from '../shared/monitoring.js';
 import { evaluateNetwork, projectNetwork } from '../shared/evaluate.js';
@@ -817,6 +818,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // back in.
   const blockReader = (req) => isAdmin(req) || apiAuthorized(req.get('authorization'), readSecret(process.env.INCIDENT_API_TOKEN_FILE)) || !!triage.workerOf(req.get('authorization'));
   app.get('/api/aws/blocks', (req, res) => {
+    // Who is an administrator is read afresh, as for the issues and triage answers.
+    reloadSettings();
     const full = blockReader(req);
     res.set('Cache-Control', full ? 'private, no-store' : 'no-store').vary('Cookie').json(blocklist.view({ full }));
   });
@@ -825,25 +828,41 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     const s = principal(req);
     if (!s) return res.status(401).json({ error: 'Sign in required' });
     req.session = s;
-    csrf(req, res, () => (isAdmin(req) ? next() : res.status(403).json({ error: message })));
+    // Read afresh: somebody who was demoted a moment ago blocks and unblocks nothing.
+    csrf(req, res, () => { reloadSettings(); return isAdmin(req) ? next() : res.status(403).json({ error: message }); });
   };
   // What the worker may block: an address the current report measures as a
   // candidate, named by the data transfer fault of an open incident that the
-  // policy and the switch let it repair. Each refusal says which of these failed.
+  // policy and the switch let it repair, and that accounts for a material part
+  // of the rise. And only so much of it: three blocks of its own at a time,
+  // never an address an administrator unblocked in the last 30 days, and not
+  // before somebody has said which outside addresses are ours. Each refusal
+  // says which of these failed. (The numbers: WORKER in shared/blocklist.js.)
   const workerMayBlock = (body) => {
     if (typeof body.address !== 'string') throw refusal(400, 'address is one IPv4 address');
     if (typeof body.incident !== 'string' || !/^[a-f0-9]{16}$/.test(body.incident)) throw refusal(400, 'incident is the id of the open incident this block is for');
+    // An empty never-block list means nobody has looked at this yet; one that cannot be read is refused by the guard rails below.
+    let never = null;
+    try { never = validNeverBlock(settings.aws.neverBlock); } catch { /* the guard rails say so */ }
+    if (never && !never.length) throw refusal(409, 'Not blocked: nobody has said yet which outside addresses are ours (settings: aws.neverBlock); until then an administrator blocks');
+    const lifted = blocklist.liftedByAdministrator(body.address);
+    if (lifted) throw refusal(409, `Not blocked: this address was lifted by an administrator on ${lifted.slice(0, 10)}; an administrator's unblock holds for ${WORKER.liftHoldsMs / 86400_000} days`);
+    if (blocklist.byWorker() >= WORKER.maxBlocks) throw refusal(409, `Not blocked: the worker's ${['no', 'one', 'two', 'three'][WORKER.maxBlocks] || WORKER.maxBlocks} blocks are in use; an administrator has to look`);
     const report = readJSON(join(awsDir, 'egress.json')), measured = report ? egressView(report, { full: true, now: clock() }) : null;
-    if (!measured || measured.stale) throw refusal(409, 'Not blocked: the data transfer report is missing or stale, and nothing in it can be acted on');
+    if (!measured || measured.stale || clock() - Date.parse(measured.at) > WORKER.reportMaxAgeMs)
+      throw refusal(409, `Not blocked: the data transfer report is missing or more than ${WORKER.reportMaxAgeMs / 60_000} minutes old, and the worker acts only on what is measured now`);
     if (!measured.peers.some((p) => p.candidate && p.address === body.address)) throw refusal(403, 'Not blocked: monitoring does not measure this address as a candidate now, and the triage worker blocks candidates only');
     // The same answer the worker reads its incidents from: what it may repair is decided there, once.
     const answer = triage.view({ full: true, control: () => loadControl(dataDir), maintenance: () => operationMaintenance(dataDir, settings, clock()) });
     if (answer.stale) throw refusal(409, 'Not blocked: monitoring is stale, and nothing moves on an old list');
     const incident = answer.incidents.find((i) => i.id === body.incident && i.state !== 'ended');
     if (!incident) throw refusal(403, 'Not blocked: no open incident has this id');
-    if (!incident.issues.some((i) => i.code === 'aws_egress' && Array.isArray(i.evidence?.peers) && i.evidence.peers.some((p) => p?.address === body.address)))
-      throw refusal(403, 'Not blocked: this incident has no data transfer fault that names this address');
+    const named = incident.issues.filter((i) => i.code === 'aws_egress' && Array.isArray(i.evidence?.peers)).flatMap((i) => i.evidence.peers).filter((p) => p?.address === body.address);
+    if (!named.length) throw refusal(403, 'Not blocked: this incident has no data transfer fault that names this address');
     if (incident.fixing !== 'on') throw refusal(403, 'Not blocked: repair is not switched on for this incident');
+    // A bystander that happens to be on three nodes is not what the rise is made of.
+    if (!named.some((p) => typeof p.share === 'number' && p.share >= WORKER.minShare))
+      throw refusal(403, `Not blocked: this address accounts for less than ${WORKER.minShare * 100}% of the rise; the worker blocks what the rise is made of, and an administrator decides the rest`);
   };
   const blockChanged = (res, status, body, entry) => {
     console.info(JSON.stringify({ ...entry, at: new Date(clock()).toISOString() }));
@@ -867,6 +886,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
       const unknown = Object.keys(body).find((k) => !fields.includes(k));
       if (unknown) throw refusal(400, req.worker && unknown === 'days' ? `the triage worker does not say how long a block lasts: it is ${DEFAULT_DAYS} days` : `unknown field ${JSON.stringify(unknown).slice(0, 40)}`);
       if (req.worker) workerMayBlock(body);
+      // Nobody blocks the address their own request comes from (req.ip: behind nginx, the client's, as for the rate limits).
+      else if (typeof body.address === 'string' && peerAddress(req.ip) === body.address.trim()) throw refusal(409, 'Not blocked: this is the address your own request comes from');
       const block = blocklist.add({ address: body.address, reason: body.reason, days: req.worker ? DEFAULT_DAYS : body.days, incident: req.worker ? body.incident : null,
         by: req.worker ? { worker: req.worker } : identity(req.session.user) }, { inventory: readJSON(join(awsDir, 'inventory.json')), neverBlock: settings.aws.neverBlock });
       blockChanged(res, 201, { block }, { event: 'aws-block-added', address: block.address, expiresAt: block.expiresAt, incident: block.incident, actor: block.by });
@@ -875,7 +896,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   app.delete('/api/aws/blocks/:address', (req, res, next) => (triage.workerOf(req.get('authorization'))
     ? res.status(403).json({ error: 'The triage worker blocks and cannot unblock; an administrator does' }) : blockAdmin(req, res, next, 'Only admins unblock an address')), (req, res) => {
     try {
-      blocklist.remove(req.params.address);
+      blocklist.remove(req.params.address, identity(req.session.user));
       blockChanged(res, 200, { removed: req.params.address }, { event: 'aws-block-removed', address: req.params.address, actor: identity(req.session.user) });
     } catch (e) { blockFailed(res, e); }
   });

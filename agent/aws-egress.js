@@ -123,7 +123,7 @@ export function egressPeers({ observations = [], inventory = null, now, neverBlo
     const hosts = [...e.hosts.values()].map((h) => ({ sentBytes: Math.min(h.sentBytes, HOST_CAP.sentBytes), blockBytes: Math.min(h.blockBytes, h.sentBytes, HOST_CAP.sentBytes), bytesPerSecond: Math.min(h.bytesPerSecond, HOST_CAP.bytesPerSecond) }));
     const counting = hosts.filter((h) => h.sentBytes >= COUNTING_HOST.sentBytes && h.bytesPerSecond >= COUNTING_HOST.bytesPerSecond);
     return { network: e.network, group: e.group, address: e.address, client: e.client, hosts: hosts.length, countingHosts: counting.length, sentBytes: sum(hosts.map((h) => h.sentBytes)), blockBytes: sum(hosts.map((h) => h.blockBytes)),
-      bytesPerSecond: Math.round(sum(hosts.map((h) => h.bytesPerSecond))), inbound: e.inbound, at: iso(e.at),
+      bytesPerSecond: Math.round(sum(hosts.map((h) => h.bytesPerSecond))), countingBytesPerSecond: Math.round(sum(counting.map((h) => h.bytesPerSecond))), inbound: e.inbound, at: iso(e.at),
       candidate: known && never !== null && isIP(e.address) === 4 && !ours.has(e.address) && outsideAddress(e.address) && !never.some((range) => inRange(e.address, range))
         // Three hosts each carried their share: three times what the third-largest of them sent is the 2 GB, so no one host can supply it.
         && counting.length >= CANDIDATE.hosts && CANDIDATE.hosts * counting.map((h) => h.sentBytes).sort((a, b) => b - a)[CANDIDATE.hosts - 1] >= CANDIDATE.sentBytes };
