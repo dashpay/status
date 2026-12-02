@@ -817,6 +817,65 @@ test('API tokens: an admin token changes the versions a new devnet starts with, 
   } finally { w.close(); }
 });
 
+test('API tokens: an admin token removes a known entry, and makes no other triage write', async () => {
+  const w = await start(9920871, [{ id: 77, login: 'op', role: 'operator', networks: ['*'] }]);
+  const info = console.info, logged = [];
+  try {
+    const file = join(w.dataDir, 'remediation-known.json');
+    // As the triage worker files them: an alarm it could do nothing about while repair was off.
+    const entry = (id) => ({ id, title: `disk alarm ${id}`, reason: 'the alarm flaps and repair is off', match: [{ domain: 'aws', scope: 'us-west-2', target: `host-${id}-diskspace`, code: 'aws_alarm', severity: 'warning' }],
+      covers: [], standing: false, until: null, by: 'infraclaw', worker: true, at: new Date().toISOString(), idleSince: null });
+    const A = 'aaaaaaaaaaaa', B = 'bbbbbbbbbbbb';
+    writeFileSync(file, JSON.stringify({ schemaVersion: 1, entries: [entry(A), entry(B)] }));
+    const ids = () => JSON.parse(readFileSync(file, 'utf8')).entries.map((e) => e.id);
+    const remove = (call, id, headers = {}) => call(`/api/remediation/known/${id}`, { method: 'DELETE', headers });
+    assert.equal((await remove(bot(w), A)).status, 401, 'signed out, no token');
+    const csrf = await w.login();
+    const issued = await issueToken(w, csrf, { label: 'admin bot', role: 'admin' });
+    const admin = bot(w, issued.token);
+    const operator = bot(w, (await issueToken(w, csrf, { label: 'operator bot', role: 'operator', networks: ['*'] })).token);
+    const viewer = bot(w, (await issueToken(w, csrf, { label: 'viewer bot', role: 'viewer', networks: ['*'] })).token);
+    for (const call of [operator, viewer]) {
+      const r = await remove(call, A);
+      assert.equal(r.status, 403);
+      assert.match((await r.json()).error, /Only admins/);
+    }
+    assert.equal((await remove(bot(w, 'dst_nope'), A)).status, 401, 'an unknown token is nobody');
+    assert.deepEqual(ids(), [A, B]);
+
+    // The admin token: no cookie, origin or CSRF value, and the log names the account and the token.
+    console.info = (line) => { try { logged.push(JSON.parse(line)); } catch { /* not ours */ } };
+    const gone = await remove(admin, A);
+    console.info = info;
+    assert.deepEqual([gone.status, await gone.json()], [200, { removed: A }]);
+    assert.deepEqual(ids(), [B]);
+    const line = logged.find((e) => e.event === 'triage-known-removed');
+    assert.deepEqual([line.entry, line.by, line.token], [A, 'someone', issued.id]);
+    assert.equal((await remove(admin, A)).status, 404, 'gone is gone');
+
+    // Everything else in triage and remediation still needs the signed-in account, or the worker's own token.
+    const pattern = { domain: 'aws', scope: 'us-west-2', target: 'host-c-diskspace', code: 'aws_alarm', severity: 'warning' };
+    const refused = [
+      ['POST', '/api/remediation/known', { reason: 'filed by a token', match: [pattern] }], ['PATCH', `/api/remediation/known/${B}`, { reason: 'reworded by a token' }],
+      ['PUT', '/api/remediation/incidents/ffffffffffffffff', { state: 'noted' }], ['POST', '/api/remediation/dispatch', { enabled: false }],
+    ];
+    for (const [method, path, body] of refused) {
+      const r = await admin(path, { method, body: JSON.stringify(body) });
+      assert.equal(r.status, 403, `${method} ${path}`);
+      assert.match((await r.json()).error, /signed-in account/, `${method} ${path}`);
+    }
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).entries.map((e) => [e.id, e.reason]), [[B, 'the alarm flaps and repair is off']]);
+
+    // The signed-in administrator removes one as before: with the CSRF value, and no token in the log.
+    assert.equal((await w.req(`/api/remediation/known/${B}`, { method: 'DELETE' })).status, 403, 'no CSRF token');
+    console.info = (line2) => { try { logged.push(JSON.parse(line2)); } catch { /* not ours */ } };
+    assert.equal((await w.req(`/api/remediation/known/${B}`, { method: 'DELETE', headers: { 'x-csrf-token': csrf } })).status, 200);
+    console.info = info;
+    assert.deepEqual(ids(), []);
+    assert.equal('token' in logged.find((e) => e.entry === B), false);
+  } finally { console.info = info; w.close(); }
+});
+
 test('API tokens narrow their account: role, networks, expiry, and the account losing access', async () => {
   let now = Date.now();
   const w = await start(9920871, [{ id: 77, login: 'op', role: 'operator', networks: ['testnet'] }], { clock: () => now });

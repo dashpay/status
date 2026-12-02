@@ -709,7 +709,11 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // from a signed-in administrator or from the worker, which presents a token
   // of its own (TRIAGE_WORKERS_FILE) and is no account: it reaches these
   // routes and nothing else. Only an administrator removes a known entry, so
-  // the worker can file a thing away and cannot quietly bring it back.
+  // the worker can file a thing away and cannot quietly bring it back. The
+  // administrator may be an admin API token: an entry the worker filed while it
+  // could repair nothing keeps hiding its fault once repair is switched on, and
+  // taking it away should not wait for a browser session. Filing and changing
+  // entries, the switch and the policy stay with the signed-in account.
   const triageActor = (req, res, next) => {
     const worker = triage.workerOf(req.get('authorization'));
     if (worker) { req.actor = worker; req.worker = true; return next(); }
@@ -732,7 +736,10 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   });
   app.post('/api/remediation/known', triageActor, (req, res) => triaged(res, () => ({ entry: triage.file(req.body, req.actor, { worker: !!req.worker }) }), 201));
   app.patch('/api/remediation/known/:id', triageActor, (req, res) => triaged(res, () => ({ entry: triage.attach(req.params.id, req.body, req.actor, { worker: !!req.worker }) })));
-  app.delete('/api/remediation/known/:id', ...adminWrite, (req, res) => triaged(res, () => { triage.remove(req.params.id, req.session.user.login); return { removed: req.params.id }; }));
+  app.delete('/api/remediation/known/:id', (req, res, next) => { const s = principal(req); if (!s) return res.status(401).json({ error: 'Sign in required' }); req.session = s; next(); }, csrf, (req, res) => {
+    if (!isAdmin(req)) return res.status(403).json({ error: 'Only admins remove a known entry' });
+    triaged(res, () => { triage.remove(req.params.id, req.session.user.login, req.session.user.token); return { removed: req.params.id }; });
+  });
   app.put('/api/remediation/incidents/:id', triageActor, (req, res) => triaged(res, () => triage.report(req.params.id, req.body, req.actor)));
 
   // Infrastructure pages: full detail for any account with access; otherwise a
