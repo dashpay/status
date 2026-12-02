@@ -5,7 +5,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { readJSON, writeAtomic } from '../shared/settings.js';
-import { activeBlocks, addressesInPlace, blockRefusal, cleanReason, placed, readBlocklist, readBlockState, stateErrors, unownedDenies, DEFAULT_DAYS, LIFTED_KEEP_MS, LIFTED_MAX, MAX_BLOCKS, MAX_DAYS, MAX_REASON, WORKER } from '../shared/blocklist.js';
+import { activeBlocks, addressesInPlace, blockRefusal, cleanReason, placed, readBlocklist, readBlockState, stateErrors, unownedDenies, untaggedAcls, DEFAULT_DAYS, LIFTED_KEEP_MS, LIFTED_MAX, MAX_BLOCKS, MAX_DAYS, MAX_REASON, WORKER } from '../shared/blocklist.js';
 
 // The agent makes a pass every ten minutes, and at once when the list changed.
 export const STATE_STALE_MS = 30 * 60_000;
@@ -21,9 +21,11 @@ export function createBlocklist({ dataDir, clock = Date.now }) {
     const list = load(), now = clock();
     if (!list && existsSync(path)) throw refusal(409, 'the block list file cannot be read; repair or remove it first');
     // A block that has run out is dropped whenever the list is written, and goes on record as
-    // lifted: that record is what tells the agent the deny is the console's to remove.
+    // lifted: that record is what tells the agent the deny is the console's to remove. It is
+    // dated when the block ran out, not when this was noticed: the agent applies a lift once, and
+    // knows this one as the lift it applied when the time ran out (shared/blocklist.js, lifts).
     const blocks = activeBlocks(list, now), kept = new Set(blocks.map((b) => b.address));
-    const ran = (list?.blocks || []).filter((b) => !kept.has(b.address)).map((b) => ({ address: b.address, at: iso(now), by: { expiry: true } }));
+    const ran = (list?.blocks || []).filter((b) => !kept.has(b.address)).map((b) => ({ address: b.address, at: b.expiresAt, by: { expiry: true } }));
     return { seq: list?.seq || 0, blocks, lifted: [...ran, ...(list?.lifted || [])] };
   };
   // What was lifted is kept for 90 days, the newest 200, and never for an address that is blocked again.
@@ -71,8 +73,9 @@ export function createBlocklist({ dataDir, clock = Date.now }) {
       blocks: blocks.map((b) => ({ ...b, ...placed(state, b.address) })),
       applied: state ? { at: state.at, seq: state.seq, current: state.seq === list?.seq, stale: age > STATE_STALE_MS || age < -60_000, acls: placed(state, '').acls,
         errors: stateErrors(state), refused: state.refused, foreign: state.regions.reduce((n, r) => n + r.acls.reduce((m, a) => m + a.foreign.length, 0), 0), lingering,
-        // Regions the last pass could not read (what is shown of them is from the pass before), and denies in place that the list has no record of.
-        unread: state.regions.filter((r) => !r.read).map((r) => r.region), unowned: unownedDenies(state).slice(0, 100) } : null };
+        // Regions the last pass could not read (what is shown of them is from the pass before), denies in place that the list has
+        // no record of, and ACLs that hold denies of the list and have lost the tag: the console can see those and not change them.
+        unread: state.regions.filter((r) => !r.read).map((r) => r.region), unowned: unownedDenies(state).slice(0, 100), untagged: untaggedAcls(state).slice(0, 100) } : null };
   }
   return { add, remove, view, active, liftedByAdministrator, blocked: () => new Set(active().map((b) => b.address)),
     byWorker: () => active().filter((b) => typeof b.by.worker === 'string').length };

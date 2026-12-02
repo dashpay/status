@@ -93,7 +93,9 @@ export function validateSettings(input) {
   if (!s.aws || !/^\d{12}$/.test(s.aws.accountId) || !/^[a-z]{2}(-[a-z]+)+-\d$/.test(s.aws.region) || !s.aws.tagKey || !s.aws.stateTable) throw new Error('aws account/region/tagKey/stateTable required');
   // Optional: addresses and ranges that are ours although this AWS account does
   // not list them. Nothing inside is ever a candidate (shared/egress.js). Left out when not set.
-  if (s.aws.neverBlock !== undefined) s.aws.neverBlock = validNeverBlock(s.aws.neverBlock);
+  // NEVER_BLOCK_UNREADABLE stands for a list in the file that could not be read (readSettings):
+  // it passes as it is, so that a change to something else can be saved (saveSettings).
+  if (s.aws.neverBlock !== undefined && s.aws.neverBlock !== NEVER_BLOCK_UNREADABLE) s.aws.neverBlock = validNeverBlock(s.aws.neverBlock);
   if (!Array.isArray(s.operators) || !s.operators.length) throw new Error('At least one user is required');
   const ids = new Set();
   for (const o of s.operators) {
@@ -235,9 +237,11 @@ export function loadSettings(path) { return readSettings(path).settings; }
 // with it. When it alone does not validate, the rest of the file stands
 // (`fromFile` true) and `aws.neverBlock` is NEVER_BLOCK_UNREADABLE: no list at
 // all, which every reader takes as "cannot be read" (nothing is a candidate,
-// nothing is blocked, lifting goes on), and never as an empty list. A save is
-// refused until it is corrected in the file. `fileMissing`: there is no
-// settings.json (a new installation), which is not the same as one that cannot be read.
+// nothing is blocked, lifting goes on), and never as an empty list. A save of
+// anything else carries the list through as the file has it (saveSettings);
+// only a save that itself sets a list that is none is refused. `fileMissing`:
+// there is no settings.json (a new installation), which is not the same as
+// one that cannot be read.
 export const NEVER_BLOCK_UNREADABLE = 'unreadable';
 export function readSettings(path) {
   let settings, fromFile = true, fileMissing = false, registry = {}, registryRead = true, raw = null;
@@ -306,7 +310,18 @@ export function saveSettings(path, settings) {
   // Console devnets live in devnets.json; saving must not freeze their entries.
   const registry = readJSON(join(dirname(path), 'devnets.json'), {});
   valid.networks = valid.networks.filter((n) => !(n.kind === 'dashnet' && registry[n.name]));
-  writeAtomic(path, JSON.stringify(valid, null, 2));
+  // A never-block list that could not be read is not this save's to change: what the file holds
+  // is written back untouched (somebody has to correct it, and needs to see it), and it stays
+  // "cannot be read" to everybody. Taking somebody's access away must not wait for that.
+  let written = valid;
+  if (valid.aws.neverBlock === NEVER_BLOCK_UNREADABLE) {
+    const onDisk = readJSON(path)?.aws;
+    if (onDisk === null || typeof onDisk !== 'object' || Array.isArray(onDisk)) throw new Error('aws.neverBlock cannot be carried over: settings.json cannot be read');
+    written = { ...valid, aws: { ...valid.aws, neverBlock: onDisk.neverBlock } };
+    // And should the file's list be in order after all (corrected a moment ago), it is the list again.
+    try { valid.aws.neverBlock = validNeverBlock(onDisk.neverBlock); if (onDisk.neverBlock === undefined) delete valid.aws.neverBlock; } catch { /* still not a list */ }
+  }
+  writeAtomic(path, JSON.stringify(written, null, 2));
   return mergeDevnets(valid, registry);
 }
 

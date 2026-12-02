@@ -100,13 +100,25 @@ export function probePeer(p) {
 export function reportPeer(p) {
   const address = peerAddress(p?.address), hosts = count(p?.hosts), sentBytes = count(p?.sentBytes), bytesPerSecond = count(p?.bytesPerSecond);
   if (!address || !is(GROUP, p.network) || hosts === null || sentBytes === null || bytesPerSecond === null) return null;
+  // `regions`: what its counting hosts measured in each region, never more than the whole says.
+  const seen = new Set();
+  const regions = list(p.regions).filter((r) => is(REGION, r.region) && !seen.has(r.region) && seen.add(r.region) && Number.isInteger(r.countingHosts) && r.countingHosts > 0 && count(r.sentBytes) !== null && count(r.bytesPerSecond) !== null).slice(0, 40)
+    .map((r) => ({ region: r.region, countingHosts: Math.min(hosts, r.countingHosts), sentBytes: Math.min(sentBytes, r.sentBytes), bytesPerSecond: Math.min(bytesPerSecond, r.bytesPerSecond) }));
   return { network: p.network, group: is(GROUP, p.group) ? p.group : p.network, address, client: client(p.client), hosts, countingHosts: Math.min(hosts, count(p.countingHosts) ?? 0),
-    sentBytes, blockBytes: count(p.blockBytes) ?? 0, bytesPerSecond, countingBytesPerSecond: Math.min(bytesPerSecond, count(p.countingBytesPerSecond) ?? 0), inbound: p.inbound === true, at: time(p.at),
+    sentBytes, blockBytes: count(p.blockBytes) ?? 0, bytesPerSecond, regions, inbound: p.inbound === true, at: time(p.at),
     candidate: p.candidate === true && isIP(address) === 4 };
 }
-// How much of a group's rise one peer accounts for, 0 to 1 to two decimals: what its counting
-// hosts send it in six hours at the rate they measured, over the bytes the group is above what was expected.
-export const peerShare = (peer, excessBytes) => (count(excessBytes) > 0 ? Math.min(1, Math.round((count(peer?.countingBytesPerSecond) ?? 0) * 6 * 3600 / excessBytes * 100) / 100) : 0);
+// A peer is in the evidence of a group (one network in one region) when this many of its counting
+// hosts are in that region: the same three that make a candidate (agent/aws-egress.js, CANDIDATE).
+export const EVIDENCE_HOSTS = 3;
+// What a peer's counting hosts in one region measured (`regions` of the report's peer), or null when there are too few of them there.
+export const peerIn = (peer, region) => (Array.isArray(peer?.regions) ? peer.regions.find((r) => r?.region === region && r.countingHosts >= EVIDENCE_HOSTS) : null) || null;
+// How much of a group's rise an address would explain at the rate it is taking now, 0 to 1, to four
+// decimals and never rounded up: the bytes per second its counting hosts in that region measured, for
+// six hours, over the bytes the group is above what was expected. It compares a rate with a rise. It
+// does not say the address caused the rise: a connection that is twenty minutes old and fast reads the
+// same as one that has been taking for six hours. `takenBytes` (what those hosts have sent it) says which.
+export const peerShare = (here, excessBytes) => (count(excessBytes) > 0 ? Math.min(1, Math.floor((count(here?.bytesPerSecond) ?? 0) * 6 * 3600 * 1e4 / excessBytes) / 1e4) : 0);
 
 const STATES = ['normal', 'above', 'high', 'learning'];
 const series = (v, size) => (Array.isArray(v) ? v.slice(-size).map((x) => count(x) ?? 0) : []);

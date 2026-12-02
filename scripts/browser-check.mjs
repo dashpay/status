@@ -199,7 +199,8 @@ try {
     sent(350e9, { group: 'testnet', last24hBytes: 1070e9, recent6hBytes: 267.5e9, ratio: 3.06, excessBytes: 180e9, state: 'above', since: hour(30), daily: Array.from({ length: 15 }, (_, d) => (d < 13 ? 350e9 : 1070e9)),
       top: [{ id: 'i-0123456789abcdef0', name: 'dn-testnet-hp-masternode-13', recent6hBytes: 20e9, expected6hBytes: 2e9 }] }),
     sent(12e9, { group: 'devnet-moutai', instances: 9 }), sent(null, { group: 'devnet-new', instances: 4, last24hBytes: 3e9, recent6hBytes: 1e9, expected6hBytes: null, ratio: null, excessBytes: null, state: 'learning', daily: [...new Array(12).fill(0), 2e9, 3e9, 3e9] })],
-  peers: [{ network: 'testnet', group: 'testnet', address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000, inbound: true, at, candidate: true },
+  peers: [{ network: 'testnet', group: 'testnet', address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000,
+    regions: [{ region: 'us-west-2', countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000 }], inbound: true, at, candidate: true },
     { network: 'testnet', group: 'testnet', address: '203.0.113.99', client: 'DashCore:23.1.8', hosts: 1, sentBytes: 1e9, blockBytes: 1e9, bytesPerSecond: 90_000, inbound: false, at, candidate: false }] }));
   for (const [label, viewport] of [['desktop', { width: 1600, height: 1000 }], ['mobile', { width: 390, height: 844 }]]) {
     await page.setViewportSize(viewport);
@@ -234,12 +235,14 @@ try {
       const aclState = (id, more = {}) => ({ id: `acl-0000000${id}`, vpcId: `vpc-0000000${id}`, inbound: ['203.0.113.7'], outbound: ['203.0.113.7'], foreign: [], unowned: [], errors: [], ...more });
       const handMade = [{ number: 10, direction: 'inbound', address: '198.18.0.9' }, { number: 10, direction: 'outbound', address: '198.18.0.9' }];
       writeFileSync(join(dataDir, 'aws', 'blocklist-state.json'), JSON.stringify({ at: new Date().toISOString(), seq: 1, errors: [], refused: [], regions: [
-        { region: 'us-west-2', read: true, errors: [], acls: [aclState(1), aclState(2, { foreign: [{ number: 5, direction: 'inbound' }], unowned: handMade })] }, { region: 'eu-west-1', read: false, errors: ['RequestExpired'], acls: [] }] }));
+        { region: 'us-west-2', read: true, errors: [], acls: [aclState(1), aclState(2, { foreign: [{ number: 5, direction: 'inbound' }], unowned: handMade }), aclState(3, { untagged: true, errors: ['NetworkAclNotTagged'] })] },
+        { region: 'eu-west-1', read: false, errors: ['RequestExpired'], acls: [] }] }));
       await blockRow.getByText('in place on 2 of 2 network ACLs').waitFor();
     }
     const blockedText = await page.locator('[data-blocked]').innerText();
     for (const shown of ['203.0.113.7', 'fixture-operator', 'pulls blocks from each', 'in place on 2 of 2 network ACLs', '1 other entry in rules 1 to 40 left alone', 'eu-west-1: RequestExpired', 'not read on the last pass, shown as last seen: eu-west-1',
-      'In place, not on the list', '198.18.0.9 on acl-00000002 in us-west-2 (rule 10 inbound, rule 10 outbound)']) assert.ok(blockedText.includes(shown), `blocked addresses, for an administrator: ${shown}`);
+      'In place, not on the list', '198.18.0.9 on acl-00000002 in us-west-2 (rule 10 inbound, rule 10 outbound)', 'No longer tagged for the list, and still holding its denies', 'acl-00000003 in us-west-2 (203.0.113.7)'])
+      assert.ok(blockedText.includes(shown), `blocked addresses, for an administrator: ${shown}`);
     assert.equal(await page.locator('[data-block]').count(), 1, 'what is in place and not on the list is no block of the list, and has no Unblock');
     assert.ok(await blockRow.getByRole('button', { name: 'Unblock' }).isVisible());
     await page.screenshot({ path: `artifacts/aws-${label}.png`, fullPage: true });

@@ -12,7 +12,7 @@ import { readdirSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { readJSON, writeAtomic } from '../shared/settings.js';
-import { GROUP, inRange, is, knowsInstances, knowsOurs, ourAddresses, outsideAddress, probePeer, validNeverBlock } from '../shared/egress.js';
+import { GROUP, REGION, inRange, is, knowsInstances, knowsOurs, ourAddresses, outsideAddress, probePeer, validNeverBlock } from '../shared/egress.js';
 import { classify, networkOfName } from './discover.js';
 
 export const HOUR_MS = 3600_000;
@@ -100,6 +100,8 @@ export function networkOf(instance, tags = [], tagKey = 'DashNetwork') {
 // offered for blocking, and a candidate is a measurement, not a verdict.
 export function egressPeers({ observations = [], inventory = null, now, neverBlock = [] }) {
   const ours = ourAddresses(inventory), known = knowsOurs(inventory, now), seen = new Map();
+  // Where each host is: a network in two regions is two groups, and each is compared with what its own hosts measured.
+  const regionOf = new Map(list(inventory?.instances).filter((i) => typeof i.id === 'string' && is(REGION, i.region)).map((i) => [i.id, i.region]));
   // A never-block list that cannot be read protects everything.
   let never = null;
   try { never = validNeverBlock(neverBlock); } catch { /* no candidates */ }
@@ -112,7 +114,7 @@ export function egressPeers({ observations = [], inventory = null, now, neverBlo
       const e = seen.get(key) || { network: o.network, group: is(GROUP, o.group) ? o.group : o.network, address: p.address, client: p.client, largest: -1, hosts: new Map(), inbound: false, at: 0 };
       // Several connections from one address may name different clients: the largest one's is kept.
       if (p.sentBytes > e.largest) Object.assign(e, { largest: p.sentBytes, client: p.client });
-      const h = e.hosts.get(host) || { sentBytes: 0, blockBytes: 0, bytesPerSecond: 0 };
+      const h = e.hosts.get(host) || { sentBytes: 0, blockBytes: 0, bytesPerSecond: 0, region: regionOf.get(o.instanceId) || null };
       h.sentBytes += p.sentBytes; h.blockBytes += p.blockBytes; h.bytesPerSecond += p.seconds > 0 ? p.sentBytes / p.seconds : 0;
       e.hosts.set(host, h);
       e.inbound ||= p.inbound; e.at = Math.max(e.at, at);
@@ -120,10 +122,16 @@ export function egressPeers({ observations = [], inventory = null, now, neverBlo
     }
   }
   const peers = [...seen.values()].map((e) => {
-    const hosts = [...e.hosts.values()].map((h) => ({ sentBytes: Math.min(h.sentBytes, HOST_CAP.sentBytes), blockBytes: Math.min(h.blockBytes, h.sentBytes, HOST_CAP.sentBytes), bytesPerSecond: Math.min(h.bytesPerSecond, HOST_CAP.bytesPerSecond) }));
+    const hosts = [...e.hosts.values()].map((h) => ({ region: h.region, sentBytes: Math.min(h.sentBytes, HOST_CAP.sentBytes), blockBytes: Math.min(h.blockBytes, h.sentBytes, HOST_CAP.sentBytes), bytesPerSecond: Math.min(h.bytesPerSecond, HOST_CAP.bytesPerSecond) }));
     const counting = hosts.filter((h) => h.sentBytes >= COUNTING_HOST.sentBytes && h.bytesPerSecond >= COUNTING_HOST.bytesPerSecond);
+    // What its counting hosts measured, region by region: how many, what they have sent it, and at what rate. A host the inventory
+    // does not place is in no region.
+    const regions = [...new Set(counting.map((h) => h.region).filter(Boolean))].sort().map((region) => {
+      const here = counting.filter((h) => h.region === region);
+      return { region, countingHosts: here.length, sentBytes: sum(here.map((h) => h.sentBytes)), bytesPerSecond: Math.round(sum(here.map((h) => h.bytesPerSecond))) };
+    });
     return { network: e.network, group: e.group, address: e.address, client: e.client, hosts: hosts.length, countingHosts: counting.length, sentBytes: sum(hosts.map((h) => h.sentBytes)), blockBytes: sum(hosts.map((h) => h.blockBytes)),
-      bytesPerSecond: Math.round(sum(hosts.map((h) => h.bytesPerSecond))), countingBytesPerSecond: Math.round(sum(counting.map((h) => h.bytesPerSecond))), inbound: e.inbound, at: iso(e.at),
+      bytesPerSecond: Math.round(sum(hosts.map((h) => h.bytesPerSecond))), regions, inbound: e.inbound, at: iso(e.at),
       candidate: known && never !== null && isIP(e.address) === 4 && !ours.has(e.address) && outsideAddress(e.address) && !never.some((range) => inRange(e.address, range))
         // Three hosts each carried their share: three times what the third-largest of them sent is the 2 GB, so no one host can supply it.
         && counting.length >= CANDIDATE.hosts && CANDIDATE.hosts * counting.map((h) => h.sentBytes).sort((a, b) => b - a)[CANDIDATE.hosts - 1] >= CANDIDATE.sentBytes };

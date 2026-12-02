@@ -21,7 +21,7 @@ import { loadControl, setDispatch, updatePolicy } from './remediation-control.js
 import { clearActivity, loadActivity } from './remediation-activity.js';
 import { egressView, publicInventory } from './aws-public.js';
 import { createBlocklist, refusal } from './blocklist.js';
-import { DEFAULT_DAYS, WORKER } from '../shared/blocklist.js';
+import { WORKER } from '../shared/blocklist.js';
 import { peerAddress, validNeverBlock } from '../shared/egress.js';
 import { COMPONENTS, COMPONENT_REPOS, accessFor, adminFor, keepNewerDevnetVersions, memberOf, operatorFor, patchDevnetVersions, readJSON, readSettings, saveSettings, validateSettings, writeAtomic } from '../shared/settings.js';
 import { expectations } from '../shared/monitoring.js';
@@ -860,9 +860,14 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     const named = incident.issues.filter((i) => i.code === 'aws_egress' && Array.isArray(i.evidence?.peers)).flatMap((i) => i.evidence.peers).filter((p) => p?.address === body.address);
     if (!named.length) throw refusal(403, 'Not blocked: this incident has no data transfer fault that names this address');
     if (incident.fixing !== 'on') throw refusal(403, 'Not blocked: repair is not switched on for this incident');
-    // A bystander that happens to be on three nodes is not what the rise is made of.
-    if (!named.some((p) => typeof p.share === 'number' && p.share >= WORKER.minShare))
-      throw refusal(403, `Not blocked: this address accounts for less than ${WORKER.minShare * 100}% of the rise; the worker blocks what the rise is made of, and an administrator decides the rest`);
+    // A bystander that happens to be on three nodes is not what the rise is made of: at the rate it is taking, the address would
+    // explain a fifth of the rise of the group it is measured in (each fault is one network in one region, and carries its own
+    // figures). And a rate alone is not enough: a connection that is twenty minutes old and fast has that rate too, so the nodes
+    // there must really have sent it 5 GB. Neither is proof; together they are what the owner asked the worker to act on.
+    const weighed = named.filter((p) => typeof p.share === 'number' && p.share >= WORKER.minShare);
+    if (!weighed.length) throw refusal(403, `Not blocked: at the rate it is taking, this address would explain less than ${WORKER.minShare * 100}% of the rise; the worker blocks what the rise is made of, and an administrator decides the rest`);
+    if (!weighed.some((p) => typeof p.takenBytes === 'number' && p.takenBytes >= WORKER.minTakenBytes))
+      throw refusal(403, `Not blocked: the nodes that measure this address have sent it less than ${WORKER.minTakenBytes / 1e9} GB so far; a fast connection that is young is not yet what the rise is made of`);
   };
   const blockChanged = (res, status, body, entry) => {
     console.info(JSON.stringify({ ...entry, at: new Date(clock()).toISOString() }));
@@ -884,11 +889,13 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
       const body = req.body, fields = req.worker ? ['address', 'incident', 'reason'] : ['address', 'reason', 'days'];
       if (body === null || typeof body !== 'object' || Array.isArray(body)) throw refusal(400, 'a JSON object is needed');
       const unknown = Object.keys(body).find((k) => !fields.includes(k));
-      if (unknown) throw refusal(400, req.worker && unknown === 'days' ? `the triage worker does not say how long a block lasts: it is ${DEFAULT_DAYS} days` : `unknown field ${JSON.stringify(unknown).slice(0, 40)}`);
+      if (unknown) throw refusal(400, req.worker && unknown === 'days' ? `the triage worker does not say how long a block lasts: it is ${WORKER.days} days` : `unknown field ${JSON.stringify(unknown).slice(0, 40)}`);
+      // Nobody blocks the address their own request comes from, the worker no more than an administrator. `req.ip` is the
+      // client's as nginx hands it on, as for the rate limits: nginx is the one proxy hop here, and a second hop in front
+      // of it (a CDN, another balancer) would make this the address of that hop and is not provided for.
+      if (typeof body.address === 'string' && peerAddress(req.ip) === body.address.trim()) throw refusal(409, 'Not blocked: this is the address your own request comes from');
       if (req.worker) workerMayBlock(body);
-      // Nobody blocks the address their own request comes from (req.ip: behind nginx, the client's, as for the rate limits).
-      else if (typeof body.address === 'string' && peerAddress(req.ip) === body.address.trim()) throw refusal(409, 'Not blocked: this is the address your own request comes from');
-      const block = blocklist.add({ address: body.address, reason: body.reason, days: req.worker ? DEFAULT_DAYS : body.days, incident: req.worker ? body.incident : null,
+      const block = blocklist.add({ address: body.address, reason: body.reason, days: req.worker ? WORKER.days : body.days, incident: req.worker ? body.incident : null,
         by: req.worker ? { worker: req.worker } : identity(req.session.user) }, { inventory: readJSON(join(awsDir, 'inventory.json')), neverBlock: settings.aws.neverBlock });
       blockChanged(res, 201, { block }, { event: 'aws-block-added', address: block.address, expiresAt: block.expiresAt, incident: block.incident, actor: block.by });
     } catch (e) { blockFailed(res, e); }

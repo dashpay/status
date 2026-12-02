@@ -284,7 +284,7 @@ function BlockAddress({ address, reload }) {
 function Blocked({ blocks, now, admin, reload }) {
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
-  if (!blocks?.count && !blocks?.applied?.lingering?.length && !blocks?.applied?.unowned?.length) return null;
+  if (!blocks?.count && !blocks?.applied?.lingering?.length && !blocks?.applied?.unowned?.length && !blocks?.applied?.untagged?.length) return null;
   if (blocks.public) return <div className="mt-2 text-[12px] text-dim" data-blocked-count>{blocks.count} address{blocks.count === 1 ? '' : 'es'} blocked at the network ACLs</div>;
   const applied = blocks.applied;
   const unblock = async (b) => {
@@ -330,6 +330,12 @@ function Blocked({ blocks, now, admin, reload }) {
           {applied.refused.length > 0 && <span className="lv-warn mr-3">not applied, ours or protected now: <span className="mono">{applied.refused.join(', ')}</span></span>}
           {applied.lingering.length > 0 && <span className="lv-warn mr-3">unblocked and still denied: <span className="mono">{applied.lingering.join(', ')}</span></span>}
           {applied.foreign > 0 && <span>{applied.foreign} other {applied.foreign === 1 ? 'entry' : 'entries'} in rules 1 to 40 left alone</span>}
+        </div>
+      )}
+      {applied?.untagged.length > 0 && (
+        <div className="mt-1 text-[11.5px] text-dim" data-untagged>
+          <span className="lv-warn">No longer tagged for the list, and still holding its denies</span> (the console can see them and cannot remove them: tag the ACL again, or delete them by hand):{' '}
+          <span className="mono">{applied.untagged.slice(0, 8).map((u) => `${u.acl} in ${u.region} (${u.addresses.join(', ')})`).join(' · ')}</span>
         </div>
       )}
       {unowned.length > 0 && (

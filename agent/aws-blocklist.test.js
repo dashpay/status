@@ -22,16 +22,23 @@ const block = (address, more = {}) => ({ address, addedAt: at, by: who, reason: 
 const lift = (address, more = {}) => ({ address, at, by: who, ...more });
 const instance = (region, n = 1, more = {}) => ({ region, id: `i-000000000000000${n}`, state: 'running', publicIp: `198.51.100.${n}`, privateIp: `10.0.0.${n}`, ...more });
 
-// EC2 as far as network ACLs go: it keeps the entries, answers the tag filter, and `calls` is every request in order.
-// `everything`: an account that answers with ACLs the filter did not ask for.
+// EC2 as far as network ACLs go: it keeps the entries, answers the tag filter or a question by id, and `calls` is every request
+// in order (for a look by id, the id). `everything`: an account that answers with ACLs the filter did not ask for.
 function account(acls, { fail = () => null, pageSize = 100, everything = false } = {}) {
   const calls = [];
   const ec2 = (region) => ({ send: async (command, options) => {
     const op = command.constructor.name.replace(/Command$/, ''), input = command.input;
-    calls.push([region, op, op === 'DescribeNetworkAcls' ? (input.NextToken ?? null) : `${input.NetworkAclId} ${input.Egress ? 'out' : 'in'} ${input.RuleNumber}${input.CidrBlock ? ` ${input.RuleAction} ${input.Protocol} ${input.CidrBlock}` : ''}`]);
+    calls.push([region, op, op === 'DescribeNetworkAcls' ? (input.NetworkAclIds?.join(',') ?? input.NextToken ?? null) : `${input.NetworkAclId} ${input.Egress ? 'out' : 'in'} ${input.RuleNumber}${input.CidrBlock ? ` ${input.RuleAction} ${input.Protocol} ${input.CidrBlock}` : ''}`]);
     assert.ok(options.abortSignal instanceof AbortSignal);
     const failure = fail(region, op, input);
     if (failure) throw Object.assign(new Error('a message with details that must not be kept'), { name: failure });
+    if (op === 'DescribeNetworkAcls' && input.NetworkAclIds) {
+      // By id, any ACL is read, tagged or not: reading is not bound to the tag. One that does not exist is an error, as at AWS.
+      assert.deepEqual([input.Filters, input.NetworkAclIds.length], [undefined, 1], 'one ACL, asked for by its id alone');
+      const byId = (acls[region] || []).filter((a) => input.NetworkAclIds.includes(a.NetworkAclId));
+      if (!byId.length) throw Object.assign(new Error('The networkAcl ID does not exist'), { name: 'InvalidNetworkAclID.NotFound' });
+      return { NetworkAcls: structuredClone(byId) };
+    }
     if (op === 'DescribeNetworkAcls') {
       assert.deepEqual(input.Filters, [{ Name: 'tag:DashStatusBlocklist', Values: ['managed'] }], 'only the tagged ACLs are asked for');
       const mine = (acls[region] || []).filter((a) => everything || a.Tags.some((t) => t.Key === 'DashStatusBlocklist' && t.Value === 'managed')), from = Number(input.NextToken || 0);
@@ -83,7 +90,7 @@ test('one address: a rule somebody made by hand is adopted as it is, and a tagge
   assert.deepEqual(aws.calls, [['us-west-2', 'DescribeNetworkAcls', null],
     ['us-west-2', 'CreateNetworkAclEntry', `acl-00000002 in 1 deny -1 ${taker}/32`], ['us-west-2', 'CreateNetworkAclEntry', `acl-00000002 out 1 deny -1 ${taker}/32`]],
   'nothing is done to the ACL that has it at rule 10; the other gets the lowest free number, inbound then outbound');
-  assert.deepEqual(f.state(), { at, seq: 7, errors: [], refused: [], regions: [{ region: 'us-west-2', read: true, errors: [], acls: [
+  assert.deepEqual(f.state(), { at, seq: 7, errors: [], refused: [], lifted: [], regions: [{ region: 'us-west-2', read: true, errors: [], acls: [
     { id: 'acl-00000001', vpcId: 'vpc-00000001', inbound: [taker], outbound: [taker], foreign: [], unowned: [], errors: [] },
     { id: 'acl-00000002', vpcId: 'vpc-00000002', inbound: [taker], outbound: [taker], foreign: [], unowned: [], errors: [] }] }] });
   if (process.platform !== 'win32') assert.equal(statSync(join(f.dataDir, 'aws', 'blocklist-state.json')).mode & 0o777, 0o600);
@@ -266,6 +273,138 @@ test('a region that could not be read keeps its record: a deny that was in place
   assert.deepEqual(aws.calls.map((c) => c[0]), ['us-west-2']);
 });
 
+test('a lift is applied once: when no deny of the address is left it is finished, and a deny made afterwards is somebody else\'s', async (t) => {
+  const world = { 'us-west-2': [acl(1, pair(1)), acl(2, pair(1))] }, DAYS = 86400_000;
+  const f = fixture(t, { blocks: [block(taker)] }), aws = account(world);
+  let time = now;
+  const reconciler = createAwsBlocklist({ dataDir: f.dataDir, clock: () => time, ec2: aws.ec2 });
+  const next = async (ms) => { time += ms; f.scanned({}, time); aws.calls.length = 0; await reconciler.tick(); return f.state(); };
+  assert.deepEqual((await next(0)).lifted, []);
+  // Unblocked: the denies are removed, and the lift is on record as finished, by its address and its date.
+  const first = lift(taker, { at: new Date(now + 30_000).toISOString() });
+  f.list([], 2, [first]);
+  let state = await next(60_000);
+  assert.deepEqual([aws.changes().length, aws.low('us-west-2', 0), aws.low('us-west-2', 1), state.lifted], [4, [], [], [{ address: taker, at: first.at }]]);
+  // Twenty days later somebody denies the same address by hand, at rule 15. The lift is not applied a second time: the rule stays, and is nobody's.
+  world['us-west-2'][0].Entries.push(...pair(15));
+  for (const later of [20 * DAYS, PASS_MS, 30 * DAYS]) {
+    state = await next(later);
+    assert.deepEqual([aws.changes(), aws.low('us-west-2', 0), state.regions[0].acls[0].unowned, state.lifted],
+      [[], [`in 15 deny ${taker}/32`, `out 15 deny ${taker}/32`], [{ number: 15, direction: 'inbound', address: taker }, { number: 15, direction: 'outbound', address: taker }], [{ address: taker, at: first.at }]]);
+  }
+  // Blocked again: the rule made by hand is adopted (it is the console's from now on), and the old lift is forgotten with the list's record of it.
+  f.list([block(taker, { expiresAt: null })], 3, []);
+  state = await next(60_000);
+  assert.deepEqual([aws.changes(), state.lifted, state.regions[0].acls.map((a) => [a.inbound, a.unowned])], [[`Create acl-00000002 in 1 deny -1 ${taker}/32`, `Create acl-00000002 out 1 deny -1 ${taker}/32`], [], [[[taker], []], [[taker], []]]]);
+  // Unblocked a second time: a new lift, with its own date, and it is applied. The adopted rule goes with it.
+  const second = lift(taker, { at: new Date(time + 30_000).toISOString() });
+  f.list([], 4, [second]);
+  state = await next(60_000);
+  assert.deepEqual([aws.changes(), aws.low('us-west-2', 0), state.lifted], [['Delete acl-00000001 in 15', 'Delete acl-00000001 out 15', 'Delete acl-00000002 in 1', 'Delete acl-00000002 out 1'], [], [{ address: taker, at: second.at }]]);
+  // Without the agent's state file the record of what is finished is gone, and a lift the list still has is applied once more:
+  // a deny of that address made by hand in the meantime is removed with it.
+  world['us-west-2'][1].Entries.push(...pair(20));
+  assert.deepEqual((await next(PASS_MS)).regions[0].acls[1].unowned.length, 2);
+  rmSync(join(f.dataDir, 'aws', 'blocklist-state.json'));
+  state = await next(PASS_MS);
+  assert.deepEqual([aws.changes(), state.lifted], [['Delete acl-00000002 in 20', 'Delete acl-00000002 out 20'], [{ address: taker, at: second.at }]]);
+  // The same address let go under a new date (put into the file by hand, as the runbook has it) is a new lift, and is applied.
+  world['us-west-2'][0].Entries.push(...pair(21));
+  const third = lift(taker, { at: new Date(time).toISOString() });
+  f.list([], 5, [third]);
+  state = await next(60_000);
+  assert.deepEqual([aws.changes(), state.lifted], [['Delete acl-00000001 in 21', 'Delete acl-00000001 out 21'], [{ address: taker, at: third.at }]]);
+});
+
+test('a lift is finished only by a pass that read every region and left no deny of the address anywhere', async (t) => {
+  const world = { 'us-west-2': [acl(1, pair(1)), acl(2, pair(1))], 'eu-west-1': [acl(3, pair(1))] };
+  const f = fixture(t, { blocks: [block(taker), block(other)], inventory: { instances: [instance('us-west-2', 1), instance('eu-west-1', 2)] } });
+  let refuse = true, dark = false, time = now;
+  const aws = account(world, { fail: (region, op, input) => (dark && region === 'eu-west-1' && op === 'DescribeNetworkAcls' ? 'RequestExpired' : refuse && op === 'DeleteNetworkAclEntry' && input.NetworkAclId === 'acl-00000002' && input.Egress && input.RuleNumber === 1 ? 'UnauthorizedOperation' : null) });
+  const reconciler = createAwsBlocklist({ dataDir: f.dataDir, clock: () => time, ec2: aws.ec2 });
+  const next = async (ms) => { time += ms; f.scanned({ instances: [instance('us-west-2', 1), instance('eu-west-1', 2)] }, time); aws.calls.length = 0; await reconciler.tick(); return f.state(); };
+  await next(0);
+  // Two addresses are unblocked. One delete is refused: that lift is not finished, and is tried again; the other address is done with.
+  const gone = [lift(taker), lift(other)];
+  f.list([], 2, gone);
+  let state = await next(60_000);
+  assert.deepEqual([state.lifted, aws.low('us-west-2', 1), state.regions[1].acls[1].outbound], [[{ address: other, at }], [`out 1 deny ${taker}/32`], [taker]]);
+  state = await next(PASS_MS);
+  assert.deepEqual([aws.changes(), state.lifted], [['Delete acl-00000002 out 1'], [{ address: other, at }]], 'tried again, and only that one');
+  // The delete goes through, and a region cannot be read: nothing is finished by a pass that did not see everything.
+  refuse = false; dark = true;
+  state = await next(PASS_MS);
+  assert.deepEqual([aws.low('us-west-2', 1), state.lifted, state.regions.map((r) => r.read)], [[], [{ address: other, at }], [false, true]]);
+  dark = false;
+  state = await next(PASS_MS);
+  assert.deepEqual([aws.changes(), state.lifted.map((l) => l.address).sort()], [[], [taker, other].sort()]);
+  // A block that ran out is the same lift before and after the list drops it: finished once, it is not applied again when the list is next written.
+  const ran = new Date(time - 60_000).toISOString();
+  world['us-west-2'][0].Entries.push(...pair(1, stranger));
+  f.list([block(stranger, { expiresAt: ran })], 3, gone);
+  state = await next(60_000);
+  assert.deepEqual([aws.changes(), state.lifted.find((l) => l.address === stranger)], [['Delete acl-00000001 in 1', 'Delete acl-00000001 out 1'], { address: stranger, at: ran }]);
+  world['us-west-2'][0].Entries.push(...pair(9, stranger));
+  f.list([], 4, [...gone, lift(stranger, { at: ran, by: { expiry: true } })]);
+  state = await next(60_000);
+  assert.deepEqual([aws.changes(), state.regions[1].acls[0].unowned.map((u) => [u.number, u.address]), state.lifted.length], [[], [[9, stranger], [9, stranger]], 3]);
+});
+
+test('an ACL that loses its tag while it holds denies is still read, by its id, reported, and never written to', async (t) => {
+  const untag = (a) => { a.Tags = [{ Key: 'Name', Value: 'testnet' }]; }, retag = (a) => { a.Tags = TAGGED; };
+  const world = { 'us-west-2': [acl(1), acl(2)] }, [one, two] = world['us-west-2'];
+  const f = fixture(t, { blocks: [block(taker)] }), aws = account(world);
+  let time = now, lookups = null;
+  const reconciler = createAwsBlocklist({ dataDir: f.dataDir, clock: () => time, ec2: (region) => ({ send: async (command, options) => {
+    if (lookups && command.input.NetworkAclIds) throw Object.assign(new Error('not now'), { name: lookups });
+    return aws.ec2(region).send(command, options);
+  } }) });
+  const next = async (ms = PASS_MS) => { time += ms; f.scanned({}, time); aws.calls.length = 0; await reconciler.tick(); return f.state(); };
+  const record = (state) => state.regions[0].acls.map((a) => [a.id, a.untagged === true, a.inbound, a.outbound, a.errors]);
+  let state = await next(0);
+  assert.deepEqual([record(state), placed(state, taker)], [[['acl-00000001', false, [taker], [taker], []], ['acl-00000002', false, [taker], [taker], []]], { acls: 2, inPlace: 2 }]);
+  // Two tagged ACLs hold the block, and one loses its tag. It no longer comes back with the tagged ones, and is asked for by its id.
+  untag(two);
+  state = await next();
+  assert.deepEqual(aws.calls, [['us-west-2', 'DescribeNetworkAcls', null], ['us-west-2', 'DescribeNetworkAcls', 'acl-00000002']], 'looked at, and nothing else');
+  assert.deepEqual([record(state), state.errors, placed(state, taker)], [[['acl-00000001', false, [taker], [taker], []], ['acl-00000002', true, [taker], [taker], ['NetworkAclNotTagged']]], [], { acls: 1, inPlace: 1 }]);
+  // The address is unblocked: lifted where the console may write. The ACL without the tag keeps its deny, stays on record, and the lift is not finished.
+  f.list([], 2, [lift(taker)]);
+  state = await next(60_000);
+  assert.deepEqual([aws.changes(), aws.low('us-west-2', 1), record(state), state.lifted], [['Delete acl-00000001 in 1', 'Delete acl-00000001 out 1'], [`in 1 deny ${taker}/32`, `out 1 deny ${taker}/32`],
+    [['acl-00000001', false, [], [], []], ['acl-00000002', true, [taker], [taker], ['NetworkAclNotTagged']]], []]);
+  // A look that fails says nothing: the record stays as it was. So does every later pass, for as long as the deny is there.
+  lookups = 'RequestLimitExceeded';
+  assert.deepEqual(record(await next())[1], ['acl-00000002', true, [taker], [taker], ['RequestLimitExceeded']]);
+  lookups = null;
+  for (let k = 0; k < 3; k++) assert.deepEqual([record(await next())[1], aws.changes()], [['acl-00000002', true, [taker], [taker], ['NetworkAclNotTagged']], []]);
+  // The tag is put back: it is one of the list's ACLs again, the lift is applied there, and is finished.
+  retag(two);
+  state = await next();
+  assert.deepEqual([aws.changes(), record(state), state.lifted], [['Delete acl-00000002 in 1', 'Delete acl-00000002 out 1'], [['acl-00000001', false, [], [], []], ['acl-00000002', false, [], [], []]], [{ address: taker, at }]]);
+
+  // The last tag is removed, and then the address is unblocked.
+  f.list([block(other)], 3, [lift(taker)]);
+  state = await next(60_000);
+  untag(one); untag(two);
+  state = await next();
+  assert.deepEqual([record(state), state.errors, aws.calls.map((c) => c[2])], [[['acl-00000001', true, [other], [other], ['NetworkAclNotTagged']], ['acl-00000002', true, [other], [other], ['NetworkAclNotTagged']]], ['NoTaggedNetworkAcl'], [null, 'acl-00000001', 'acl-00000002']]);
+  f.list([], 4, [lift(taker), lift(other, { at: new Date(time).toISOString() })]);
+  state = await next(60_000);
+  assert.deepEqual([aws.changes(), record(state).map((r) => [r[1], r[2]]), state.errors, state.lifted.map((l) => l.address)], [[], [[true, [other]], [true, [other]]], [], [taker]], 'nothing is written, nothing is forgotten, and the lift waits');
+  // What else is in such an ACL is told as it is: a deny of an address the list has no record of is nobody's there either.
+  one.Entries.push(...pair(7, stranger));
+  assert.deepEqual((await next()).regions[0].acls[0].unowned.map((u) => [u.number, u.address]), [[7, stranger], [7, stranger]]);
+  // Somebody deletes the list's denies from one by hand, and deletes the other ACL: both leave the record, and the lift is finished.
+  one.Entries = one.Entries.filter((e) => !(e.RuleNumber === 1 && e.CidrBlock === `${other}/32`));
+  world['us-west-2'].splice(1, 1);
+  state = await next();
+  assert.deepEqual([aws.changes(), state.regions, state.lifted.map((l) => l.address).sort()], [[], [{ region: 'us-west-2', read: true, errors: [], acls: [] }], [taker, other].sort()]);
+  // With nothing on record the region is looked at as any other, and no ACL is asked for by id.
+  await next();
+  assert.deepEqual(aws.calls, [['us-west-2', 'DescribeNetworkAcls', null]]);
+});
+
 test('a region nobody has read yet is asked again until it is read, and a pass that breaks off keeps the record of what it did not reach', async (t) => {
   // The very first pass cannot read eu-west-1, so there is no record of it at all. Then the instance there stops.
   const f = fixture(t, { blocks: [block(taker)], inventory: { instances: [instance('us-west-2', 1), instance('eu-west-1', 2)] } });
@@ -291,6 +430,29 @@ test('a region nobody has read yet is asked again until it is read, and a pass t
   // And the next pass runs: the one that broke off does not hold the place.
   broken = false; f.scanned({ instances: [instance('us-west-2', 1)] }, time + PASS_MS); time += PASS_MS; await reconciler.tick();
   assert.deepEqual([f.state().errors, f.state().regions.map((r) => r.read)], [[], [true, true]]);
+});
+
+test('a region that can never be read again leaves the record by an operator\'s hand, and by nothing else', async (t) => {
+  const f = fixture(t, { blocks: [block(taker)], inventory: { instances: [instance('us-west-2', 1), instance('eu-west-1', 2)] } });
+  let dark = false, time = now;
+  const aws = account({ 'us-west-2': [acl(1)], 'eu-west-1': [acl(2)] }, { fail: (region, op) => (dark && region === 'eu-west-1' && op === 'DescribeNetworkAcls' ? 'OptInRequired' : null) });
+  const reconciler = createAwsBlocklist({ dataDir: f.dataDir, clock: () => time, ec2: aws.ec2 });
+  const next = async () => { time += PASS_MS; f.scanned({}, time); aws.calls.length = 0; await reconciler.tick(); return f.state(); };
+  const asked = () => aws.calls.filter((c) => c[1] === 'DescribeNetworkAcls').map((c) => c[0]);
+  await reconciler.tick();
+  // The region is disabled for the account, with a deny in place there. Nothing runs in it any more, the block runs its course and is unblocked:
+  // it is asked every time, its record stays, and no lift is finished.
+  dark = true;
+  f.list([], 2, [lift(taker)]);
+  for (let k = 0; k < 4; k++) {
+    const state = await next();
+    assert.deepEqual([asked(), state.regions.map((r) => [r.region, r.read, r.acls.map((a) => a.inbound)]), state.lifted], [['eu-west-1', 'us-west-2'], [['eu-west-1', false, [[taker]]], ['us-west-2', true, [[]]]], []]);
+  }
+  // An operator has made sure by hand that nothing is left there, and takes the region out of the agent's state.
+  const state = f.state();
+  writeAtomic(join(f.dataDir, 'aws', 'blocklist-state.json'), JSON.stringify({ ...state, regions: state.regions.filter((r) => r.region !== 'eu-west-1') }));
+  const after = await next();
+  assert.deepEqual([asked(), after.regions.map((r) => [r.region, r.read]), after.lifted], [['us-west-2'], [['us-west-2', true]], [{ address: taker, at }]], 'not asked again, and what was waiting on it is done');
 });
 
 test('lifting does not need the inventory or the never-block list; putting a deny in place needs both', async (t) => {

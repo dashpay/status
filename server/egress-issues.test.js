@@ -24,7 +24,9 @@ const settings = { ...DEFAULT_SETTINGS, networks: [] };
 const top = [{ id: 'i-0123456789abcdef0', name: 'dn-testnet-hp-masternode-13', recent6hBytes: 20e9, expected6hBytes: 2e9 }];
 const group = (state, more = {}) => ({ region: 'us-west-2', group: 'testnet', instances: 50, baselinePerDayBytes: 350e9, last24hBytes: 1070e9, recent6hBytes: 267.5e9, expected6hBytes: 87.5e9,
   ratio: 3.06, excessBytes: 180e9, state, since: state === 'above' || state === 'high' ? stamp(now - 6 * 60 * MIN) : null, daily: Array.from({ length: 15 }, (_, d) => (d < 13 ? 350e9 : 1070e9)), hourly: new Array(72).fill(44e9), top, ...more });
-const peer = (address, more = {}) => ({ network: 'testnet', group: 'testnet', address, client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000, countingBytesPerSecond: 7_700_000, inbound: true, at: stamp(now), candidate: true, ...more });
+// What a peer's counting hosts in one region measured: how many, at what rate, and what they have sent it.
+const inRegion = (region, bytesPerSecond = 7_700_000, sentBytes = 40e9, countingHosts = 11) => ({ region, countingHosts, sentBytes, bytesPerSecond });
+const peer = (address, more = {}) => ({ network: 'testnet', group: 'testnet', address, client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000, regions: [inRegion('us-west-2')], inbound: true, at: stamp(now), candidate: true, ...more });
 const egress = (ms, groups, more = {}) => ({ at: stamp(ms), windowEndsAt: stamp(ms - 20 * MIN), regions: ['us-west-2'], inventory: { at: stamp(ms), complete: true }, errors: [], groups, peers: [], remembered: [], ...more });
 const aws = (ms, report) => ({ at: stamp(ms), errors: [], regions: ['eu-west-1', 'us-west-2'], volumes: [], addresses: [],
   health: { at: stamp(ms), errors: [], instances: [], alarms: [] }, ...(report === undefined ? {} : { egress: report }) });
@@ -42,13 +44,26 @@ test('a group above its baseline is one warning, far above one critical, and nor
     ['aws', 'us-west-2', 'egress:testnet', 'warning', 'Data transfer out above its baseline', 'open', 1, stamp(now)]);
   // The numbers, the instances, and the addresses measured on several nodes of that network. Nothing else.
   assert.deepEqual(issue.evidence, { state: 'above', baselinePerDayBytes: 350e9, last24hBytes: 1070e9, recent6hBytes: 267.5e9, expected6hBytes: 87.5e9, ratio: 3.06, excessBytes: 180e9,
-    since: stamp(now - 6 * 60 * MIN), instances: 50, top, peers: [{ address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000, share: 0.92, blocked: false }] });
-  // `share` is how much of the rise a peer accounts for: what its counting hosts send it in six hours, over the excess. A bystander on the
-  // same nodes at 400 kB/s is a twentieth of 180 GB, whatever a host that does not count says of it; a report that does not say has none.
-  const others = [peer('203.0.113.6', { bytesPerSecond: 400_000, countingBytesPerSecond: 400_000 }), peer('203.0.113.5', { bytesPerSecond: 50_000_000, countingBytesPerSecond: 400_000 }),
-    peer('203.0.113.4', { countingBytesPerSecond: undefined }), peer('203.0.113.3', { bytesPerSecond: 90_000_000, countingBytesPerSecond: 90_000_000 }), peer('203.0.113.2', { bytesPerSecond: 1_000_000, countingBytesPerSecond: 90_000_000 })];
-  const shares = Object.fromEntries(derive(now, egress(now, [group('above')], { peers: [...peers, ...others] })).issues.find((i) => i.code === 'aws_egress').evidence.peers.map((p) => [p.address, p.share]));
-  assert.deepEqual(shares, { '203.0.113.7': 0.92, '203.0.113.6': 0.05, '203.0.113.5': 0.05, '203.0.113.4': 0, '203.0.113.3': 1, '203.0.113.2': 0.12 });
+    since: stamp(now - 6 * 60 * MIN), instances: 50, top,
+    peers: [{ address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000, regionHosts: 11, share: 0.924, takenBytes: 40e9, blocked: false }] });
+  // `share` is how much of the rise the address would explain at the rate it is taking now: what its counting hosts in this region measure,
+  // for six hours, over the excess. `takenBytes` is what those hosts have really sent it. A bystander at 400 kB/s is a twentieth of 180 GB,
+  // whatever a host that does not count says of it. A connection twenty minutes old at 6 MB/s reads 0.72, and has taken 7.2 GB.
+  const weighed = (peers_, groups = [group('above')]) => Object.fromEntries(derive(now, egress(now, groups, { peers: peers_ })).issues.filter((i) => i.code === 'aws_egress')
+    .flatMap((i) => i.evidence.peers.map((p) => [`${p.address} ${i.scope}`, [p.regionHosts, p.share, p.takenBytes]])));
+  const one = (address, rate, sent, hosts = 3, more = {}) => peer(address, { bytesPerSecond: rate, sentBytes: sent, regions: [inRegion('us-west-2', rate, sent, hosts)], ...more });
+  assert.deepEqual(weighed([peers[0], one('203.0.113.6', 400_000, 9e9), one('203.0.113.5', 400_000, 9e9, 3, { bytesPerSecond: 50_000_000, sentBytes: 900e9 }), one('203.0.113.4', 6_000_000, 7.2e9), one('203.0.113.3', 90_000_000, 2e12),
+    one('203.0.113.2', 1_625_000, 30e9), one('203.0.113.1', 1_666_667, 30e9), one('203.0.113.10', 1_666_666, 30e9)]),
+  { '203.0.113.7 us-west-2': [11, 0.924, 40e9], '203.0.113.6 us-west-2': [3, 0.048, 9e9], '203.0.113.5 us-west-2': [3, 0.048, 9e9], '203.0.113.4 us-west-2': [3, 0.72, 7.2e9], '203.0.113.3 us-west-2': [3, 1, 2e12],
+    '203.0.113.2 us-west-2': [3, 0.195, 30e9], '203.0.113.1 us-west-2': [3, 0.2, 30e9], '203.0.113.10 us-west-2': [3, 0.1999, 30e9] }, 'to four decimals, and never rounded up: 0.195 is not a fifth');
+  // A candidate with fewer than three counting hosts in this region is not in its evidence: nor one a report places nowhere.
+  assert.deepEqual(weighed([one('203.0.113.6', 7_700_000, 40e9, 2), peer('203.0.113.5', { regions: [] }), peer('203.0.113.4', { regions: undefined }), peer('203.0.113.3', { regions: [inRegion('eu-west-1')] })]), {});
+  // A network in two regions is two groups, and two faults. The peer is weighed in each against what its hosts there measured: 1 MB/s of
+  // a rise of 180 GB here, 167 kB/s of a rise of 30 GB there. Its rate over all its hosts against either rise alone would read 0.14 and 0.84.
+  const twoRegions = [group('above'), group('above', { region: 'eu-west-1', excessBytes: 30e9, recent6hBytes: 50e9, expected6hBytes: 20e9, ratio: 2.5 })];
+  const spread = peer('203.0.113.6', { hosts: 6, countingHosts: 6, bytesPerSecond: 1_166_667, sentBytes: 21e9, regions: [inRegion('eu-west-1', 166_667, 3e9, 3), inRegion('us-west-2', 1_000_000, 18e9, 3)] });
+  const there = peer('203.0.113.5', { regions: [inRegion('eu-west-1', 1_200_000, 20e9, 4), inRegion('us-west-2', 6_000_000, 20e9, 2)] });
+  assert.deepEqual(weighed([spread, there], twoRegions), { '203.0.113.6 us-west-2': [3, 0.12, 18e9], '203.0.113.6 eu-west-1': [3, 0.12, 3e9], '203.0.113.5 eu-west-1': [4, 0.864, 20e9] });
   // It lasts: not revised. It grows: critical, revised once.
   s = step(s, now + HALF, egress(now + HALF, [group('above', { recent6hBytes: 270e9 })], { peers }));
   assert.deepEqual([s.issues[0].revision, s.issues[0].evidence.recent6hBytes], [1, 270e9]);
@@ -201,13 +216,13 @@ test('the report is read through an allowlist: nothing a peer or a tag wrote rea
   const report = egress(now, [
     group('above', { top: [{ id: 'i-0123456789abcdef0', name: hostile, recent6hBytes: 1, expected6hBytes: 0, note: hostile }, { id: hostile, name: 'x', recent6hBytes: 1 }], note: hostile, since: hostile }),
     group('above', { group: hostile }), group('above', { region: hostile }), group(hostile), 'text', null,
-  ], { peers: [peer('203.0.113.7', { client: `/${hostile}:1.0/`, note: hostile }), peer(hostile), peer('203.0.113.8', { network: hostile }), peer('203.0.113.9', { hosts: hostile }), 'text'], note: hostile,
+  ], { peers: [peer('203.0.113.7', { client: `/${hostile}:1.0/`, note: hostile, regions: [{ ...inRegion('us-west-2'), note: hostile }, inRegion(hostile), hostile] }), peer(hostile), peer('203.0.113.8', { network: hostile }), peer('203.0.113.9', { hosts: hostile }), 'text'], note: hostile,
     errors: [{ region: 'us-east-1', scope: 'cloudwatch:GetMetricData', error: hostile }, { region: hostile, scope: 'cloudwatch:GetMetricData', error: 'x' }, { region: 'us-east-2', scope: hostile, error: 'x' }] });
   const d = derive(now, report);
   assert.equal(JSON.stringify(d.issues).includes('ignore'), false);
   const issue = d.issues.find((i) => i.code === 'aws_egress');
   assert.deepEqual([issue.evidence.top, issue.evidence.peers, issue.evidence.since], [[{ id: 'i-0123456789abcdef0', name: null, recent6hBytes: 1, expected6hBytes: 0 }],
-    [{ address: '203.0.113.7', client: 'other', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000, share: 0.92, blocked: false }], null]);
+    [{ address: '203.0.113.7', client: 'other', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000, regionHosts: 11, share: 0.924, takenBytes: 40e9, blocked: false }], null]);
   assert.equal(d.issues.filter((i) => i.code === 'aws_egress').length, 1, 'a group whose name or region is not one is no group');
   assert.deepEqual(d.issues.filter((i) => i.code === 'aws_collection_failed').map((i) => [i.scope, i.target, i.evidence]), [['us-east-1', 'cloudwatch:GetMetricData', { error: 'collection failed' }]], 'an error is a name, or it is not repeated');
   for (const full of [false, true]) {

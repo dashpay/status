@@ -259,7 +259,8 @@ it is empty or not set the worker blocks nothing (an administrator still can).
 An entry that is not an address or a CIDR does not take the other settings down
 with it and does not read as an empty list: the list is then "cannot be read",
 which means no candidates and no new blocks from anybody, while unblocking
-goes on, until the entry is corrected in the file.
+goes on, until the entry is corrected. Other changes to the settings (access
+included) still save, and carry the list through as the file has it.
 
 ```json
 "aws": { "accountId": "…", "region": "us-west-2", "tagKey": "DashNetwork", "stateTable": "…", "neverBlock": ["198.51.100.7", "203.0.113.0/24"] }
@@ -278,15 +279,17 @@ to lift one by hand.
   everybody else.
 - `POST /api/aws/blocks`: an administrator session or an admin API token sends
   `{ "address", "reason", "days" }` (`days` 1 to 365, 30 by default, `null` for
-  kept until removed); the address the request comes from is refused. The
-  triage worker sends `{ "address", "incident", "reason" }` and may block only
-  an address that a data transfer report of the last 45 minutes measures as a
-  candidate and that accounts for a fifth of the rise or more, for an open
-  incident that names it and that it is allowed to repair; at most three
-  blocks of its own at a time, never an address an administrator unblocked in
-  the last 30 days, and not while `aws.neverBlock` is empty. Its blocks last
-  30 days. 201 with the block; 400 malformed, 403 not allowed for this caller,
-  409 refused by a guard rail or by the state of things.
+  kept until removed). The triage worker sends
+  `{ "address", "incident", "reason" }` and may block only an address that a
+  data transfer report of the last 45 minutes measures as a candidate, that at
+  its present rate would explain a fifth of the rise or more in the region the
+  incident is for, and that the nodes there have really sent 5 GB or more; for
+  an open incident that names it and that it is allowed to repair; at most
+  three blocks of its own at a time, never an address an administrator
+  unblocked in the last 30 days, and not while `aws.neverBlock` is empty. Its
+  blocks last 7 days. For everybody, the address the request itself comes from
+  is refused. 201 with the block; 400 malformed, 403 not allowed for this
+  caller, 409 refused by a guard rail or by the state of things.
 - `DELETE /api/aws/blocks/<address>`: an administrator session or an admin API
   token. The worker cannot unblock.
 
