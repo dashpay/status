@@ -87,9 +87,21 @@ test('a recent hour that nobody measured is not an hour of nothing: the group is
   // A group that was normal is not judged either, and nothing is remembered of it.
   r = report(without(shape(400 * GB, 100 * GB), 1, 2, 3));
   assert.deepEqual([r.groups, r.errors, r.remembered], [[], [gap], []]);
-  // One member with a datapoint is enough for the hour: the other was stopped, not unread.
+  // The datapoint of the one that was running is enough for the hour: the other was stopped, not unread. Both running, and one of them unread, is half an hour.
   const pair = (seriesA, seriesB, more = {}) => egressReport({ instances: [node(1), node(2, more)], series: { [node(1).id]: seriesA, [node(2).id]: seriesB }, now, regions: ['us-west-2'] });
-  assert.deepEqual([pair(shape(400 * GB, 100 * GB), without(shape(400 * GB, 100 * GB), 1, 2)).groups.length, pair(without(held, 1), without(held, 1)).groups.length], [1, 0]);
+  const steady = shape(400 * GB, 100 * GB);
+  assert.deepEqual([pair(steady, without(steady, 1, 2), { state: 'stopped' }).groups.length, pair(steady, without(steady, 1, 2)).groups.length, pair(without(held, 1), without(held, 1)).groups.length], [1, 0, 0]);
+  // Datapoints that have arrived for some of a group and not yet for the rest are not a fall. Ten instances at 1.4 times,
+  // the last hour there for two of them: what is there would read 1.21 times, and "normal". Nine in ten is read; fewer is not.
+  const ten = Array.from({ length: 10 }, (_, k) => node(k + 1)), each = shape(40 * GB, 14 * GB);
+  const arrivedFor = (count, more = {}) => egressReport({ instances: ten, series: Object.fromEntries(ten.map((m, k) => [m.id, k < count ? each : without(each, 1)])), now, regions: ['us-west-2'], previous: was('above'), ...more });
+  assert.deepEqual([only(arrivedFor(10)).state, only(arrivedFor(10)).ratio], ['above', 1.4]);
+  r = arrivedFor(2);
+  assert.deepEqual([r.groups, r.errors, r.remembered.map((g) => [g.key, g.state])], [[], [gap], [['us-west-2/testnet', 'above']]], 'two of ten: not judged, and still known as above');
+  assert.deepEqual([arrivedFor(8).groups.length, arrivedFor(9).groups.length, only(arrivedFor(9)).state], [0, 1, 'above'], 'eight of ten is not enough; nine of ten is, and reads 1.38 times');
+  // Who is due is who was running: a stopped instance, or one launched after the hour began, is not counted among the ten.
+  const withIdle = [...ten.slice(0, 9), node(10, { state: 'stopped' }), node(11, { launchTime: new Date(end - 30 * 60_000).toISOString() })];
+  assert.equal(egressReport({ instances: withIdle, series: Object.fromEntries(withIdle.map((m, k) => [m.id, k < 9 ? each : []])), now, regions: ['us-west-2'] }).groups.length, 1, 'nine running, all nine read');
   // An hour before the only running instance was launched was not missed: nothing ran. The stopped one is no reason to expect a datapoint.
   const launchedLater = { launchTime: new Date(end - 2 * HOUR_MS).toISOString() };
   const fresh = egressReport({ instances: [node(1, { state: 'stopped' }), node(2, launchedLater)], series: { [node(1).id]: hours(GB, 360, 100), [node(2).id]: hours(GB, 2, 0) }, now, regions: ['us-west-2'] });
@@ -258,6 +270,15 @@ test('a candidate is an outside address taking bulk data from several of our nod
   // Just over both lines on each of three hosts is three counting hosts; the bytes that decide are theirs alone.
   const [edge] = peers([1, 2, 3].map((n) => seenOn(n, [conn(taker, COUNTING_HOST.sentBytes, 2684)])));
   assert.deepEqual([edge.countingHosts, edge.candidate, edge.sentBytes < CANDIDATE.sentBytes], [3, false, true], 'three hosts at the least there is: 0.8 GB, not 2');
+  // No one host can supply the 2 GB: three hosts must each have carried their part of it (three times the third-largest).
+  // One host says 1e15 bytes; two others have 256 MiB over forty minutes. Three counting hosts, and no candidate.
+  const [inflated] = peers([seenOn(1, [conn(taker, 1e15, 1000)]), ...[2, 3].map((n) => seenOn(n, [conn(taker, COUNTING_HOST.sentBytes, 2400)]))]);
+  assert.deepEqual([inflated.countingHosts, inflated.sentBytes >= CANDIDATE.sentBytes, inflated.candidate], [3, true, false]);
+  // The honest case: three hosts with 700 MB each. And 660 MB each is under the line.
+  assert.deepEqual([candidate([1, 2, 3].map((n) => seenOn(n, [conn(taker, 0.7 * GB)]))), candidate([1, 2, 3].map((n) => seenOn(n, [conn(taker, 0.66 * GB)])))], [true, false]);
+  // Four hosts: it is the third-largest that decides, whatever the first two say.
+  const four = (...sent) => candidate(sent.map((bytes, k) => seenOn(k + 1, [conn(taker, bytes * GB, 600)])));
+  assert.deepEqual([four(5, 5, 0.3, 0.3), four(5, 1, 0.7, 0.3), four(0.7, 0.7, 0.7, 0.7), four(50, 50, 0.66, 0.66)], [false, true, true, false]);
   const [carried] = peers([...[1, 2, 3].map((n) => seenOn(n, [conn(taker, 0.5 * GB)])), seenOn(4, [conn(taker, 50 * GB, 10_000_000)])]);
   assert.deepEqual([carried.hosts, carried.countingHosts, carried.sentBytes, carried.candidate], [4, 3, 51.5 * GB, false], 'the fourth host has the bytes and not the rate: its 50 GB are shown and do not decide');
   assert.equal(candidate([...[1, 2, 3].map((n) => seenOn(n, [conn(taker, 0.7 * GB)])), seenOn(4, [conn(taker, 50 * GB, 10_000_000)])]), true, '2.1 GB on three counting hosts');

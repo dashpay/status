@@ -55,9 +55,13 @@ export const PEER_MAX_AGE_MS = 30 * 60_000;
 // over its connections as they stand, at this average rate. One host's numbers
 // never stand in for another's.
 export const COUNTING_HOST = Object.freeze({ sentBytes: 268435456, bytesPerSecond: 100_000 });
-// A candidate: at least this many counting hosts of one network at once, and
-// this much sent to it by the counting hosts together.
+// A candidate: at least this many counting hosts of one network at once, each
+// of which carried its part of this much: three times what the third-largest
+// of them sent must reach it (about 670 MB on each of three hosts).
 export const CANDIDATE = Object.freeze({ hosts: 3, sentBytes: 2e9 });
+// A recent hour is read when at least this share of the instances that were
+// running in it have a datapoint for it (nine in ten).
+export const READ_OF = Object.freeze({ atLeast: 9, all: 10 });
 // What one host can add to a sum that is shown: one absurd reading does not fill a page.
 export const HOST_CAP = Object.freeze({ sentBytes: 1e13, bytesPerSecond: 1e9 });
 export const PEERS_PER_NETWORK = 20;
@@ -121,7 +125,8 @@ export function egressPeers({ observations = [], inventory = null, now, neverBlo
     return { network: e.network, group: e.group, address: e.address, client: e.client, hosts: hosts.length, countingHosts: counting.length, sentBytes: sum(hosts.map((h) => h.sentBytes)), blockBytes: sum(hosts.map((h) => h.blockBytes)),
       bytesPerSecond: Math.round(sum(hosts.map((h) => h.bytesPerSecond))), inbound: e.inbound, at: iso(e.at),
       candidate: known && never !== null && isIP(e.address) === 4 && !ours.has(e.address) && outsideAddress(e.address) && !never.some((range) => inRange(e.address, range))
-        && counting.length >= CANDIDATE.hosts && sum(counting.map((h) => h.sentBytes)) >= CANDIDATE.sentBytes };
+        // Three hosts each carried their share: three times what the third-largest of them sent is the 2 GB, so no one host can supply it.
+        && counting.length >= CANDIDATE.hosts && CANDIDATE.hosts * counting.map((h) => h.sentBytes).sort((a, b) => b - a)[CANDIDATE.hosts - 1] >= CANDIDATE.sentBytes };
   // A candidate is never cut from the report by larger peers that are none.
   }).sort((a, b) => a.network.localeCompare(b.network) || Number(b.candidate) - Number(a.candidate) || b.sentBytes - a.sentBytes || a.address.localeCompare(b.address));
   const kept = new Map();
@@ -168,10 +173,13 @@ export function egressReport({ instances = [], series = {}, now, previous = null
     const base = { region: g.region, group: g.group, instances: g.members.length, last24hBytes: Math.round(daily[WINDOW_DAYS - 1]), recent6hBytes: Math.round(recent(hours)),
       daily: daily.map(Math.round), hourly: hours.slice(-HOURLY_KEPT).map(Math.round) };
     if (baseline === null) return { ...base, baselinePerDayBytes: null, expected6hBytes: null, ratio: null, excessBytes: null, state: 'learning', since: null, top: [] };
-    // A recent hour in which an instance was running and none of the group has a datapoint was not
-    // measured: it is not an hour of nothing. The group is not judged on it (null), and the report says so.
-    const gap = Array.from({ length: RECENT_HOURS }, (_, k) => HOURS - RECENT_HOURS + k).some((h) => !g.members.some((m) => m.seen.has(h))
-      && g.members.some((m) => m.running && !(m.launched > start + h * HOUR_MS)));
+    // A recent hour for which fewer than nine in ten of the instances that were running (and
+    // launched by then) have a datapoint was not measured: datapoints still arriving for some of a
+    // group are not a fall. The group is not judged on it (null), and the report says so.
+    const gap = Array.from({ length: RECENT_HOURS }, (_, k) => HOURS - RECENT_HOURS + k).some((h) => {
+      const due = g.members.filter((m) => m.running && !(m.launched > start + h * HOUR_MS));
+      return due.filter((m) => m.seen.has(h)).length * READ_OF.all < due.length * READ_OF.atLeast;
+    });
     if (gap) { unread.push({ region: g.region, scope: 'cloudwatch:GetMetricData', error: 'IncompleteData', group: g.group }); return null; }
     const expected = baseline * RECENT_HOURS / 24, excess = base.recent6hBytes - expected;
     // Without a division: a baseline of nothing has no ratio, and anything is above it.

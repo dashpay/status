@@ -268,9 +268,10 @@ nothing would ever say the transfer came down.
 
 **What was not measured is never read as a fall.** A region that did not
 answer has no group in the report at all. Neither has a group with a baseline
-for which, in one of the last six hours, an instance was running and no
-instance has a datapoint: that hour was not measured, and five hours of six
-would read as a recovery. Such a group is not judged in that report, and the
+for which, in one of the last six hours, fewer than nine in ten of the
+instances that were running (and launched by then) have a datapoint: that hour
+was not measured, and datapoints that have arrived for some of a group and not
+yet for the rest would read as a fall. Such a group is not judged in that report, and the
 report lists the gap as an error. In both cases its cases neither end nor
 recover, and what the report before said of it is not repeated; only that it
 was above, and since when, is remembered for the report that can measure it
@@ -290,10 +291,11 @@ taking bulk data from several of our nodes at once:
 
 - **Each host counts for itself.** A host counts for a peer when on that host
   alone the peer has been sent 256 MiB or more at an average of 100 kB/s or
-  more. A candidate has at least 3 counting hosts of one network, and the
-  counting hosts together sent it 2 GB or more. One host's numbers never stand
-  in for another's; what a single host adds to the sums that are shown is
-  capped (10 TB, 1 GB/s).
+  more. A candidate has at least 3 counting hosts of one network, and three
+  times what the third-largest of them sent it is 2 GB or more: three hosts
+  each carried about 670 MB, and no one host can supply the 2 GB for the
+  others. What a single host adds to the sums that are shown is capped (10 TB,
+  1 GB/s).
 - **It is an IPv4 address of the public internet.** An IPv4 address written as
   IPv6 (`::ffff:…`) is that IPv4 address. IPv6 peers are listed and are never
   candidates.

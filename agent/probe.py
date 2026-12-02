@@ -213,6 +213,7 @@ CLIENTS = {'dashcore': 'DashCore', 'opentxs': 'opentxs', 'dash-spv': 'dash-spv',
 CLIENT = re.compile(r'/([A-Za-z][A-Za-z0-9 ._-]{0,23}):([0-9]{1,4}(?:\.[0-9]{1,4}){0,3})')
 BULK_BYTES = 256 * 1024 * 1024  # sent on one connection as it stands
 BULK_PEERS = 5
+MOST_BYTES = 2 ** 53 - 1  # a count above this is not a count: it is kept as this, so nothing overflows here or in a reader
 
 
 def peer_client(subver):
@@ -248,9 +249,11 @@ def bulk_peers(peers):
             continue
         ip = getattr(ip, 'ipv4_mapped', None) or ip
         since, per = whole(peer.get('conntime')), peer.get('bytessent_per_msg')
+        sent = min(sent, MOST_BYTES)
         out.append(dict(address=str(ip), inbound=inbound, seconds=max(0, int(time.time()) - since) if since else 0, sentBytes=sent,
-                        blockBytes=(whole(per.get('block')) or 0) if isinstance(per, dict) else 0, client=peer_client(peer.get('subver'))))
-    out.sort(key=lambda p: (-(p['sentBytes'] / p['seconds'] if p['seconds'] else 0), -p['sentBytes']))
+                        blockBytes=min(sent, whole(per.get('block')) or 0) if isinstance(per, dict) else 0, client=peer_client(peer.get('subver'))))
+    # Whole numbers compared as whole numbers: a rate is never a float that could overflow.
+    out.sort(key=lambda p: (-(p['sentBytes'] // p['seconds'] if p['seconds'] else 0), -p['sentBytes']))
     return out[:BULK_PEERS]
 
 
@@ -294,7 +297,8 @@ def core(raw):
             except ValueError:
                 if kind in ('onion', 'i2p'): groups.add(address)
         out['peerDiversity'] = dict(outbound=sum(networks.values()), groups=len(groups), networks=networks)
-        out['bulkPeers'] = bulk_peers(peers)
+        # A peer that reports something strange costs this host its bulk peers at most, never its Core results.
+        out['bulkPeers'] = attempt('core bulk peers', bulk_peers, peers) or []
     if ROLE in ('seed', 'wallet'):
         qs = attempt('quorum list', call, 'quorum', 'list')
         if isinstance(qs, dict):
