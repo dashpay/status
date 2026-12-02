@@ -216,6 +216,27 @@ try {
     const egressText = await page.locator('body').innerText();
     for (const shown of ['devnet-moutai', 'no baseline yet', 'dn-testnet-hp-masternode-13', '203.0.113.7', 'opentxs:3.2.1']) assert.ok(egressText.includes(shown), `data transfer out, for an administrator: ${shown}`);
     assert.ok(!egressText.includes('203.0.113.99'), 'a peer that is no candidate is not listed');
+    // The block list. On the first pass an administrator blocks the candidate, with a reason; the agent then reports it in place.
+    const blockFile = join(dataDir, 'aws', 'blocklist.json'), peerRow = page.locator('[data-peer="203.0.113.7"]'), blockRow = page.locator('[data-block="203.0.113.7"]');
+    if (label === 'desktop') {
+      assert.equal(await page.locator('[data-blocked]').count(), 0, 'nothing is blocked yet');
+      await peerRow.getByRole('button', { name: 'Block…' }).click();
+      assert.ok(await peerRow.getByRole('button', { name: 'Block', exact: true }).isDisabled(), 'a reason is needed');
+      await peerRow.getByLabel('Reason').fill('holds inbound connections to eleven testnet nodes and pulls blocks from each');
+      await peerRow.getByLabel('For how long').selectOption('7');
+      await peerRow.getByRole('button', { name: 'Block', exact: true }).click();
+      await blockRow.getByText('not applied yet').waitFor();
+      const saved = JSON.parse(readFileSync(blockFile, 'utf8'));
+      assert.deepEqual([saved.seq, saved.blocks.map((b) => [b.address, b.by.login, b.incident, Math.round((Date.parse(b.expiresAt) - Date.parse(b.addedAt)) / 86400_000)])], [1, [['203.0.113.7', 'fixture-operator', null, 7]]]);
+      await peerRow.getByText('blocked', { exact: true }).waitFor();
+      // What the agent writes after its pass: denied in both directions on both network ACLs, and one rule in the range that is somebody else's.
+      const aclState = (id, more = {}) => ({ id: `acl-0000000${id}`, vpcId: `vpc-0000000${id}`, inbound: ['203.0.113.7'], outbound: ['203.0.113.7'], foreign: [], errors: [], ...more });
+      writeFileSync(join(dataDir, 'aws', 'blocklist-state.json'), JSON.stringify({ at: new Date().toISOString(), seq: 1, errors: [], refused: [], regions: [{ region: 'us-west-2', errors: [], acls: [aclState(1), aclState(2, { foreign: [{ number: 5, direction: 'inbound' }] })] }] }));
+      await blockRow.getByText('in place on 2 of 2 network ACLs').waitFor();
+    }
+    const blockedText = await page.locator('[data-blocked]').innerText();
+    for (const shown of ['203.0.113.7', 'fixture-operator', 'pulls blocks from each', 'in place on 2 of 2 network ACLs', '1 other entry in rules 1 to 40 left alone']) assert.ok(blockedText.includes(shown), `blocked addresses, for an administrator: ${shown}`);
+    assert.ok(await blockRow.getByRole('button', { name: 'Unblock' }).isVisible());
     await page.screenshot({ path: `artifacts/aws-${label}.png`, fullPage: true });
     // Webhooks: deliveries arrive; three listeners have asked (two still hold their request, the one whose hook woke
     // was answered), the fourth was never seen.
@@ -257,7 +278,19 @@ try {
   const awsText = await anon.locator('body').innerText();
   assert.ok(!awsText.includes('192.0.2.9') && !awsText.includes('dn-testnet-masternode-1') && !awsText.includes('Worth a look'), 'public AWS has totals only');
   assert.ok(awsText.includes('devnet-moutai') && awsText.includes('no baseline yet') && !awsText.includes('203.0.113.') && !awsText.includes('hp-masternode-13') && !awsText.includes('opentxs'), 'public data transfer has figures only');
+  // Of the block list a visitor is told how many, and nothing more: no address, no reason, nobody's name.
+  assert.equal(await anon.locator('[data-blocked-count]').innerText(), '1 address blocked at the network ACLs');
+  assert.ok(!awsText.includes('pulls blocks') && !awsText.includes('fixture-operator') && !awsText.includes('Unblock') && !awsText.includes('Block…') && !awsText.includes('acl-'), 'public block list is a count');
+  assert.deepEqual(await (await fetch(`${origin}/api/aws/blocks`)).json(), { public: true, count: 1 });
   await anon.screenshot({ path: 'artifacts/aws-public.png', fullPage: true });
+  // The administrator unblocks: asked once, then the address is off the list, and the visitor's count line is gone.
+  await page.goto(origin + '/aws');
+  page.once('dialog', (dialog) => { assert.match(dialog.message(), /Unblock 203\.0\.113\.7\?/); dialog.accept(); });
+  await page.locator('[data-block="203.0.113.7"]').getByRole('button', { name: 'Unblock' }).click();
+  await page.locator('[data-block="203.0.113.7"]').waitFor({ state: 'detached' });
+  assert.deepEqual(JSON.parse(readFileSync(join(dataDir, 'aws', 'blocklist.json'), 'utf8')).blocks, []);
+  assert.ok((await page.locator('[data-blocked]').innerText()).includes('unblocked and still denied: 203.0.113.7'), 'until the agent has removed it, the page says the deny is still there');
+  assert.deepEqual(await (await fetch(`${origin}/api/aws/blocks`)).json(), { public: true, count: 0 });
   await anon.goto(origin + '/webhooks');
   await anon.getByText('Public view: counts only').waitFor();
   const hooksPublic = await anon.locator('body').innerText();

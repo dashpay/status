@@ -42,7 +42,7 @@ test('a group above its baseline is one warning, far above one critical, and nor
     ['aws', 'us-west-2', 'egress:testnet', 'warning', 'Data transfer out above its baseline', 'open', 1, stamp(now)]);
   // The numbers, the instances, and the addresses measured on several nodes of that network. Nothing else.
   assert.deepEqual(issue.evidence, { state: 'above', baselinePerDayBytes: 350e9, last24hBytes: 1070e9, recent6hBytes: 267.5e9, expected6hBytes: 87.5e9, ratio: 3.06, excessBytes: 180e9,
-    since: stamp(now - 6 * 60 * MIN), instances: 50, top, peers: [{ address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000 }] });
+    since: stamp(now - 6 * 60 * MIN), instances: 50, top, peers: [{ address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000, blocked: false }] });
   // It lasts: not revised. It grows: critical, revised once.
   s = step(s, now + HALF, egress(now + HALF, [group('above', { recent6hBytes: 270e9 })], { peers }));
   assert.deepEqual([s.issues[0].revision, s.issues[0].evidence.recent6hBytes], [1, 270e9]);
@@ -201,7 +201,7 @@ test('the report is read through an allowlist: nothing a peer or a tag wrote rea
   assert.equal(JSON.stringify(d.issues).includes('ignore'), false);
   const issue = d.issues.find((i) => i.code === 'aws_egress');
   assert.deepEqual([issue.evidence.top, issue.evidence.peers, issue.evidence.since], [[{ id: 'i-0123456789abcdef0', name: null, recent6hBytes: 1, expected6hBytes: 0 }],
-    [{ address: '203.0.113.7', client: 'other', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000 }], null]);
+    [{ address: '203.0.113.7', client: 'other', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000, blocked: false }], null]);
   assert.equal(d.issues.filter((i) => i.code === 'aws_egress').length, 1, 'a group whose name or region is not one is no group');
   assert.deepEqual(d.issues.filter((i) => i.code === 'aws_collection_failed').map((i) => [i.scope, i.target, i.evidence]), [['us-east-1', 'cloudwatch:GetMetricData', { error: 'collection failed' }]], 'an error is a name, or it is not repeated');
   for (const full of [false, true]) {

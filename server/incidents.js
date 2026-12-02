@@ -10,6 +10,7 @@ import { dynamoScaleInControl } from '../shared/aws-alarm-semantics.js';
 import { activityKey } from './change-activity.js';
 import { pageChecks, withoutPageChecks } from './websites.js';
 import { reportErrors, reportGroups, reportPeers } from '../shared/egress.js';
+import { activeBlocks, addressesInPlace, readBlocklist, readBlockState, stateErrors } from '../shared/blocklist.js';
 
 export const issueId = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 const iso = (now) => new Date(now).toISOString();
@@ -111,6 +112,8 @@ export const QUIET_SAMPLES = 10; // healthy samples before a host fault with no 
 export const WEBSITE_MAX_AGE_MS = 15 * 60_000; // three collections of the website probe
 export const PAGE_FAILURES = 2; // readings in a row before a page that is wrong or unreachable is a fault
 export const EGRESS_MAX_AGE_MS = 2 * 3600_000; // four collections of the data transfer report
+export const BLOCKLIST_MAX_AGE_MS = 30 * 60_000; // three passes of the agent over the network ACLs
+export const BLOCKLIST_APPLY_MS = 10 * 60_000; // a change to the block list is applied within a minute or two
 const GRAVE_PAGE_PROBLEMS = ['defaced', 'download_link'];
 
 // settings.remediation.ignoredCiJobs: jobs whose failure is a verdict on the
@@ -443,6 +446,8 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
   // never was. Once there is one, growing old is a collection fault, and so is
   // each region that did not answer. Read through an allowlist (shared/egress.js).
   const egress = object(aws?.egress) ? aws.egress : null;
+  // The addresses the console blocks at the network ACLs (shared/blocklist.js), when it has such a list.
+  const blocklist = readBlocklist(aws?.blocklist), blocked = new Set(activeBlocks(blocklist, now).map((b) => b.address));
   if (egress) {
     // What could not be read: a region that did not answer (no group of it is
     // in the report), or, with `group`, one group whose recent hours have a gap
@@ -488,8 +493,40 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
         add('aws', g.region, target, 'aws_egress', g.state === 'high' ? 'critical' : 'warning', pk, {
           state: g.state, baselinePerDayBytes: g.baselinePerDayBytes, last24hBytes: g.last24hBytes, recent6hBytes: g.recent6hBytes, expected6hBytes: g.expected6hBytes,
           ratio: g.ratio, excessBytes: g.excessBytes, since: g.since, instances: g.instances, top: g.top,
-          peers: candidates.filter((p) => p.group === g.group).slice(0, 10).map((p) => ({ address: p.address, client: p.client, hosts: p.hosts, countingHosts: p.countingHosts, sentBytes: p.sentBytes, bytesPerSecond: p.bytesPerSecond })),
+          // `blocked`: on the block list already. Such an address is dealt with, and no reason to act a second time.
+          peers: candidates.filter((p) => p.group === g.group).slice(0, 10).map((p) => ({ address: p.address, client: p.client, hosts: p.hosts, countingHosts: p.countingHosts, sentBytes: p.sentBytes, bytesPerSecond: p.bytesPerSecond, blocked: blocked.has(p.address) })),
         }, egress.at);
+      }
+    }
+  }
+  // The block list, against what the agent last found at the network ACLs
+  // (agent/aws-blocklist.js). A console that has no list has no faults of it.
+  // One warning for the account when no pass was made in half an hour or a
+  // change was not applied in ten minutes, and one for each region where a pass
+  // ran into an error. They end on a fresh pass that applied the list as it is
+  // now, without an error.
+  if (blocklist) {
+    const applied = readBlockState(aws.blocklistState), errors = stateErrors(applied);
+    const regions = new Set([...(Array.isArray(aws.regions) ? aws.regions.filter(text) : []), ...(applied?.regions || []).map((r) => r.region)]);
+    const fault = (scope, error, at, extra = {}) => add('aws', scope, 'blocklist', 'aws_collection_failed', 'warning', 'aws:monitor', { error, ...extra }, at);
+    if (!blocked.size && !addressesInPlace(applied).size) {
+      // Nothing is blocked and no deny was left in place: whatever could not be
+      // applied before has nothing to apply now. Closed as that, not as recovered.
+      source('aws:blocklist', iso(now), true, 180_000);
+      for (const scope of ['account', ...regions]) check('aws', scope, 'blocklist', 'aws_collection_failed', 'aws:blocklist', true, [], { resolutionEvidence: { reason: 'no_blocks' } });
+    } else {
+      const recent = fresh(applied?.at, now, BLOCKLIST_MAX_AGE_MS), behind = recent && applied.seq !== blocklist.seq;
+      const account = errors.filter((e) => e.region === 'account').map((e) => e.error);
+      const whole = source('aws:blocklist', applied?.at, recent && !behind && !account.length, BLOCKLIST_MAX_AGE_MS);
+      check('aws', 'account', 'blocklist', 'aws_collection_failed', 'aws:blocklist', whole);
+      if (!recent) fault('account', 'the block list was not applied: no pass of the agent in 30 minutes', iso(now), { lastObservationAt: sources['aws:blocklist'].observedAt });
+      else if (behind && !fresh(blocklist.updatedAt, now, BLOCKLIST_APPLY_MS)) fault('account', 'the block list changed and the change was not applied within 10 minutes', iso(now));
+      else if (!behind && account.length) fault('account', account.slice(0, 5).join(', '), applied.at);
+      // While an error stands for the account (a pass that may not have looked at every region), no region is called recovered.
+      for (const region of regions) {
+        const here = errors.filter((e) => e.region === region).map((e) => e.error), pk = `aws:blocklist:${region}`;
+        check('aws', region, 'blocklist', 'aws_collection_failed', pk, source(pk, applied?.at, whole && !here.length, BLOCKLIST_MAX_AGE_MS));
+        if (recent && !behind && here.length) fault(region, here.slice(0, 5).join(', '), applied.at);
       }
     }
   }

@@ -1,5 +1,5 @@
 import { Fragment, useMemo, useState } from 'react';
-import { ago, bytes, clock, useNow, useResource, useSession } from '../lib.js';
+import { ago, api, bytes, clock, useNow, useResource, useSession } from '../lib.js';
 import { Empty, Err, Section, Stat } from '../ui.jsx';
 import { Columns, HBars, MiniColumns, TipLayer, TipRow } from '../charts.jsx';
 import { SERIES, useTip } from '../viz.js';
@@ -178,18 +178,22 @@ function PublicInventory({ inv, now, bind, tip, signedIn, viewer }) {
 const EGRESS_STATE = { normal: ['ok', 'normal'], above: ['warn', 'above baseline'], high: ['down', 'far above baseline'], learning: ['stopped', 'no baseline yet'] };
 const raised = (g) => g.state === 'above' || g.state === 'high';
 function Egress({ viewer, now, bind }) {
-  const { data } = useResource(`/api/aws/egress?as=${viewer}`, (t) => t === 'aws');
-  // No report yet (the agent makes the first one within minutes): no section.
-  if (!data?.groups) return null;
-  const groups = [...data.groups].sort((a, b) => Number(raised(b)) - Number(raised(a)) || b.last24hBytes - a.last24hBytes);
-  const candidates = (data.peers || []).filter((p) => p.candidate);
-  const end = Date.parse(data.windowEndsAt);
+  const session = useSession();
+  const { data: report } = useResource(`/api/aws/egress?as=${viewer}`, (t) => t === 'aws');
+  // The block list: a count for everybody; for an administrator the addresses, and where the agent has them in place.
+  const { data: blocks, reload } = useResource(`/api/aws/blocks?as=${viewer}`, (t) => t === 'aws');
+  const data = report?.groups ? report : null;
+  // No report yet (the agent makes the first one within minutes) and nothing blocked: no section.
+  if (!data && !blocks?.count) return null;
+  const groups = [...(data?.groups || [])].sort((a, b) => Number(raised(b)) - Number(raised(a)) || b.last24hBytes - a.last24hBytes);
+  const candidates = (data?.peers || []).filter((p) => p.candidate);
+  const end = Date.parse(data?.windowEndsAt);
   const dayEnds = (g, i) => (Number.isFinite(end) ? clock(end - (g.daily.length - 1 - i) * 86400_000).slice(5, 16) + 'Z' : '—');
   return (
-    <Section title="Data transfer out" right={<span className="text-dim text-[11px]">
+    <Section title="Data transfer out" right={data && <span className="text-dim text-[11px]">
       NetworkOut · 6 h against the 14-day median · <span className={data.stale ? 'lv-warn' : ''} title={clock(data.at)}>collected {ago(data.at, now)} ago</span>
       {data.incomplete > 0 && <span className="lv-warn"> · {data.incomplete} region(s) not read</span>}</span>}>
-      <div className="panel overflow-x-auto max-h-[420px]">
+      {data && <div className="panel overflow-x-auto max-h-[420px]">
         <table className="grid w-full text-[12px]">
           <thead><tr><th>Network</th><th>Region</th><th className="num">Instances</th><th className="num">Baseline / day</th><th className="num">Last 24 h</th><th className="num">Last 6 h</th><th className="num">Expected</th><th className="num">Ratio</th><th>15 days</th><th>State</th></tr></thead>
           <tbody>
@@ -224,13 +228,13 @@ function Egress({ viewer, now, bind }) {
           </tbody>
         </table>
         {!groups.length && <div className="p-4 text-dim text-center">No group was read.</div>}
-      </div>
+      </div>}
       {candidates.length > 0 && (
         <div className="panel overflow-x-auto max-h-[300px] mt-2">
           <table className="grid w-full text-[12px]">
-            <thead><tr><th>Outside address on several nodes at once</th><th>Network</th><th>Client</th><th className="num">Nodes</th><th className="num">Sent on open connections</th><th className="num">As blocks</th><th className="num">Rate</th><th>Seen</th></tr></thead>
+            <thead><tr><th>Outside address on several nodes at once</th><th>Network</th><th>Client</th><th className="num">Nodes</th><th className="num">Sent on open connections</th><th className="num">As blocks</th><th className="num">Rate</th><th>Seen</th>{session.admin && <th>Network ACLs</th>}</tr></thead>
             <tbody>{candidates.map((p) => (
-              <tr key={`${p.network}/${p.address}`}>
+              <tr key={`${p.network}/${p.address}`} data-peer={p.address}>
                 <td className="mono">{p.address}{p.inbound ? <span className="tag ml-1">inbound</span> : null}</td>
                 <td className="mono text-dim">{p.network}</td>
                 <td className="mono">{p.client}</td>
@@ -239,12 +243,90 @@ function Egress({ viewer, now, bind }) {
                 <td className="num text-dim">{bytes(p.blockBytes)}</td>
                 <td className="num">{bytes(p.bytesPerSecond)}/s</td>
                 <td className="mono text-dim" title={clock(p.at)}>{ago(p.at, now)} ago</td>
+                {session.admin && <td className="!whitespace-normal">{p.blocked ? <span className="tag">blocked</span> : <BlockAddress address={p.address} reload={reload} />}</td>}
               </tr>
             ))}</tbody>
           </table>
         </div>
       )}
+      <Blocked blocks={blocks} now={now} admin={session.admin} reload={reload} />
     </Section>
+  );
+}
+
+// Block an address at the network ACLs (administrators). It asks why, and for how long.
+const BLOCK_DAYS = [[7, '7 days'], [30, '30 days'], [90, '90 days'], [365, 'a year'], [null, 'until removed']];
+function BlockAddress({ address, reload }) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState('');
+  const [days, setDays] = useState(30);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  if (!open) return <button className="btn !py-0.5 !px-2 !text-[11.5px]" onClick={() => setOpen(true)}>Block…</button>;
+  const block = async () => {
+    setBusy(true); setError(null);
+    try { await api('/api/aws/blocks', { method: 'POST', body: { address, reason, days } }); setOpen(false); setReason(''); reload(); } catch (e) { setError(e); } finally { setBusy(false); }
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 min-w-[260px]">
+      <input className="input flex-1 min-w-[150px]" placeholder={`why ${address} is blocked`} aria-label="Reason" maxLength={200} value={reason} onChange={(e) => setReason(e.target.value)} />
+      <select className="input" aria-label="For how long" value={String(days)} onChange={(e) => setDays(e.target.value === 'null' ? null : Number(e.target.value))}>{BLOCK_DAYS.map(([d, label]) => <option key={String(d)} value={String(d)}>{label}</option>)}</select>
+      <button className="btn btn-danger !py-0.5 !px-2 !text-[11.5px]" disabled={busy || reason.trim().length < 3} onClick={block}>Block</button>
+      <button className="btn !py-0.5 !px-2 !text-[11.5px]" disabled={busy} onClick={() => { setOpen(false); setError(null); }}>Cancel</button>
+      {error && <div className="basis-full"><Err error={error} /></div>}
+    </div>
+  );
+}
+
+// The addresses the console denies at the network ACLs. Everybody: how many. An administrator: which, since
+// when and until when, who blocked each and why, on how many ACLs the agent has it in place, and Unblock.
+function Blocked({ blocks, now, admin, reload }) {
+  const [busy, setBusy] = useState(null);
+  const [error, setError] = useState(null);
+  if (!blocks?.count && !blocks?.applied?.lingering?.length) return null;
+  if (blocks.public) return <div className="mt-2 text-[12px] text-dim" data-blocked-count>{blocks.count} address{blocks.count === 1 ? '' : 'es'} blocked at the network ACLs</div>;
+  const applied = blocks.applied;
+  const unblock = async (b) => {
+    if (!window.confirm(`Unblock ${b.address}? The agent removes its deny from every network ACL within a minute or two.`)) return;
+    setBusy(b.address); setError(null);
+    try { await api(`/api/aws/blocks/${b.address}`, { method: 'DELETE' }); reload(); } catch (e) { setError(e); } finally { setBusy(null); }
+  };
+  const who = (by) => (by.worker ? `${by.worker} (triage worker)` : `${by.login}${by.token ? ' · API token' : ''}`);
+  const place = (b) => (!applied ? ['warn', 'not applied yet'] : !applied.current ? ['info', 'waiting for the agent']
+    : [b.acls > 0 && b.inPlace === b.acls ? 'ok' : 'warn', `in place on ${b.inPlace} of ${b.acls} network ACL${b.acls === 1 ? '' : 's'}`]);
+  return (
+    <div className="mt-2" data-blocked>
+      <div className="panel overflow-x-auto max-h-[300px]">
+        <table className="grid w-full text-[12px]">
+          <thead><tr><th>Blocked address ({blocks.count} of {blocks.max})</th><th>Since</th><th>Until</th><th>By</th><th>Reason</th><th>Network ACLs</th>{admin && <th />}</tr></thead>
+          <tbody>{blocks.blocks.map((b) => {
+            const [level, label] = place(b);
+            return (
+              <tr key={b.address} data-block={b.address}>
+                <td className="mono">{b.address}</td>
+                <td className="mono text-dim" title={clock(b.addedAt)}>{ago(b.addedAt, now)} ago</td>
+                <td className="mono text-dim" title={b.expiresAt ? clock(b.expiresAt) : undefined}>{b.expiresAt ? b.expiresAt.slice(0, 10) : 'removed by hand'}</td>
+                <td className="mono">{who(b.by)}</td>
+                <td className="!whitespace-normal max-w-[360px] break-words">{b.reason}</td>
+                <td className={`lv-${level}`}>{label}</td>
+                {admin && <td className="text-right"><button className="btn !py-0.5 !px-2 !text-[11.5px]" disabled={busy === b.address} onClick={() => unblock(b)}>Unblock</button></td>}
+              </tr>
+            );
+          })}</tbody>
+        </table>
+        {!blocks.blocks.length && <div className="p-3 text-dim text-[12px]">No address is blocked.</div>}
+      </div>
+      {applied && (applied.stale || applied.errors.length > 0 || applied.lingering.length > 0 || applied.refused.length > 0 || applied.foreign > 0) && (
+        <div className="mt-1 text-[11.5px] text-dim">
+          {applied.stale && <span className="lv-warn mr-3">the agent's last pass over the network ACLs was {ago(applied.at, now)} ago</span>}
+          {applied.errors.length > 0 && <span className="lv-warn mr-3 mono">{applied.errors.slice(0, 6).map((e) => `${e.region}: ${e.error}`).join(' · ')}</span>}
+          {applied.refused.length > 0 && <span className="lv-warn mr-3">not applied, ours or protected now: <span className="mono">{applied.refused.join(', ')}</span></span>}
+          {applied.lingering.length > 0 && <span className="lv-warn mr-3">unblocked and still denied: <span className="mono">{applied.lingering.join(', ')}</span></span>}
+          {applied.foreign > 0 && <span>{applied.foreign} other {applied.foreign === 1 ? 'entry' : 'entries'} in rules 1 to 40 left alone</span>}
+        </div>
+      )}
+      <Err error={error} />
+    </div>
   );
 }
 

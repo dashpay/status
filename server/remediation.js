@@ -35,6 +35,7 @@ const ENDED = { network_removed: 'The network no longer exists', target_removed:
   superseded: 'Superseded by a newer release in the same line',
   accepted_change: 'The page changed most of its text at once and stayed that way for a day; it is taken as it is now',
   no_baseline: 'The instances of this group were replaced and it has no baseline yet; nothing says the transfer came down',
+  no_blocks: 'No address is blocked any more and no deny was left in place; there is nothing left to apply',
   cannot_be_checked: 'The page can no longer be checked from the status host (Cloudflare challenges it); nothing says it recovered' };
 // Recovered and closed cases stay listed this long, newest first, up to a limit:
 // the list is for reading, and the first cycle of a new rule can end thousands.
@@ -77,7 +78,7 @@ export function describe(issue) {
     case 'aws_egress': return { detail: join([typeof e.ratio === 'number' && Number.isFinite(e.ratio) ? `${e.ratio.toFixed(1)} times its baseline` : null,
       gib(e.recent6hBytes) && `${gib(e.recent6hBytes)} in 6 h${gib(e.expected6hBytes) ? `, ${gib(e.expected6hBytes)} expected` : ''}`,
       gib(e.baselinePerDayBytes) && `baseline ${gib(e.baselinePerDayBytes)} a day`, iso(e.since) ? `since ${iso(e.since).replace('T', ' ').slice(0, 16)}Z` : null,
-      Array.isArray(e.peers) && e.peers.length ? `${e.peers.length} outside ${e.peers.length === 1 ? 'address' : 'addresses'} on several nodes at once` : null]) };
+      Array.isArray(e.peers) && e.peers.length ? `${e.peers.length} outside ${e.peers.length === 1 ? 'address' : 'addresses'} on several nodes at once${e.peers.some((p) => p?.blocked === true) ? ` (${e.peers.filter((p) => p?.blocked === true).length} blocked)` : ''}` : null]) };
     case 'aws_scheduled_event': return { detail: join((Array.isArray(e.events) ? e.events : []).slice(0, 5).map((v) => text(v?.code, 60))) };
     default: return {};
   }

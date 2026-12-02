@@ -79,6 +79,7 @@ Three kinds of case still wait for their own proof and can stay open: an
 | `expired` | `job_failed`: 24 hours after the failure with no later pass on record (the producer sees finished jobs for a day). `queue_wait`: not seen waiting for 24 hours while the queue was being observed. |
 | `ignored_job` | `job_failed` for a job listed in `remediation.ignoredCiJobs` (see the README). |
 | `no_baseline` | `aws_egress`: every instance of the group was replaced, so it has no baseline to be compared with ("Data transfer out" below). |
+| `no_blocks` | `aws_collection_failed` for the block list: no address is blocked any more and no deny was left in place, so there is nothing left to apply ("The block list" below). |
 | `superseded` | A release compatibility task whose release has a newer one in the same `major.minor` line. A release is superseded only by a newer release; a prerelease by any newer version. A superseded release is never opened as a task. |
 
 A maintenance hold does not keep a closed case open: an operation on a network
@@ -104,8 +105,9 @@ The unprivileged `STATUS_MODE=incidents` sidecar is the **single writer** of
 `data/incidents/state.json`. The rest of `/data` is read-only to it; it has no
 cloud, SSH or Docker credentials and makes no network request. Every minute it
 evaluates network state, CI reporters, the GitHub queue, the AWS inventory,
-runtime-health results and data transfer report and the website page checks,
-and writes the file. Its container is healthy while
+runtime-health results and data transfer report, the block list with what the
+agent found at the network ACLs, and the website page checks, and writes the
+file. Its container is healthy while
 the file is less than three minutes old.
 
 Deploy `compose.yml` together with `incident-compose.yml`. The deployment
@@ -353,6 +355,101 @@ often stays under 256 MiB a connection and is not listed. A peer that
 completes MNAUTH (a registered masternode) is never listed, whatever it takes.
 A taker on fewer than three of our nodes is listed and is no candidate.
 
+### The block list
+
+A **block** is one outside IPv4 address that the console denies at the network
+ACLs: one entry, `deny`, all protocols, `<address>/32`, inbound and outbound (a
+network ACL is stateless, so both directions are denied), on **every network
+ACL of every region the account runs instances in**. The list is
+`data/aws/blocklist.json`, written by the web process alone
+(`server/blocklist.js`); each block records the address, since when, by whom,
+why, for which incident, and until when. The agent applies it
+(`agent/aws-blocklist.js`): asked every minute, it makes a pass every ten
+minutes, and at once when the list changed. **Without a list file it makes no
+call at all**: a console that never blocked anything never reads or touches an
+ACL. (Once the file exists, an emptied list is still a list: the agent goes on
+reading the ACLs every ten minutes, to remove what has run out.)
+
+**The managed range** is rule numbers 1 to 40, in each direction. Nothing
+outside it is ever created, changed or deleted. Inside it:
+
+- an entry that is such a deny for an address on the list is adopted as it is,
+  whatever its number, and never duplicated (a rule somebody made by hand at
+  number 10 simply becomes the console's);
+- an entry that is such a deny for an address **not** on the list is deleted:
+  that is how an unblock, an expiry, and a rule left over from before reach the
+  ACLs. So a deny of this exact kind that a person adds by hand in rules 1 to
+  40 is removed on the next pass unless the address is on the list;
+- anything else in the range (an allow, another protocol, a wider CIDR, IPv6)
+  is somebody else's: left alone, and reported by number and direction;
+- a missing entry is created at the lowest free number of the range.
+
+A failure on one entry or one ACL is recorded and does not stop the others. What
+the agent found is in `data/aws/blocklist-state.json`: when, for which `seq` of
+the list, and for each region and ACL its id, its VPC, the addresses in place
+in each direction, foreign entries (number and direction only) and errors
+(names only).
+
+**Guard rails** (`blockRefusal` in `shared/blocklist.js`, one function for
+every path that writes, and asked again by the agent when it applies the
+list). An address is refused, with the reason, when it is not a single IPv4
+address (no CIDR; **IPv6 cannot be blocked in this version**); when it is not
+an address of the public internet; when it is one of ours (an instance's public
+or private address, an Elastic IP, a NAT gateway); when the inventory cannot
+say which addresses are ours right now (a listing missing, or older than 30
+minutes): then **every** block is refused, and the agent changes nothing; when
+it is inside `aws.neverBlock` of the settings; when it is blocked already; and
+when 12 addresses are blocked (`MAX_BLOCKS`: an ACL holds 20 rules a direction,
+its default rules included). These are the rules that make a peer a
+`candidate` or not, so what monitoring offers can be blocked, and what cannot
+be blocked is never offered. An address that becomes ours, or is put on the
+never-block list, after it was blocked is lifted from the ACLs on the next pass
+and reported (`AddressRefused`).
+
+**Expiry.** A block lasts 30 days unless an administrator says otherwise (1 to
+365 days, or kept until removed). One that has run out is not in force from
+that moment: the agent removes it on its next pass, and the list drops it with
+its next write.
+
+**Who may block.** An administrator (a signed-in session, or an admin API
+token) blocks and unblocks any address the guard rails allow, with a reason.
+**The triage worker blocks only what monitoring itself measured**, and only
+where it may repair: the data transfer report is fresh; the address is a
+`candidate` in it; the incident it names is open and has an `aws_egress` fault
+whose evidence names that address; and that incident's `fixing` is `on`, which
+for this fault means `aws:egress` is set to `repair` by name and the master
+switch is on. Its blocks always last 30 days. **It cannot unblock**: it can cut
+an address off and cannot let one back in. A candidate is blocked once: the
+evidence and `GET /api/aws/egress` mark a peer `blocked`, and a blocked
+address is no reason to act again. A block does not end the fault; monitoring
+does, when the transfer comes down.
+
+**Lifting one by hand.** On the AWS page (Unblock), or
+`DELETE /api/aws/blocks/<address>`; the agent removes the entries within a
+minute or two. If the console is not to be had: remove the address's entry from
+`blocklist.json` and add 1 to `seq` (the agent then lifts it everywhere), or
+delete the deny entries in the VPC console. Deleting the entries alone does not
+last: the agent puts them back while the address is on the list. To stop the
+console changing ACLs altogether, withhold the IAM policy
+(`deploy/iam/status-blocklist.json`): passes then fail, and say so.
+
+**When the list is not applied** monitoring files `aws_collection_failed`
+(warning, target `blocklist`, in the incident of the other AWS collection
+faults): for the account when the agent made no pass in 30 minutes or a change
+was not applied within 10; for a region when a pass ran into an error there.
+They end on a fresh pass that applied the list as it is now without an error,
+and are closed as `no_blocks` when nothing is blocked any more and no deny was
+left in place. An address that was unblocked and is still denied keeps the
+fault open.
+
+Limits: IPv4 only. One address, not a range: somebody who moves to another
+address is a new address, and an address can pass to somebody else, which is
+why blocks expire. 12 at a time. A network ACL cuts the address off from
+everything in those subnets, in both directions, not only from Dash Core's
+port. Regions with nothing running are not looked at (a region where a deny was
+left is, until it is removed). Nothing is blocked at security groups,
+CloudFront or load balancers.
+
 **Rolling back.** The release before data transfer out was monitored knows
 neither `aws_egress` nor the target `aws:egress`. Put back, it cannot end an
 open `aws_egress` case, nor the `cloudwatch:GetMetricData` and `egress`
@@ -360,7 +457,10 @@ collection cases: they stay open until this release returns. And it reads a
 saved `aws:egress` policy override as a policy entry it cannot read, which
 pauses repair for everything until the policy is saved again. So before going
 back: clear the `aws:egress` override on the Remediation page, and file those
-cases as known or wait them out.
+cases as known or wait them out. That release has no block list either: its
+agent applies nothing and removes nothing, so denies that are in place stay in
+place, past their expiry, until this release returns or somebody deletes them
+in the VPC console. Unblock what should not outlast the rollback first.
 
 ## Upstream release compatibility tasks
 
