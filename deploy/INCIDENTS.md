@@ -238,10 +238,13 @@ issues of the domain `aws`, with the region as scope and `egress:<group>` as
 target. The definitions are constants at the top of the collector:
 
 - **Group**: the instances of one region that belong to one network, as
-  discovery tells it: the tag `dashnet:network`, else `DashNetwork`, else a
-  name `dn-<network>-<role>-…`. Everything else is the group `other`.
-- **Hours and days**: only complete hours count, and an hour with no datapoint
-  is 0. Days are 24-hour blocks counted back from the last complete hour.
+  discovery tells it: the tag `dashnet:network`, else the tag the settings name
+  (`aws.tagKey`, `DashNetwork`), else a name `dn-<network>-<role>-…`.
+  Everything else is the group `other`.
+- **Hours and days**: only complete hours count, and an hour is complete a
+  quarter of an hour after it ended (CloudWatch is still filling it in until
+  then). An hour with no datapoint is 0, except among the last six (below).
+  Days are 24-hour blocks counted back from the last complete hour.
 - **Baseline per day**: the median of the 14 days before the last 24 hours,
   counting only days that begin after the group's first datapoint. With fewer
   than 7 such days the group is `learning`.
@@ -251,42 +254,74 @@ target. The definitions are constants at the top of the collector:
 | --- | --- | --- |
 | `aws_egress` | warning | `above`: the last 6 hours are at least 1.5 times what was expected **and** at least 25 GB more. |
 | `aws_egress` | critical | `high`: at least 4 times **and** at least 100 GB more. |
-| `aws_collection_failed` | warning | A region did not answer (target `cloudwatch:GetMetricData`); or the report is older than two hours, dated ahead of the clock or cannot be read (scope `account`, target `egress`). |
+| `aws_collection_failed` | warning | A region did not answer, a query came back in part or not at all, or a group's last six hours have a gap (target `cloudwatch:GetMetricData`, one warning a region; for a gap the evidence names the groups); or the report is older than two hours, dated ahead of the clock or cannot be read (scope `account`, target `egress`). |
 
 A group that is above stays so until it is under 1.25 times **or** under 15 GB
-more: a rise that hovers at the threshold is one case. The case ends, as a
-recovery, on a later report that says `normal` for the group. Two endings are
-closures: `target_removed`, when the group has been absent for ten minutes from
-reports in which every region answered and that were made from a whole instance
-listing; and `no_baseline`, when all of a group's instances were replaced and
-it is `learning` again, so that nothing would ever say the transfer came down.
-A region that did not answer has no group in the report at all: its cases
-neither end nor recover, and what the report before said of it is not repeated
-(only that it was above is remembered, for when it answers again).
+more, and one that is far above stays that until it is under 3.25 times **or**
+under 80 GB more: a rise that hovers at a threshold is one case at one
+severity. The case ends, as a recovery, on a later report that says `normal`
+for the group. Two endings are closures: `target_removed`, when the group has
+been absent for ten minutes from reports in which everything was read and that
+were made from a whole, current instance listing; and `no_baseline`, when all
+of a group's instances were replaced and it is `learning` again, so that
+nothing would ever say the transfer came down.
+
+**What was not measured is never read as a fall.** A region that did not
+answer has no group in the report at all. Neither has a group with a baseline
+for which, in one of the last six hours, an instance was running and no
+instance has a datapoint: that hour was not measured, and five hours of six
+would read as a recovery. Such a group is not judged in that report, and the
+report lists the gap as an error. In both cases its cases neither end nor
+recover, and what the report before said of it is not repeated; only that it
+was above, and since when, is remembered for the report that can measure it
+again. The same holds for a region that dropped out of the instance listing
+(the listing failed there, or is more than 30 minutes old): the group is
+forgotten only when it is measured, or when a whole, current listing and a
+region that answered say there is nothing of it to measure.
 
 The evidence is the figures (baseline per day, last 24 hours, last 6 hours and
 what was expected, the ratio, since when), up to eight instances that are
 furthest above their own median of the same days, and **who is taking it**: the
 host probe lists, for each node, the peers on Dash Core's P2P port that are not
 masternodes and have been sent 256 MiB or more on their connection as it
-stands (at most five a node). The agent adds them up per network and address
-and marks one a `candidate` when monitoring measured that address taking bulk
-data from several of our nodes at once: on at least 3 hosts of the network,
-2 GB or more in all at 250 kB/s or more, an address of the public internet,
-and not one of ours (no instance's public or private address, no Elastic IP,
-no NAT gateway; with an inventory that is not whole there are no candidates).
-Only candidates are in the evidence. A candidate is a measurement, not a
-verdict.
+stands (the five it is sending to fastest). The agent adds them up per network
+and address and marks one a `candidate` when monitoring measured that address
+taking bulk data from several of our nodes at once:
+
+- **Each host counts for itself.** A host counts for a peer when on that host
+  alone the peer has been sent 256 MiB or more at an average of 100 kB/s or
+  more. A candidate has at least 3 counting hosts of one network, and the
+  counting hosts together sent it 2 GB or more. One host's numbers never stand
+  in for another's; what a single host adds to the sums that are shown is
+  capped (10 TB, 1 GB/s).
+- **It is an IPv4 address of the public internet.** An IPv4 address written as
+  IPv6 (`::ffff:…`) is that IPv4 address. IPv6 peers are listed and are never
+  candidates.
+- **It is not ours.** Not an instance's public or private address, an Elastic
+  IP or a NAT gateway, by an inventory in which every such listing answered and
+  that is at most 30 minutes old; and not inside `aws.neverBlock` of the
+  settings (IPv4 addresses and CIDRs, at most 100: our hosts outside this AWS
+  account, people, services). With an inventory that cannot say, or a
+  never-block list that cannot be read, there are no candidates at all. The
+  first report after the agent starts waits, up to five minutes, for the
+  inventory scan of that process.
+
+A report keeps 20 peers a network, candidates first. Only candidates are in the
+evidence. A candidate is a measurement, not a verdict.
 
 Peer addresses are third parties'. The collector takes them out of the probe
 result before it is kept (`takeBulkPeers`): they are never in
 `state/<network>.json`, so no view of a network can show them, and wait in a
-file of the agent's own (`<AGENT_PRIVATE_DIR>/peers/`). From the report they
-reach administrators, the incident reader and the triage worker only
-(`GET /api/aws/egress`, the evidence of the issue). A peer's client name is
-text it chose itself: the probe reduces it to `name:version` (letters, digits
-and `._-`, at most 24 and 16 characters) or `other`, and every reader checks
-that form again (`shared/egress.js`).
+file of the agent's own (`<AGENT_PRIVATE_DIR>/peers/`, removed when its network
+is no longer configured). From the report they reach administrators, the
+incident reader and the triage worker only (`GET /api/aws/egress`, the evidence
+of the issue). **Nothing a peer chose itself leaves the host.** Its client name
+(`subver`) is kept only as one of a fixed list of clients we know (`DashCore`,
+`opentxs`, `dash-spv`, `rust-dash-spv`, `rdashd`, `dash-p2p`, `bitcore`,
+`dashj`, `dash-seeder`) with a version of digits and dots; anything else is
+`other`. The probe and every reader hold the same list (`shared/egress.js`; a
+test compares them). An address is kept only in its canonical spelling, and one
+with a zone (`%…`) not at all.
 
 A console whose agent has made no report has no faults of this kind, stale or
 otherwise, and none of its cases ends. An agent whose role may not read the
@@ -299,10 +334,23 @@ lasted more than a week, since it is the baseline by then; a rise under 25 GB
 in six hours. `NetworkOut` counts traffic inside AWS as well as to the
 internet, so the figures move with the bill and are not the bill. An instance
 that no longer exists is not in the past either: after a host is replaced its
-group's baseline is short of what the old one sent. Peers are known only for
-networks the console probes (not mainnet), only for Dash Core's P2P port, and
-only as they are when a report is made: a taker that reconnects often stays
-under 256 MiB a connection and is not listed.
+group's baseline is short of what the old one sent, so replacing half a group's
+instances can read as a rise; and terminating a group's only old instance
+leaves it `learning`, which closes an active case as `no_baseline`. Peers are
+known only for networks the console probes (not mainnet), only for Dash Core's
+P2P port, and only as they are when a report is made: a taker that reconnects
+often stays under 256 MiB a connection and is not listed. A peer that
+completes MNAUTH (a registered masternode) is never listed, whatever it takes.
+A taker on fewer than three of our nodes is listed and is no candidate.
+
+**Rolling back.** The release before data transfer out was monitored knows
+neither `aws_egress` nor the target `aws:egress`. Put back, it cannot end an
+open `aws_egress` case, nor the `cloudwatch:GetMetricData` and `egress`
+collection cases: they stay open until this release returns. And it reads a
+saved `aws:egress` policy override as a policy entry it cannot read, which
+pauses repair for everything until the policy is saved again. So before going
+back: clear the `aws:egress` override on the Remediation page, and file those
+cases as known or wait them out.
 
 ## Upstream release compatibility tasks
 

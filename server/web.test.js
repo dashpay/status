@@ -980,7 +980,7 @@ test('data transfer out: figures for everybody; instances and peer addresses for
   const report = { at, windowEndsAt: at, regions: ['us-west-2'], inventory: { at, complete: true }, errors: [{ region: 'eu-west-1', scope: 'cloudwatch:GetMetricData', error: 'AccessDenied' }], remembered: [],
     groups: [{ region: 'us-west-2', group: 'testnet', instances: 50, baselinePerDayBytes: 350e9, last24hBytes: 1070e9, recent6hBytes: 267.5e9, expected6hBytes: 87.5e9, ratio: 3.06, excessBytes: 180e9, state: 'above', since: at,
       daily: new Array(15).fill(350e9), hourly: new Array(72).fill(14e9), top: [{ id: 'i-0123456789abcdef0', name: 'dn-testnet-hp-masternode-13', recent6hBytes: 20e9, expected6hBytes: 2e9 }] }],
-    peers: [{ network: 'testnet', group: 'testnet', address: '203.0.113.7', client: 'opentxs:3.2.1-0-e5045d8', hosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000, inbound: true, at, candidate: true }] };
+    peers: [{ network: 'testnet', group: 'testnet', address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000, inbound: true, at, candidate: true }] };
   const private_ = ['203.0.113.7', 'i-0123456789abcdef0', 'dn-testnet-hp-masternode-13', 'opentxs', 'AccessDenied', 'eu-west-1'];
   const put = (w) => { mkdirSync(join(w.dataDir, 'aws'), { recursive: true }); writeFileSync(join(w.dataDir, 'aws', 'egress.json'), JSON.stringify(report)); };
   const isPublic = async (response, who) => {
@@ -994,10 +994,10 @@ test('data transfer out: figures for everybody; instances and peer addresses for
     assert.equal(response.status, 200, who);
     assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie'], who);
     const body = await response.json();
-    assert.deepEqual([body.public, body.groups[0].top[0].id, body.peers[0].address, body.peers[0].client, body.peers[0].candidate, body.errors[0].error], [false, 'i-0123456789abcdef0', '203.0.113.7', 'opentxs:3.2.1-0-e5045d8', true, 'AccessDenied'], who);
+    assert.deepEqual([body.public, body.groups[0].top[0].id, body.peers[0].address, body.peers[0].client, body.peers[0].candidate, body.errors[0].error], [false, 'i-0123456789abcdef0', '203.0.113.7', 'opentxs:3.2.1', true, 'AccessDenied'], who);
   };
-  const admin = await start(undefined, [], { triageWorkersFile: join(dir, 'workers.json') });
-  const member = await start(77, [{ id: 77, login: 'viewer', role: 'viewer', networks: ['*'] }]);
+  const admin = await start(undefined, [], { triageWorkersFile: join(dir, 'workers.json'), triageSettleMs: 0 });
+  const member = await start(77, [{ id: 77, login: 'viewer', role: 'viewer', networks: ['*'] }], { triageSettleMs: 0 });
   try {
     assert.equal((await admin.req('/api/aws/egress')).status, 404, 'no report yet');
     put(admin); put(member);
@@ -1017,12 +1017,32 @@ test('data transfer out: figures for everybody; instances and peer addresses for
     await isFull(await bot(admin, (await issueToken(admin, csrf, { label: 'admin', role: 'admin', networks: ['*'] })).token)('/api/aws/egress'), 'an admin API token');
     await isPublic(await bot(admin, (await issueToken(admin, csrf, { label: 'viewer', role: 'viewer', networks: ['*'] })).token)('/api/aws/egress'), 'a viewer API token');
     await isPublic(await bot(admin, (await issueToken(admin, csrf, { label: 'narrow', role: 'operator', networks: ['testnet'] })).token)('/api/aws/egress'), 'a narrowed API token');
+    // Who is an administrator is read afresh for this answer: one who is demoted gets the public answer on the next request, with no other request in between.
+    const settingsFile = join(admin.dataDir, 'settings.json'), was = readFileSync(settingsFile, 'utf8'), doc = JSON.parse(was);
+    writeFileSync(settingsFile, JSON.stringify({ ...doc, operators: [...doc.operators.map((o) => (o.id === 9920871 ? { ...o, role: 'viewer' } : o)), { id: 1, login: 'another', role: 'admin', networks: ['*'] }] }));
+    await isPublic(await admin.req('/api/aws/egress'), 'an administrator demoted a moment ago');
+    writeFileSync(settingsFile, was);
+    await isFull(await admin.req('/api/aws/egress'), 'an administrator again');
+
+    // Nothing else the console serves to a visitor or a member has the address. The issue that carries it is open in
+    // monitoring's state, and an administrator is shown it there: that is what the others must not be.
+    const paths = ['/api/overview', '/api/networks/testnet', '/api/aws', '/api/aws/egress', '/api/issues', '/api/remediation', '/api/remediation/triage', '/api/ci', '/api/websites', '/api/me'];
+    const issue = { id: 'e'.repeat(24), domain: 'aws', scope: 'us-west-2', target: 'egress:testnet', code: 'aws_egress', severity: 'warning', status: 'open', firstSeen: at, lastSeen: at, observedAt: at,
+      evidence: { ratio: 3.06, top: report.groups[0].top, peers: [{ address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, bytesPerSecond: 7_700_000 }] } };
+    for (const w of [admin, member]) {
+      mkdirSync(join(w.dataDir, 'incidents'), { recursive: true });
+      writeFileSync(join(w.dataDir, 'incidents', 'state.json'), JSON.stringify({ generatedAt: new Date().toISOString(), issues: [issue], sources: {}, outbox: [] }));
+    }
+    for (const path of ['/api/issues', '/api/remediation/triage', '/api/aws/egress']) assert.ok((await (await admin.req(path)).text()).includes('203.0.113.7'), `an administrator is shown it by ${path}`);
+    assert.ok((await (await bot(admin)('/api/remediation/triage', { headers: { authorization: `Bearer ${workerToken}` } })).text()).includes('203.0.113.7'), 'and so is the triage worker');
     // Signed out again: the public answer, not the one the administrator was just given.
     await admin.req('/api/auth/logout', { method: 'POST', headers: { 'x-csrf-token': csrf } });
     await isPublic(await admin.req('/api/aws/egress'), 'signed out');
-    // Nothing else the console serves to a visitor or a member has it.
-    for (const w of [admin, member]) for (const path of ['/api/overview', '/api/networks/testnet', '/api/aws', '/api/issues', '/api/remediation', '/api/remediation/triage'])
-      assert.ok(!(await (await w.req(path)).text()).includes('203.0.113.7'), path);
+    for (const [who, reader] of [['a visitor', admin.req], ['a member who is no administrator', member.req], ['an invented token', (path) => bot(admin)(path, { headers: { authorization: 'Bearer invented' } })]]) for (const path of paths) {
+      const text = await (await reader(path)).text();
+      // (A member is shown the inventory, and with it the instances by id: not the address, and not the peer's client.)
+      for (const leak of private_.slice(0, 4)) assert.ok(!text.includes(leak) || (leak.startsWith('i-') && path === '/api/aws' && who.startsWith('a member')), `${who}, ${path}: ${leak}`);
+    }
   } finally {
     admin.close(); member.close();
     if (saved === undefined) delete process.env.INCIDENT_API_TOKEN_FILE; else process.env.INCIDENT_API_TOKEN_FILE = saved;

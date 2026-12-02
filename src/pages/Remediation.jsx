@@ -297,8 +297,8 @@ function PolicyControls({ data, reload, onSaved }) {
           value={val(`aws:alarm:${a}`)} inherited={eff('aws:alarm', defaults.aws)} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`aws:alarm:${a}`, m)} />)}
         <ModeRow testKey="aws:health" label="Instance health & events" sub="Impaired EC2 hosts, scheduled maintenance"
           value={val('aws:health')} inherited={defaults.aws} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('aws:health', m)} />
-        <ModeRow testKey="aws:egress" label="Data transfer out" sub="A network sending more than its baseline"
-          value={val('aws:egress')} inherited={defaults.aws} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('aws:egress', m)} />
+        <ModeRow testKey="aws:egress" label="Data transfer out" sub="A network sending more than its baseline · repair only when chosen here"
+          value={val('aws:egress')} inherited={defaults.aws === 'repair' ? 'observe' : defaults.aws} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('aws:egress', m)} />
         <ModeRow testKey="aws:idle" label="Unused resources" sub="Unattached volumes and idle Elastic IPs"
           value={val('aws:idle')} inherited={defaults.aws} masterOn={masterOn} busy={busy} onChange={(m) => setTarget('aws:idle', m)} />
         <ModeRow testKey="aws:monitor" label="AWS collection" sub="Stale or failed AWS collector"

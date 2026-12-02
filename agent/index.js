@@ -29,9 +29,10 @@ let discover = createDiscovery({ region: settings.aws.region, tagKey: settings.a
 let awsKey = JSON.stringify([settings.aws.region, settings.aws.tagKey]);
 // Peer addresses the probe reports stay in the agent's own directory.
 const collector = createCollector({ pool, stateDir: dirs.state, peersDir: join(PRIVATE, 'peers'), log });
-const aws = createAwsInventory({ dataDir: DATA, home: settings.aws.region, log });
+const aws = createAwsInventory({ dataDir: DATA, home: settings.aws.region, tagKey: () => settings.aws.tagKey, log });
 const awsHealth = createAwsHealth({ dataDir: DATA, log });
-const awsEgress = createAwsEgress({ dataDir: DATA, peersDir: join(PRIVATE, 'peers'), tags: () => settings.networks.map((n) => n.tag), log });
+const awsEgress = createAwsEgress({ dataDir: DATA, peersDir: join(PRIVATE, 'peers'), tags: () => settings.networks.map((n) => n.tag), tagKey: () => settings.aws.tagKey,
+  neverBlock: () => settings.aws.neverBlock || [], log });
 // Connection facts for console devnets (members' Connect tab), from the workdirs.
 const devnetConfigs = createConfigWriter({ privateDir: PRIVATE, dataDir: DATA, registry: () => readJSON(join(DATA, 'devnets.json'), {}), log });
 const wake = new Set();
@@ -112,6 +113,7 @@ async function loop() {
   if (since > settings.discoverySeconds * 1000 || (missing && since > 30_000)) {
     lastDiscovery = Date.now();
     await refreshInventory();
+    try { collector.forgetPeers([...names]); } catch (e) { log('peers of removed networks not cleared:', e.code || e.name); }
   }
   for (const n of settings.networks) {
     if (n.source === 'report' || n.chainType === 'mainnet' || n.tag === 'mainnet-support') continue;

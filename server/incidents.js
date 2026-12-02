@@ -444,16 +444,25 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
   // each region that did not answer. Read through an allowlist (shared/egress.js).
   const egress = object(aws?.egress) ? aws.egress : null;
   if (egress) {
-    const seen = new Set();
-    const failed = reportErrors(egress).filter((e) => !seen.has(`${e.region}\n${e.scope}`) && seen.add(`${e.region}\n${e.scope}`));
+    // What could not be read: a region that did not answer (no group of it is
+    // in the report), or, with `group`, one group whose recent hours have a gap
+    // (that group is not in it; the others of its region are, and are judged).
+    const failed = reportErrors(egress), down = new Set(failed.filter((e) => !e.group).map((e) => e.region)), gapped = new Set(failed.filter((e) => e.group).map((e) => `${e.region}/${e.group}`));
     const current = source('aws:egress', egress.at, Array.isArray(egress.errors) && Array.isArray(egress.groups) && Array.isArray(egress.regions), EGRESS_MAX_AGE_MS);
     // An error of no region: the collector could not make a report at all.
-    const whole = !failed.some((e) => e.region === 'account');
+    const whole = !down.has('account');
     check('aws', 'account', 'egress', 'aws_collection_failed', 'aws:egress', current && whole);
     if (!current) add('aws', 'account', 'egress', 'aws_collection_failed', 'warning', 'aws:monitor', { error: 'data transfer report missing or stale', lastObservationAt: sources['aws:egress'].observedAt });
     else {
-      for (const e of failed) add('aws', e.region, e.scope, 'aws_collection_failed', 'warning', 'aws:monitor', { error: e.error }, egress.at);
-      const groups = reportGroups(egress, true).filter((g) => !failed.some((e) => e.region === g.region));
+      // One warning for a region and call, whatever stands behind it.
+      const warned = new Set();
+      for (const e of failed) {
+        if (warned.has(`${e.region}\n${e.scope}`)) continue;
+        warned.add(`${e.region}\n${e.scope}`);
+        const groups = failed.filter((x) => x.region === e.region && x.scope === e.scope && x.group).map((x) => x.group).slice(0, 20);
+        add('aws', e.region, e.scope, 'aws_collection_failed', 'warning', 'aws:monitor', { error: e.error, ...(groups.length && !down.has(e.region) ? { groups } : {}) }, egress.at);
+      }
+      const groups = reportGroups(egress, true).filter((g) => !down.has(g.region) && !gapped.has(`${g.region}/${g.group}`));
       const asked = new Set([...egress.regions.filter(text), ...groups.map((g) => g.region)]);
       // A region with nothing running is not asked. That it has no error says
       // "nothing to collect" only when the instance listing behind the report was whole.
@@ -463,12 +472,14 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
         const valid = source(pk, egress.at, whole && !failed.some((e) => e.region === region) && (asked.has(region) || listed), EGRESS_MAX_AGE_MS);
         check('aws', region, 'cloudwatch:GetMetricData', 'aws_collection_failed', pk, valid);
       }
-      // A group is gone when a report with every region answered, made from a whole instance listing, does not have it.
+      // A group is gone when a report with everything read, made from a whole instance listing, does not have it.
       inventories['aws:egress'] = !failed.length && listed && egress.at;
       // Who is taking it: the addresses monitoring measured on several nodes of that network at once.
       const candidates = reportPeers(egress).filter((p) => p.candidate);
       for (const g of groups) {
-        const pk = `aws:egress:${g.region}`, target = `egress:${g.group}`;
+        // A group has a source of its own: a gap in another group of its region says nothing about this one.
+        const pk = `aws:egress:${g.region}/${g.group}`, target = `egress:${g.group}`;
+        source(pk, egress.at, whole, EGRESS_MAX_AGE_MS);
         // A group whose instances were all replaced has no baseline for a week:
         // nothing will say its transfer came down. Its case is closed as that, not as recovered.
         const closure = g.state === 'learning' ? { resolutionEvidence: { reason: 'no_baseline' } } : null;
@@ -477,7 +488,7 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
         add('aws', g.region, target, 'aws_egress', g.state === 'high' ? 'critical' : 'warning', pk, {
           state: g.state, baselinePerDayBytes: g.baselinePerDayBytes, last24hBytes: g.last24hBytes, recent6hBytes: g.recent6hBytes, expected6hBytes: g.expected6hBytes,
           ratio: g.ratio, excessBytes: g.excessBytes, since: g.since, instances: g.instances, top: g.top,
-          peers: candidates.filter((p) => p.group === g.group).slice(0, 10).map((p) => ({ address: p.address, client: p.client, hosts: p.hosts, sentBytes: p.sentBytes, bytesPerSecond: p.bytesPerSecond })),
+          peers: candidates.filter((p) => p.group === g.group).slice(0, 10).map((p) => ({ address: p.address, client: p.client, hosts: p.hosts, countingHosts: p.countingHosts, sentBytes: p.sentBytes, bytesPerSecond: p.bytesPerSecond })),
         }, egress.at);
       }
     }

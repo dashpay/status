@@ -798,6 +798,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   app.get('/api/aws/egress', (req, res) => {
     const report = readJSON(join(awsDir, 'egress.json'));
     if (!report) return res.status(404).json({ error: 'No data transfer report yet; the agent makes one every 30 minutes' });
+    // Who is an administrator is read afresh, as for the issues and triage answers.
+    reloadSettings();
     const full = isAdmin(req) || apiAuthorized(req.get('authorization'), readSecret(process.env.INCIDENT_API_TOKEN_FILE)) || !!triage.workerOf(req.get('authorization'));
     res.set('Cache-Control', full ? 'private, no-store' : 'no-store').vary('Cookie').json(egressView(report, { full, now: clock() }));
   });

@@ -234,7 +234,7 @@ function Egress({ viewer, now, bind }) {
                 <td className="mono">{p.address}{p.inbound ? <span className="tag ml-1">inbound</span> : null}</td>
                 <td className="mono text-dim">{p.network}</td>
                 <td className="mono">{p.client}</td>
-                <td className="num">{p.hosts}</td>
+                <td className="num" title={`${p.countingHosts} of the ${p.hosts} nodes it is on each measured it for themselves`}>{p.countingHosts}<span className="text-faint"> / {p.hosts}</span></td>
                 <td className="num">{bytes(p.sentBytes)}</td>
                 <td className="num text-dim">{bytes(p.blockBytes)}</td>
                 <td className="num">{bytes(p.bytesPerSecond)}/s</td>

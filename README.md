@@ -248,6 +248,17 @@ was added for data transfer out: until the role has it, the report holds one
 error per region and the console files a warning for each
 (`aws_collection_failed`), nothing more.
 
+`aws.neverBlock` in the settings (optional; not on the Settings page, edit
+`settings.json`) is a list of at most 100 IPv4 addresses or CIDRs that are ours
+although this AWS account does not list them: hosts elsewhere, people,
+services that must never be cut off. An address inside it is never marked a
+candidate in the data transfer report. An entry that is not an address or a
+CIDR makes the settings invalid, as any other bad value does.
+
+```json
+"aws": { "accountId": "…", "region": "us-west-2", "tagKey": "DashNetwork", "stateTable": "…", "neverBlock": ["198.51.100.7", "203.0.113.0/24"] }
+```
+
 ## Develop
 
 ```sh

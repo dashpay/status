@@ -199,7 +199,7 @@ try {
     sent(350e9, { group: 'testnet', last24hBytes: 1070e9, recent6hBytes: 267.5e9, ratio: 3.06, excessBytes: 180e9, state: 'above', since: hour(30), daily: Array.from({ length: 15 }, (_, d) => (d < 13 ? 350e9 : 1070e9)),
       top: [{ id: 'i-0123456789abcdef0', name: 'dn-testnet-hp-masternode-13', recent6hBytes: 20e9, expected6hBytes: 2e9 }] }),
     sent(12e9, { group: 'devnet-moutai', instances: 9 }), sent(null, { group: 'devnet-new', instances: 4, last24hBytes: 3e9, recent6hBytes: 1e9, expected6hBytes: null, ratio: null, excessBytes: null, state: 'learning', daily: [...new Array(12).fill(0), 2e9, 3e9, 3e9] })],
-  peers: [{ network: 'testnet', group: 'testnet', address: '203.0.113.7', client: 'opentxs:3.2.1-0-e5045d8', hosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000, inbound: true, at, candidate: true },
+  peers: [{ network: 'testnet', group: 'testnet', address: '203.0.113.7', client: 'opentxs:3.2.1', hosts: 11, countingHosts: 11, sentBytes: 40e9, blockBytes: 39e9, bytesPerSecond: 7_700_000, inbound: true, at, candidate: true },
     { network: 'testnet', group: 'testnet', address: '203.0.113.99', client: 'DashCore:23.1.8', hosts: 1, sentBytes: 1e9, blockBytes: 1e9, bytesPerSecond: 90_000, inbound: false, at, candidate: false }] }));
   for (const [label, viewport] of [['desktop', { width: 1600, height: 1000 }], ['mobile', { width: 390, height: 844 }]]) {
     await page.setViewportSize(viewport);
@@ -214,7 +214,7 @@ try {
     assert.ok(text.includes('dn-testnet-masternode-1') && text.includes('Unattached volume') && text.includes('$3,271'));
     await page.getByText('above baseline').waitFor();
     const egressText = await page.locator('body').innerText();
-    for (const shown of ['devnet-moutai', 'no baseline yet', 'dn-testnet-hp-masternode-13', '203.0.113.7', 'opentxs:3.2.1-0-e5045d8']) assert.ok(egressText.includes(shown), `data transfer out, for an administrator: ${shown}`);
+    for (const shown of ['devnet-moutai', 'no baseline yet', 'dn-testnet-hp-masternode-13', '203.0.113.7', 'opentxs:3.2.1']) assert.ok(egressText.includes(shown), `data transfer out, for an administrator: ${shown}`);
     assert.ok(!egressText.includes('203.0.113.99'), 'a peer that is no candidate is not listed');
     await page.screenshot({ path: `artifacts/aws-${label}.png`, fullPage: true });
     // Webhooks: deliveries arrive; three listeners have asked (two still hold their request, the one whose hook woke

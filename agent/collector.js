@@ -1,7 +1,7 @@
 // Probes every discovered host on a fixed cadence and writes one state file per
 // network. Each host result carries its own timestamp and the exact error when
 // a source could not be read.
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { join } from 'node:path';
 import { observe } from './trends.js';
@@ -163,10 +163,19 @@ export function createCollector({ pool, stateDir, peersDir = null, log = console
     const state = { network: network.name, generatedAt: new Date().toISOString(), ...meta, endpoints, hosts: results };
     writeAtomic(join(stateDir, `${network.name}.json`), JSON.stringify(state));
     // Who took bulk data from which host on this pass, for agent/aws-egress.js. Replaced whole: a host that was not reached says nothing.
-    if (peersDir) writeAtomic(join(peersDir, `${network.name}.json`), JSON.stringify({ network: network.name, tag: network.tag || network.name, at: state.generatedAt, hosts: bulk }), 0o600);
+    // The state is written and must be returned whatever becomes of this file: the caller goes on to read the journal.
+    if (peersDir) try { writeAtomic(join(peersDir, `${network.name}.json`), JSON.stringify({ network: network.name, tag: network.tag || network.name, at: state.generatedAt, hosts: bulk }), 0o600); }
+    catch (e) { log(`collect ${network.name}: peers not written: ${e.code || e.name}`); }
     const failed = results.filter((h) => h.probe.error).length;
     log(`collect ${network.name}: ${results.length} hosts, ${failed} unreachable, ${Math.round(results.reduce((a, h) => Math.max(a, h.probe.ms), 0) / 100) / 10}s max`);
     return state;
   }
-  return { collectNetwork };
+  // The peers of a network that is no longer configured are nobody's to keep: its file goes.
+  function forgetPeers(names) {
+    if (!peersDir) return;
+    let files = [];
+    try { files = readdirSync(peersDir); } catch { return; }
+    for (const f of files) if (f.endsWith('.json') && !names.includes(f.slice(0, -5))) rmSync(join(peersDir, f), { force: true });
+  }
+  return { collectNetwork, forgetPeers };
 }

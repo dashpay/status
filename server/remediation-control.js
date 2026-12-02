@@ -285,7 +285,9 @@ export function policyChainFor(issue, { devnets = [], mainnets = [] } = {}) {
     if (AWS_IDLE_CODES.includes(code)) return { key: 'aws:idle', chain: [t('aws:idle'), d('aws')] };
     if (AWS_MONITOR_CODES.includes(code)) return { key: 'aws:monitor', chain: [t('aws:monitor'), d('aws')] };
     if (AWS_HEALTH_CODES.includes(code)) return { key: 'aws:health', chain: [t('aws:health'), d('aws')] };
-    if (AWS_EGRESS_CODES.includes(code)) return { key: 'aws:egress', chain: [t('aws:egress'), d('aws')] };
+    // Repairing data transfer out means cutting somebody off: as with mainnet,
+    // that is allowed only when somebody said so for this target by name.
+    if (AWS_EGRESS_CODES.includes(code)) return { key: 'aws:egress', chain: [t('aws:egress'), d('aws')], inherits: false };
     return { key: 'aws', chain: [d('aws')] };
   }
   if (domain === 'website') {

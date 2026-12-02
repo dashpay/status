@@ -185,6 +185,10 @@ test('a fault code nobody chose for goes by its area, and a job by the stricter 
     ['on', { key: 'aws', configured: 'observe', effective: 'observe', fixing: 'off', source: 'default:aws' }]);
   // Data transfer out has a row of its own: what was set for instance health or alarms says nothing of it.
   assert.deepEqual(of({ domain: 'aws', scope: 'us-west-2', target: 'egress:testnet', code: 'aws_egress' }), { key: 'aws:egress', configured: 'observe', effective: 'observe', fixing: 'off', source: 'default:aws' });
+  // Like mainnet, it never inherits repair: a default that says "repair" reads as "observe" for it, and "mute" as "mute".
+  const egressUnder = (aws, targets = {}) => resolveIssuePolicy({ dispatch: 'on', policy: { defaults: { ...policy.defaults, aws }, targets } }, { domain: 'aws', scope: 'us-west-2', target: 'egress:testnet', code: 'aws_egress' });
+  assert.deepEqual([egressUnder('repair').effective, egressUnder('repair').fixing, egressUnder('mute').effective, egressUnder('repair', { 'aws:egress': 'repair' }).fixing, egressUnder('observe', { 'aws:egress': 'repair' }).fixing],
+    ['observe', 'off', 'mute', 'on', 'on']);
   assert.deepEqual([of({ domain: 'ci', scope: 'runner-a', target: 'r', code: 'runner_offline' }).fixing, of({ domain: 'ci', scope: 'runner-a', target: 'x', code: 'workflow_future_signal' }).source], ['on', 'default:ci']);
   assert.equal(of({ domain: 'website', scope: 'new.example.org', target: '/', code: 'page_future_signal' }).source, 'default:website');
   // What was said of one host or one site by name holds for a code nobody knows yet, when it is stricter.
