@@ -1,6 +1,25 @@
 // The AWS inventory before sign-in: resource totals and breakdowns only. No resource
 // names, ids, addresses, DNS names or tags beyond the Dash network, and no
 // list of idle resources (that is for members).
+import { reportErrors, reportGroups, reportPeers } from '../shared/egress.js';
+
+// Data transfer out (agent/aws-egress.js), for the AWS page. Everybody gets
+// each group's figures and series. What names a machine is for administrators,
+// the incident reader and the triage worker (`full`): the instances that send
+// the most, and the peers, whose addresses are third parties'. Both answers
+// are built field by field (shared/egress.js): nothing rides along.
+export const EGRESS_STALE_MS = 2 * 3600_000;
+export function egressView(report, { full = false, now = Date.now() } = {}) {
+  const at = Number.isFinite(Date.parse(report?.at)) ? new Date(report.at).toISOString() : null, errors = reportErrors(report);
+  return {
+    public: !full, at, windowEndsAt: Number.isFinite(Date.parse(report?.windowEndsAt)) ? new Date(report.windowEndsAt).toISOString() : null,
+    stale: !at || now - Date.parse(at) > EGRESS_STALE_MS || Date.parse(at) > now + 60_000,
+    regions: Array.isArray(report?.regions) ? report.regions.length : 0, incomplete: errors.length,
+    groups: reportGroups(report, full),
+    ...(full ? { errors, peers: reportPeers(report) } : {}),
+  };
+}
+
 const add = (map, key, fields) => {
   const e = map.get(key) || { label: key, count: 0, vcpus: 0, memoryGiB: 0 };
   e.count += 1; e.vcpus += fields.vcpus || 0; e.memoryGiB += (fields.memoryMiB || 0) / 1024;

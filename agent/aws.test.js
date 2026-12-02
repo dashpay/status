@@ -111,3 +111,10 @@ test('AWS inventory keeps a region\'s previous ECR and snapshot figures when the
   assert.deepEqual(inv.ecr.map((x) => [x.name, x.bytes]), [['rs-dapi', 8e9]]);
   assert.ok(inv.errors.some((e) => /DescribeSnapshots/.test(e.scope)) && inv.errors.some((e) => /DescribeImages/.test(e.scope)));
 });
+
+test('AWS inventory keeps the tag the settings name for a host\'s network, beside the usual ones', async () => {
+  const tagsWith = async (options) => (await createAwsInventory({ dataDir: mkdtempSync(join(tmpdir(), 'aws-')), clients: fakeClients([]), clock: () => T0, ...options }).collect()).instances[0].tags;
+  assert.deepEqual(await tagsWith({}), { Name: 'dn-testnet-masternode-36', DashNetwork: 'testnet' });
+  assert.deepEqual(await tagsWith({ tagKey: () => 'secret-ish' }), { Name: 'dn-testnet-masternode-36', DashNetwork: 'testnet', 'secret-ish': 'x' }, 'discovery goes by that tag, and so does the grouping of data transfer');
+  assert.deepEqual(await tagsWith({ tagKey: () => 'DashNetwork' }), { Name: 'dn-testnet-masternode-36', DashNetwork: 'testnet' });
+});

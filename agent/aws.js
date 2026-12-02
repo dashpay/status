@@ -19,7 +19,8 @@ import { readJSON, writeAtomic } from '../shared/settings.js';
 const MIN = 60_000, HOUR = 60 * MIN;
 const TAGS = ['Name', 'DashNetwork', 'Project', 'Environment', 'Owner', 'dashnet:network', 'aws:cloudformation:stack-name'];
 
-const tagMap = (tags) => Object.fromEntries((tags || []).filter((t) => TAGS.includes(t.Key)).map((t) => [t.Key, String(t.Value).slice(0, 120)]));
+// `also`: the tag the settings name for a host's network, when it is not the usual one (agent/discover.js goes by it).
+const tagMap = (tags, also) => Object.fromEntries((tags || []).filter((t) => TAGS.includes(t.Key) || (also && t.Key === also)).map((t) => [t.Key, String(t.Value).slice(0, 120)]));
 const iso = (d) => (d ? new Date(d).toISOString() : null);
 const day = (ms) => new Date(ms).toISOString().slice(0, 10);
 
@@ -43,7 +44,7 @@ export function defaultClients() {
   };
 }
 
-export function createAwsInventory({ dataDir, home = 'us-west-2', clients = defaultClients(), clock = Date.now, log = () => {} }) {
+export function createAwsInventory({ dataDir, home = 'us-west-2', clients = defaultClients(), clock = Date.now, tagKey = () => 'DashNetwork', log = () => {} }) {
   const dir = join(dataDir, 'aws');
   mkdirSync(dir, { recursive: true });
   const path = join(dir, 'inventory.json');
@@ -70,7 +71,7 @@ export function createAwsInventory({ dataDir, home = 'us-west-2', clients = defa
     const instances = reservations.flatMap((r) => r.Instances || []).map((i) => ({
       region, az: i.Placement?.AvailabilityZone || null, id: i.InstanceId, type: i.InstanceType, state: i.State?.Name, launchTime: iso(i.LaunchTime),
       publicIp: i.PublicIpAddress || null, privateIp: i.PrivateIpAddress || null, arch: i.Architecture, platform: i.PlatformDetails || null,
-      lifecycle: i.InstanceLifecycle || 'on-demand', tags: tagMap(i.Tags), keyName: i.KeyName || null,
+      lifecycle: i.InstanceLifecycle || 'on-demand', tags: tagMap(i.Tags, tagKey()), keyName: i.KeyName || null,
       volumes: (i.BlockDeviceMappings || []).map((b) => b.Ebs?.VolumeId).filter(Boolean),
     }));
     const out = {

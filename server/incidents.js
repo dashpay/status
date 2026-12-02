@@ -9,6 +9,7 @@ import { readJSON, writeAtomic } from '../shared/settings.js';
 import { dynamoScaleInControl } from '../shared/aws-alarm-semantics.js';
 import { activityKey } from './change-activity.js';
 import { pageChecks, withoutPageChecks } from './websites.js';
+import { reportErrors, reportGroups, reportPeers } from '../shared/egress.js';
 
 export const issueId = (...parts) => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 24);
 const iso = (now) => new Date(now).toISOString();
@@ -95,6 +96,7 @@ export const TITLES = {
   aws_stale: 'AWS inventory missing or stale', aws_collection_failed: 'AWS collection incomplete',
   aws_instance_impaired: 'EC2 status check failed', aws_alarm: 'CloudWatch alarm is active', aws_scaling_control: 'Scale-in control alarm (informational)',
   aws_health_missing: 'AWS runtime health collection unavailable', aws_scheduled_event: 'EC2 scheduled maintenance event', idle_volume: 'Unattached EBS volume requires ownership review',
+  aws_egress: 'Data transfer out above its baseline',
   idle_address: 'Unassociated public address requires ownership review',
   website_stale: 'Website page checks missing or stale', page_unreachable: 'Website page not reachable', page_shape: 'Website page is not what it should be',
   page_challenged: 'Website page cannot be checked from the status host', site_challenged: 'Most pages of a website cannot be checked from the status host',
@@ -108,6 +110,7 @@ export const GONE_AFTER_MS = 10 * 60_000; // a target missing from complete inve
 export const QUIET_SAMPLES = 10; // healthy samples before a host fault with no proof of its own is dropped
 export const WEBSITE_MAX_AGE_MS = 15 * 60_000; // three collections of the website probe
 export const PAGE_FAILURES = 2; // readings in a row before a page that is wrong or unreachable is a fault
+export const EGRESS_MAX_AGE_MS = 2 * 3600_000; // four collections of the data transfer report
 const GRAVE_PAGE_PROBLEMS = ['defaced', 'download_link'];
 
 // settings.remediation.ignoredCiJobs: jobs whose failure is a verdict on the
@@ -433,6 +436,63 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
       if (a.state === 'ALARM' && !control) add('aws', a.region, a.name, 'aws_alarm', 'warning', 'aws:health', { state: a.state }, health.at);
     }
   }
+  // Data transfer out against its baseline (agent/aws-egress.js). A console
+  // whose agent has written no such report has no faults of it at all, stale or
+  // otherwise, and none of its cases ends: the first minutes of a release, or
+  // an IAM policy not yet granted the metric, wake nobody for a report that
+  // never was. Once there is one, growing old is a collection fault, and so is
+  // each region that did not answer. Read through an allowlist (shared/egress.js).
+  const egress = object(aws?.egress) ? aws.egress : null;
+  if (egress) {
+    // What could not be read: a region that did not answer (no group of it is
+    // in the report), or, with `group`, one group whose recent hours have a gap
+    // (that group is not in it; the others of its region are, and are judged).
+    const failed = reportErrors(egress), down = new Set(failed.filter((e) => !e.group).map((e) => e.region)), gapped = new Set(failed.filter((e) => e.group).map((e) => `${e.region}/${e.group}`));
+    const current = source('aws:egress', egress.at, Array.isArray(egress.errors) && Array.isArray(egress.groups) && Array.isArray(egress.regions), EGRESS_MAX_AGE_MS);
+    // An error of no region: the collector could not make a report at all.
+    const whole = !down.has('account');
+    check('aws', 'account', 'egress', 'aws_collection_failed', 'aws:egress', current && whole);
+    if (!current) add('aws', 'account', 'egress', 'aws_collection_failed', 'warning', 'aws:monitor', { error: 'data transfer report missing or stale', lastObservationAt: sources['aws:egress'].observedAt });
+    else {
+      // One warning for a region and call, whatever stands behind it.
+      const warned = new Set();
+      for (const e of failed) {
+        if (warned.has(`${e.region}\n${e.scope}`)) continue;
+        warned.add(`${e.region}\n${e.scope}`);
+        const groups = failed.filter((x) => x.region === e.region && x.scope === e.scope && x.group).map((x) => x.group).slice(0, 20);
+        add('aws', e.region, e.scope, 'aws_collection_failed', 'warning', 'aws:monitor', { error: e.error, ...(groups.length && !down.has(e.region) ? { groups } : {}) }, egress.at);
+      }
+      const groups = reportGroups(egress, true).filter((g) => !down.has(g.region) && !gapped.has(`${g.region}/${g.group}`));
+      const asked = new Set([...egress.regions.filter(text), ...groups.map((g) => g.region)]);
+      // A region with nothing running is not asked. That it has no error says
+      // "nothing to collect" only when the instance listing behind the report was whole.
+      const listed = egress.inventory?.complete === true;
+      for (const region of new Set([...(Array.isArray(aws.regions) ? aws.regions.filter(text) : []), ...asked])) {
+        const pk = `aws:egress:${region}`;
+        const valid = source(pk, egress.at, whole && !failed.some((e) => e.region === region) && (asked.has(region) || listed), EGRESS_MAX_AGE_MS);
+        check('aws', region, 'cloudwatch:GetMetricData', 'aws_collection_failed', pk, valid);
+      }
+      // A group is gone when a report with everything read, made from a whole instance listing, does not have it.
+      inventories['aws:egress'] = !failed.length && listed && egress.at;
+      // Who is taking it: the addresses monitoring measured on several nodes of that network at once.
+      const candidates = reportPeers(egress).filter((p) => p.candidate);
+      for (const g of groups) {
+        // A group has a source of its own: a gap in another group of its region says nothing about this one.
+        const pk = `aws:egress:${g.region}/${g.group}`, target = `egress:${g.group}`;
+        source(pk, egress.at, whole, EGRESS_MAX_AGE_MS);
+        // A group whose instances were all replaced has no baseline for a week:
+        // nothing will say its transfer came down. Its case is closed as that, not as recovered.
+        const closure = g.state === 'learning' ? { resolutionEvidence: { reason: 'no_baseline' } } : null;
+        check('aws', g.region, target, 'aws_egress', pk, g.state === 'normal' || !!closure, [], closure || {});
+        if (g.state !== 'above' && g.state !== 'high') continue;
+        add('aws', g.region, target, 'aws_egress', g.state === 'high' ? 'critical' : 'warning', pk, {
+          state: g.state, baselinePerDayBytes: g.baselinePerDayBytes, last24hBytes: g.last24hBytes, recent6hBytes: g.recent6hBytes, expected6hBytes: g.expected6hBytes,
+          ratio: g.ratio, excessBytes: g.excessBytes, since: g.since, instances: g.instances, top: g.top,
+          peers: candidates.filter((p) => p.group === g.group).slice(0, 10).map((p) => ({ address: p.address, client: p.client, hosts: p.hosts, countingHosts: p.countingHosts, sentBytes: p.sentBytes, bytesPerSecond: p.bytesPerSecond })),
+        }, egress.at);
+      }
+    }
+  }
   // Website page checks: the collector on the status host reads each page every
   // five minutes and says what is wrong with it (monitoring/websites). A console
   // whose collector writes no page checks has no website faults at all.
@@ -565,7 +625,7 @@ export function reconcile(previous, derived, now = Date.now()) {
     collector_stale: (i) => `network:${i.scope}`, discovery_failed: (i) => `network:${i.scope}`,
     disk_pressure: (i) => `ci:host:${i.scope}:disks`, runner_offline: (i) => `ci:host:${i.scope}`,
     idle_volume: () => 'aws:inventory', idle_address: () => 'aws:inventory', aws_instance_impaired: () => 'aws:health',
-    aws_scheduled_event: () => 'aws:health', aws_alarm: () => 'aws:health', aws_scaling_control: () => 'aws:health',
+    aws_scheduled_event: () => 'aws:health', aws_alarm: () => 'aws:health', aws_scaling_control: () => 'aws:health', aws_egress: () => 'aws:egress',
     page_unreachable: () => 'website:pages', page_shape: () => 'website:pages', page_challenged: () => 'website:pages', site_challenged: () => 'website:pages' };
   const REPORTER = ['reporter_missing', 'reporter_stale', 'disk_pressure', 'memory_pressure', 'runner_offline'];
   const gone = (issue, check) => {

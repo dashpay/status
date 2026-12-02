@@ -12,7 +12,7 @@ EC2 (tag DashNetwork=<net>, Name dn-<net>-<role>-<n>)
         ▼
    agent ──SSH every 30 s──▶ every host: agent/probe.py (read-only)
      │                         Docker, Core RPC, Tenderdash RPC/P2P, DAPI gRPC,
-     │                         Insight, faucet, wallets, load/mem/disk
+     │                         Insight, faucet, wallets, load/mem/disk, bulk peers
      │  writes /srv/dash-status/data/state/<net>.json
      │
      │  reads  /srv/dash-status/data/requests/*.json   (from web)
@@ -222,9 +222,42 @@ on `dash-status-server`:
 - Every 12 hours: Cost Explorer month-to-date by service, daily cost and the
   month-end forecast. Each request is billed at $0.01.
 
+- Every 30 minutes: data transfer out. CloudWatch `NetworkOut` of every
+  instance, by the hour for 15 days (`cloudwatch:GetMetricData`, charged $0.01
+  per 1,000 metrics: one per instance each time), summed per network and region
+  and compared with its own baseline; and, from the host probe, the peers that
+  take bulk data from several nodes at once. Stored in `data/aws/egress.json`;
+  definitions and limits are in [INCIDENTS.md](deploy/INCIDENTS.md#data-transfer-out).
+
 The page lists idle resources that still bill: unattached volumes, unassociated
 EIPs, stopped instances' EBS, and unbounded ECR repositories. Data is stored in
 `data/aws/inventory.json`.
+
+`GET /api/aws` is that inventory for an account with access, and totals for
+everybody else. `GET /api/aws/egress` is the data transfer report: for
+everybody, each group's baseline per day, last 24 hours, last 6 hours against
+what was expected, state and series; for an administrator, the incident reader
+(`INCIDENT_API_TOKEN_FILE`) and the triage worker also the instances that send
+the most and the peers with their addresses. An account that is no
+administrator gets the public answer. HTTP 404 until the agent has made a
+report.
+
+The agent's role needs every action in
+[status-inventory](deploy/iam/status-inventory.json). `cloudwatch:GetMetricData`
+was added for data transfer out: until the role has it, the report holds one
+error per region and the console files a warning for each
+(`aws_collection_failed`), nothing more.
+
+`aws.neverBlock` in the settings (optional; not on the Settings page, edit
+`settings.json`) is a list of at most 100 IPv4 addresses or CIDRs that are ours
+although this AWS account does not list them: hosts elsewhere, people,
+services that must never be cut off. An address inside it is never marked a
+candidate in the data transfer report. An entry that is not an address or a
+CIDR makes the settings invalid, as any other bad value does.
+
+```json
+"aws": { "accountId": "…", "region": "us-west-2", "tagKey": "DashNetwork", "stateTable": "…", "neverBlock": ["198.51.100.7", "203.0.113.0/24"] }
+```
 
 ## Develop
 

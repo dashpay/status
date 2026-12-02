@@ -3,6 +3,7 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { validNeverBlock } from './egress.js';
 
 // admin: every network, settings and user management; operator: deploy on the
 // granted networks; viewer: see granted (including private) networks read-only.
@@ -90,6 +91,9 @@ export function validateSettings(input) {
   int(s.pollSeconds, 10, 3600, 'pollSeconds');
   int(s.discoverySeconds, 60, 86400, 'discoverySeconds');
   if (!s.aws || !/^\d{12}$/.test(s.aws.accountId) || !/^[a-z]{2}(-[a-z]+)+-\d$/.test(s.aws.region) || !s.aws.tagKey || !s.aws.stateTable) throw new Error('aws account/region/tagKey/stateTable required');
+  // Optional: addresses and ranges that are ours although this AWS account does
+  // not list them. Nothing inside is ever a candidate (shared/egress.js). Left out when not set.
+  if (s.aws.neverBlock !== undefined) s.aws.neverBlock = validNeverBlock(s.aws.neverBlock);
   if (!Array.isArray(s.operators) || !s.operators.length) throw new Error('At least one user is required');
   const ids = new Set();
   for (const o of s.operators) {

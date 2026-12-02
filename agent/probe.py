@@ -199,6 +199,64 @@ def core_cli(raw):
     return None, None
 
 
+def whole(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+# A peer names its own client (`subver`): text somebody else chose, and none of
+# it leaves this host. What leaves is one of the clients named here (what the
+# peer wrote before the colon, spaces out, lower case -> how it is written) with
+# a version of digits and dots, or the word `other`. shared/egress.js holds the
+# same list, and a test compares the two.
+CLIENTS = {'dashcore': 'DashCore', 'opentxs': 'opentxs', 'dash-spv': 'dash-spv', 'rust-dash-spv': 'rust-dash-spv', 'rdashd': 'rdashd', 'dash-p2p': 'dash-p2p',
+           'bitcore': 'bitcore', 'dashj': 'dashj', 'dash-seeder': 'dash-seeder'}
+CLIENT = re.compile(r'/([A-Za-z][A-Za-z0-9 ._-]{0,23}):([0-9]{1,4}(?:\.[0-9]{1,4}){0,3})')
+BULK_BYTES = 256 * 1024 * 1024  # sent on one connection as it stands
+BULK_PEERS = 5
+MOST_BYTES = 2 ** 53 - 1  # a count above this is not a count: it is kept as this, so nothing overflows here or in a reader
+
+
+def peer_client(subver):
+    m = CLIENT.match(subver) if isinstance(subver, str) else None
+    name = CLIENTS.get(m.group(1).replace(' ', '').lower()) if m else None
+    return '%s:%s' % (name, m.group(2)) if name else 'other'
+
+
+def bulk_peers(peers):
+    # Who this node is sending to fastest, masternodes apart: at most five
+    # connections, each with 256 MiB or more sent, by their average rate (an old
+    # slow connection does not hide a new fast one). A masternode is one that
+    # proved it (MNAUTH: verified_proregtx_hash), or one this node itself dialled
+    # as a masternode. An inbound peer that only says it is one (the flag in its
+    # version message sets `masternode`) is not taken at its word.
+    out = []
+    for peer in peers:
+        if not isinstance(peer, dict):
+            continue
+        sent, inbound, proof = whole(peer.get('bytessent')), peer.get('inbound') is True, peer.get('verified_proregtx_hash')
+        proven = isinstance(proof, str) and re.fullmatch(r'[0-9a-f]{64}', proof) is not None and proof != '0' * 64
+        if sent is None or sent < BULK_BYTES or proven or (not inbound and peer.get('masternode') is True):
+            continue
+        # An onion, I2P or CJDNS peer has no address that says who it is.
+        if peer.get('network') in ('onion', 'i2p', 'cjdns'):
+            continue
+        try:
+            ip = ipaddress.ip_address(str(peer.get('addr', '')).rsplit(':', 1)[0].strip('[]'))
+        except ValueError:
+            continue
+        # An address with a zone (`%...`) is text after the address: not kept.
+        if getattr(ip, 'scope_id', None):
+            continue
+        ip = getattr(ip, 'ipv4_mapped', None) or ip
+        since, per = whole(peer.get('conntime')), peer.get('bytessent_per_msg')
+        sent = min(sent, MOST_BYTES)
+        out.append(dict(address=str(ip), inbound=inbound, seconds=max(0, int(time.time()) - since) if since else 0, sentBytes=sent,
+                        blockBytes=min(sent, whole(per.get('block')) or 0) if isinstance(per, dict) else 0, client=peer_client(peer.get('subver'))))
+    # Whole numbers compared as whole numbers: a rate is never a float that could overflow.
+    out.sort(key=lambda p: (-(p['sentBytes'] // p['seconds'] if p['seconds'] else 0), -p['sentBytes']))
+    return out[:BULK_PEERS]
+
+
 def core(raw):
     cli, where = core_cli(raw)
     if not cli:
@@ -239,6 +297,8 @@ def core(raw):
             except ValueError:
                 if kind in ('onion', 'i2p'): groups.add(address)
         out['peerDiversity'] = dict(outbound=sum(networks.values()), groups=len(groups), networks=networks)
+        # A peer that reports something strange costs this host its bulk peers at most, never its Core results.
+        out['bulkPeers'] = attempt('core bulk peers', bulk_peers, peers) or []
     if ROLE in ('seed', 'wallet'):
         qs = attempt('quorum list', call, 'quorum', 'list')
         if isinstance(qs, dict):

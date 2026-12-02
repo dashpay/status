@@ -40,7 +40,7 @@ const NETWORK = /^[a-z][a-z0-9-]{0,62}$/; // a network's name (shared/settings.j
 const CI_HOST = /^[a-z0-9][a-z0-9-]{0,39}$/; // a CI reporter's id (server/ci.js)
 const HOST = /^[a-z0-9][a-z0-9.-]{0,127}$/;
 const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
-const AWS_EXACT = new Set(['aws:alarm', 'aws:health', 'aws:idle', 'aws:monitor']);
+const AWS_EXACT = new Set(['aws:alarm', 'aws:health', 'aws:idle', 'aws:monitor', 'aws:egress']);
 const WEBSITE_EXACT = new Set(['website:pages', 'website:monitor']);
 const MAINT_EXACT = new Set(['maintenance:platform', 'maintenance:core', 'maintenance:tenderdash']);
 const CI_EXACT = new Set(['ci:host', 'ci:queue', 'ci:job']);
@@ -52,12 +52,13 @@ const CI_HOST_CODES = ['reporter_missing', 'reporter_stale', 'runner_offline', '
 const AWS_MONITOR_CODES = ['aws_stale', 'aws_collection_failed', 'aws_health_missing'];
 const AWS_IDLE_CODES = ['idle_volume', 'idle_address'];
 const AWS_HEALTH_CODES = ['aws_instance_impaired', 'aws_scheduled_event', 'aws_scaling_control'];
+const AWS_EGRESS_CODES = ['aws_egress'];
 const PAGE_CODES = ['page_unreachable', 'page_shape', 'page_challenged', 'site_challenged'];
 const MAINT_CODES = { platform_release_compatibility: 'maintenance:platform', core_release_compatibility: 'maintenance:core', tenderdash_release_compatibility: 'maintenance:tenderdash' };
 // Network faults go by their network whatever the code: listed for the test
 // that every code monitoring can raise has a place here.
 const NETWORK_CODES = ['collector_stale', 'discovery_failed', 'host_health', 'endpoint_failed'];
-export const KNOWN_CODES = Object.freeze([...NETWORK_CODES, ...CI_HOST_CODES, 'queue_wait', 'queue_stale', 'job_failed', ...AWS_MONITOR_CODES, ...AWS_IDLE_CODES, ...AWS_HEALTH_CODES, 'aws_alarm',
+export const KNOWN_CODES = Object.freeze([...NETWORK_CODES, ...CI_HOST_CODES, 'queue_wait', 'queue_stale', 'job_failed', ...AWS_MONITOR_CODES, ...AWS_IDLE_CODES, ...AWS_HEALTH_CODES, ...AWS_EGRESS_CODES, 'aws_alarm',
   'website_stale', ...PAGE_CODES, ...Object.keys(MAINT_CODES)]);
 
 const validRepo = (v) => REPO.test(v) && !v.split('/').some((p) => p === '.' || p === '..');
@@ -284,6 +285,9 @@ export function policyChainFor(issue, { devnets = [], mainnets = [] } = {}) {
     if (AWS_IDLE_CODES.includes(code)) return { key: 'aws:idle', chain: [t('aws:idle'), d('aws')] };
     if (AWS_MONITOR_CODES.includes(code)) return { key: 'aws:monitor', chain: [t('aws:monitor'), d('aws')] };
     if (AWS_HEALTH_CODES.includes(code)) return { key: 'aws:health', chain: [t('aws:health'), d('aws')] };
+    // Repairing data transfer out means cutting somebody off: as with mainnet,
+    // that is allowed only when somebody said so for this target by name.
+    if (AWS_EGRESS_CODES.includes(code)) return { key: 'aws:egress', chain: [t('aws:egress'), d('aws')], inherits: false };
     return { key: 'aws', chain: [d('aws')] };
   }
   if (domain === 'website') {

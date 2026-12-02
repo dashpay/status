@@ -1,11 +1,12 @@
 // Probes every discovered host on a fixed cadence and writes one state file per
 // network. Each host result carries its own timestamp and the exact error when
 // a source could not be read.
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { connect as tcpConnect } from 'node:net';
 import { join } from 'node:path';
 import { observe } from './trends.js';
 import { readJSON, writeAtomic } from '../shared/settings.js';
+import { probePeer } from '../shared/egress.js';
 
 const PROBE = readFileSync(new URL('./probe.py', import.meta.url), 'utf8');
 
@@ -104,7 +105,20 @@ export async function faucetCheck(url, timeoutMs = 8000) {
   } catch (e) { return { url, ok: false, status: null, ms: Date.now() - start, error: e.name }; }
 }
 
-export function createCollector({ pool, stateDir, log = console.log }) {
+// The probe names the peers a node sends bulk data to (probe.py, bulkPeers).
+// Their addresses are third parties': they are taken out of the probe result
+// here, before it is kept, written to the state file or evaluated, and go to a
+// file of the agent's own that the web process cannot read (`peersDir`). The
+// state file never holds them, so no projection of it can show them.
+export function takeBulkPeers(data) {
+  const core = data && typeof data === 'object' ? data.core : null;
+  if (!core || typeof core !== 'object' || !('bulkPeers' in core)) return [];
+  const peers = (Array.isArray(core.bulkPeers) ? core.bulkPeers : []).map(probePeer).filter(Boolean).slice(0, 5);
+  delete core.bulkPeers;
+  return peers;
+}
+
+export function createCollector({ pool, stateDir, peersDir = null, log = console.log }) {
   const previous = new Map();
 
   async function probeHost(network, host) {
@@ -118,6 +132,7 @@ export function createCollector({ pool, stateDir, log = console.log }) {
         ? await pool.exec(host, 'sudo -n /usr/bin/python3 /usr/local/libexec/dash-status-vpn-probe.py', null, 15_000)
         : await pool.exec(host, `timeout -k 5 75 sudo -n python3 - ${host.role} ${host.publicIp}`, PROBE, 85_000);
       result.data = JSON.parse(raw.trim().split('\n').pop());
+      result.bulkPeers = takeBulkPeers(result.data);
       result.ok = true;
     } catch (e) {
       result.error = e.message.slice(0, 300);
@@ -127,8 +142,10 @@ export function createCollector({ pool, stateDir, log = console.log }) {
   }
 
   async function collectNetwork(network, hosts, meta) {
+    const bulk = [];
     const results = await mapLimit(hosts, 16, async (host) => {
-      const probe = await probeHost(network, host);
+      const { bulkPeers, ...probe } = await probeHost(network, host);
+      if (probe.ok) bulk.push({ name: host.name, instanceId: host.instanceId, at: probe.at, peers: bulkPeers });
       const port = probe.data?.core?.masternode?.service?.split(':').pop();
       const p2p = host.state === 'running' && host.publicIp && ['validator', 'masternode', 'seed'].includes(host.role)
         ? await tcpCheck(host.publicIp, Number(port) || network.p2pPort) : null;
@@ -145,9 +162,20 @@ export function createCollector({ pool, stateDir, log = console.log }) {
     observe(results, readJSON(join(stateDir, `${network.name}.json`)));
     const state = { network: network.name, generatedAt: new Date().toISOString(), ...meta, endpoints, hosts: results };
     writeAtomic(join(stateDir, `${network.name}.json`), JSON.stringify(state));
+    // Who took bulk data from which host on this pass, for agent/aws-egress.js. Replaced whole: a host that was not reached says nothing.
+    // The state is written and must be returned whatever becomes of this file: the caller goes on to read the journal.
+    if (peersDir) try { writeAtomic(join(peersDir, `${network.name}.json`), JSON.stringify({ network: network.name, tag: network.tag || network.name, at: state.generatedAt, hosts: bulk }), 0o600); }
+    catch (e) { log(`collect ${network.name}: peers not written: ${e.code || e.name}`); }
     const failed = results.filter((h) => h.probe.error).length;
     log(`collect ${network.name}: ${results.length} hosts, ${failed} unreachable, ${Math.round(results.reduce((a, h) => Math.max(a, h.probe.ms), 0) / 100) / 10}s max`);
     return state;
   }
-  return { collectNetwork };
+  // The peers of a network that is no longer configured are nobody's to keep: its file goes.
+  function forgetPeers(names) {
+    if (!peersDir) return;
+    let files = [];
+    try { files = readdirSync(peersDir); } catch { return; }
+    for (const f of files) if (f.endsWith('.json') && !names.includes(f.slice(0, -5))) rmSync(join(peersDir, f), { force: true });
+  }
+  return { collectNetwork, forgetPeers };
 }
