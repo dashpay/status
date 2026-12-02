@@ -113,6 +113,43 @@ test('a recent hour that nobody measured is not an hour of nothing: the group is
   assert.equal(only(report(without(hours(GB, 100, 0), 1))).state, 'learning');
 });
 
+test('a raised group is let down only by complete hours: the instance whose hours are late may be the one that sends the most', () => {
+  const without = (series, ...back) => series.filter(([t]) => !back.map((h) => end - h * HOUR_MS).includes(t));
+  const was = (state) => ({ at, groups: [{ region: 'us-west-2', group: 'testnet', state, since: '2026-12-01T22:20:00.000Z' }] });
+  const gap = { region: 'us-west-2', scope: 'cloudwatch:GetMetricData', error: 'IncompleteData', group: 'testnet' };
+  // Ten instances at 40 GB a day each. Nine go on as they were; the tenth sends 196 GB in six hours: 2.86 times.
+  const ten = Array.from({ length: 10 }, (_, k) => node(k + 1)), steady = hours(40 * GB / 24), heavy = shape(40 * GB, 196 * GB);
+  const group = (tenth, more = {}, others = steady) => egressReport({ instances: ten, series: Object.fromEntries(ten.map((m, k) => [m.id, k < 9 ? others : tenth])), now, regions: ['us-west-2'], ...more });
+  assert.deepEqual([only(group(heavy)).state, only(group(heavy)).ratio], ['above', 2.86]);
+  // Five of the tenth's six hours have not arrived. Nine in ten are read, and what is there reads 1.23 times: "normal", were it believed.
+  const late = without(heavy, 1, 2, 3, 4, 5);
+  let r = group(late, { previous: was('above') });
+  assert.deepEqual([r.groups, r.errors, r.remembered], [[], [gap], [{ key: 'us-west-2/testnet', region: 'us-west-2', state: 'above', since: '2026-12-01T22:20:00.000Z' }]], 'not let down: not judged, and remembered as it was');
+  // The same from what was only remembered, and with a single hour of the six missing.
+  assert.deepEqual([group(late, { previous: r }).groups, group(late, { previous: r }).remembered.map((g) => g.state)], [[], ['above']]);
+  assert.deepEqual(group(without(shape(40 * GB, 20 * GB), 3), { previous: was('above') }).groups, [], 'one hour of one instance');
+  // A group that was not raised keeps the nine in ten: the same data is "normal", at 1.23 times, and no error.
+  for (const previous of [null, was('normal'), was('learning')]) {
+    r = group(late, { previous });
+    assert.deepEqual([only(r).state, only(r).ratio, r.errors], ['normal', 1.23, []], JSON.stringify(previous?.groups[0].state));
+  }
+  // Every hour of every instance is there, and it has come down: now it is normal again.
+  r = group(steady, { previous: was('above') });
+  assert.deepEqual([only(r).state, only(r).since, r.errors, r.remembered], ['normal', null, [], []]);
+  // From far above to above is a step down as well. 400 GB from the tenth is 4.9 times; a sixth of it would read 1.57.
+  const far = shape(40 * GB, 400 * GB);
+  assert.equal(only(group(far, { previous: was('above') })).state, 'high');
+  r = group(without(far, 1, 2, 3, 4, 5), { previous: was('high') });
+  assert.deepEqual([r.groups, r.errors, r.remembered.map((g) => g.state)], [[], [gap], ['high']]);
+  assert.equal(only(group(shape(40 * GB, 150 * GB), { previous: was('high') })).state, 'above', 'with every hour there, it is let down a step');
+  // What is not a step down is judged on nine in ten, as before: it stays above, it stays far above, and a rise in partial data is a rise.
+  const each = shape(40 * GB, 14 * GB);
+  assert.deepEqual([only(group(without(each, 1), { previous: was('above') }, each)).state, only(group(without(far, 6), { previous: was('high') })).state, only(group(without(far, 6), { previous: was('above') })).state], ['above', 'high', 'high']);
+  // Who is due is who was running: a stopped instance, or one launched after the hour, owes no datapoint and holds nothing up.
+  const idle = (more) => egressReport({ instances: [...ten.slice(0, 9), node(10, more)], series: Object.fromEntries(ten.map((m, k) => [m.id, k < 9 ? steady : without(steady, 1, 2, 3, 4, 5, 6)])), now, regions: ['us-west-2'], previous: was('above') });
+  assert.deepEqual([idle({ state: 'stopped' }).groups.map((g) => g.state), idle({ launchTime: new Date(end - 30 * 60_000).toISOString() }).groups.map((g) => g.state), idle({}).groups], [['normal'], ['normal'], []]);
+});
+
 test('a group younger than seven baseline days is learning and raises nothing', () => {
   // First datapoint 191 hours back: six whole days of baseline after it.
   const young = only(report(hours(900 * GB / 24, 191, 0)));

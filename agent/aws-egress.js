@@ -176,17 +176,24 @@ export function egressReport({ instances = [], series = {}, now, previous = null
     // A recent hour for which fewer than nine in ten of the instances that were running (and
     // launched by then) have a datapoint was not measured: datapoints still arriving for some of a
     // group are not a fall. The group is not judged on it (null), and the report says so.
-    const gap = Array.from({ length: RECENT_HOURS }, (_, k) => HOURS - RECENT_HOURS + k).some((h) => {
+    // A group that was raised is held to more before it is let down: see below.
+    // [have, due] for each recent hour: of the instances due a datapoint, how many have one.
+    const read = Array.from({ length: RECENT_HOURS }, (_, k) => HOURS - RECENT_HOURS + k).map((h) => {
       const due = g.members.filter((m) => m.running && !(m.launched > start + h * HOUR_MS));
-      return due.filter((m) => m.seen.has(h)).length * READ_OF.all < due.length * READ_OF.atLeast;
+      return [due.filter((m) => m.seen.has(h)).length, due.length];
     });
-    if (gap) { unread.push({ region: g.region, scope: 'cloudwatch:GetMetricData', error: 'IncompleteData', group: g.group }); return null; }
+    const notJudged = () => { unread.push({ region: g.region, scope: 'cloudwatch:GetMetricData', error: 'IncompleteData', group: g.group }); return null; };
+    if (read.some(([have, due]) => have * READ_OF.all < due * READ_OF.atLeast)) return notJudged();
     const expected = baseline * RECENT_HOURS / 24, excess = base.recent6hBytes - expected;
     // Without a division: a baseline of nothing has no ratio, and anything is above it.
     const meets = (t) => (expected > 0 ? base.recent6hBytes >= t.ratio * expected : base.recent6hBytes > 0) && excess >= t.excessBytes;
     const under = (t) => (expected > 0 && base.recent6hBytes < t.ratio * expected) || excess < t.excessBytes;
     const prior = before.get(key), was = raised(prior?.state);
     const state = meets(HIGH) || (prior?.state === 'high' && !under(HIGH_CLEAR)) ? 'high' : meets(ABOVE) || (was && !under(CLEAR)) ? 'above' : 'normal';
+    // A rise seen in nine tenths of the data is a rise. A fall is not: the one instance whose hours
+    // have not arrived may be the one that sends the most. A group that was raised goes down
+    // (to normal, or from far above to above) only when every instance due has every recent hour.
+    if (was && (state === 'normal' || (prior.state === 'high' && state === 'above')) && read.some(([have, due]) => have < due)) return notJudged();
     // Each instance against its own median of the same days: one that is new has none, and all it sends is above it.
     const top = g.members.map((m) => {
       const own = days(m.hours), expects = median(counted.map((d) => own[d])) * RECENT_HOURS / 24;

@@ -272,7 +272,15 @@ for which, in one of the last six hours, fewer than nine in ten of the
 instances that were running (and launched by then) have a datapoint: that hour
 was not measured, and datapoints that have arrived for some of a group and not
 yet for the rest would read as a fall. Such a group is not judged in that report, and the
-report lists the gap as an error. In both cases its cases neither end nor
+report lists the gap as an error. **A raised group is let down only by complete
+hours**: one that was `above` or `high` (remembered included) goes back to
+`normal`, or from `high` down to `above`, only in a report in which every
+instance due has a datapoint in each of the six hours, because the one
+instance whose hours are late may be the one that sends the most (ten
+instances, one of them sending 196 GB: 2.86 times with its hours, 1.23 without
+five of them). Until then it is not judged either, with the same error. A rise
+is still taken from nine in ten, and so is a group that stays where it was. In
+all these cases its cases neither end nor
 recover, and what the report before said of it is not repeated; only that it
 was above, and since when, is remembered for the report that can measure it
 again. The same holds for a region that dropped out of the instance listing
