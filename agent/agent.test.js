@@ -803,13 +803,13 @@ test('the console does not operate a devnet declared Core only, and can still de
 test('operations accepted before a devnet was declared Core only do not reach the engine', async () => {
   const root = mkdtempSync(join(tmpdir(), 'core-only-ops-'));
   const dirs = { data: root, private: join(root, 'private'), requests: join(root, 'req'), ops: join(root, 'ops'), work: join(root, 'work'), state: join(root, 'state') };
-  const actor = { id: 9920871, login: 'ktechmidas' }, engine = [];
+  const actor = { id: 9920871, login: 'ktechmidas' }, engine = [], platformFailed = [];
   let registry = { 'devnet-pasta': { status: 'ready', platform: 'ready', coreNetwork: 'devnet-pq25', upgradeScopes: ['core'], images: { core: 'dashpay/dashd:24' }, coreOnly: { note: 'pq25' } } };
   const call = (what, then = () => {}) => async (r) => { engine.push(`${what}:${r.request.action}`); then(r); };
   const review = (planId) => (r) => { r.review = { planId, preparedAt: new Date().toISOString(), changes: [] }; };
   const devnetsImpl = { registry: () => registry, prepareCreate: call('prepare', review('create-1')), executeCreate: call('execute'), prepareUpgrade: call('prepare', review('up-1')), executeUpgrade: call('execute'),
     doctor: call('doctor', (r) => { r.result = { healthy: true, nodes: {} }; }), executePlatform: call('execute'), prepareServices: call('prepare'), executeServices: call('execute'),
-    prepareDelete: call('prepare', review('delete-1')), executeDelete: call('execute'), markFailed: () => {}, markPlatformFailed: () => {} };
+    prepareDelete: call('prepare', review('delete-1')), executeDelete: call('execute'), markFailed: () => {}, markPlatformFailed: (name) => platformFailed.push(name) };
   const ops = createOps({ settings: () => mergeDevnets(structuredClone(DEFAULT_SETTINGS), registry), dirs, key: { path: '/key' }, pool: { knownHosts: () => '', pins: {} }, binary: 'dashnet', log: () => {},
     spawnImpl: () => { engine.push('spawn'); throw new Error('no engine in this test'); }, devnetsImpl });
   const record = (id) => JSON.parse(readFileSync(join(dirs.ops, `${id}.json`), 'utf8'));
@@ -825,6 +825,7 @@ test('operations accepted before a devnet was declared Core only do not reach th
     assert.deepEqual([record(id).status, /declared Core only/.test(record(id).error)], ['failed', true], record(id).request.action);
   }
   assert.deepEqual(engine, [], 'nothing was prepared or run');
+  assert.deepEqual(platformFailed, ['devnet-pasta'], 'the entry does not stay at "Platform is starting"');
   // A plan left in review is closed when somebody confirms it, and a stopped one is not taken up again.
   put(ids[4], 'upgrade', 'review', { review: { planId: 'up-1', preparedAt: now, changes: [] } }); put(ids[5], 'upgrade', 'interrupted', confirmed);
   ask('confirm', ids[4], { planId: 'up-1' }); ask('resume', ids[5]);
@@ -841,4 +842,13 @@ test('operations accepted before a devnet was declared Core only do not reach th
   ask('confirm', again, { planId: 'create-1' });
   await spin();
   assert.deepEqual([record(again).status, engine.at(-1)], ['succeeded', 'execute:create-devnet']);
+  // Declared while a "run as soon as ready" upgrade is being planned: the plan is not confirmed for anybody.
+  const ordinary = { status: 'ready', platform: 'ready', coreNetwork: 'devnet-x', upgradeScopes: ['core'], images: { core: 'dashpay/dashd:24' } };
+  registry = { 'devnet-pasta': ordinary };
+  devnetsImpl.prepareUpgrade = call('prepare', (r) => { review('up-2')(r); registry = { 'devnet-pasta': { ...ordinary, coreOnly: true } }; });
+  const auto = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', before = engine.length;
+  put(auto, 'upgrade', 'queued'); const queued = record(auto); queued.request.options = { autoRun: true }; writeFileSync(join(dirs.ops, `${auto}.json`), JSON.stringify(queued));
+  await spin();
+  assert.deepEqual([record(auto).status, engine.slice(before)], ['failed', ['prepare:upgrade']]);
+  assert.match(record(auto).error, /declared Core only/);
 });

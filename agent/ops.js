@@ -349,6 +349,8 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
   // shown, and confirmed on the requester's behalf (upgrades/restores only).
   function autoConfirm(r) {
     if (r.request.options?.autoRun !== true || r.status !== 'review' || !['upgrade', 'deploy'].includes(r.request.action) || r.cancelRequested) return;
+    // Declared Core only while the plan was being made: it is not confirmed on anybody's behalf.
+    if (coreOnlyHeld(devnets.registry(), r.network)) throw new Error(CORE_ONLY);
     Object.assign(r, { status: 'confirmed', confirmedBy: r.actor, confirmedAt: new Date().toISOString(), autoConfirmed: true });
     save(r);
     write(r.id, `plan ${r.review?.planId} confirmed automatically for ${r.actor.login} (run as soon as ready)`);
@@ -421,6 +423,8 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
       // Accepted before the devnet was declared Core only: it does not reach the engine.
       if (r.request?.action !== 'delete-devnet' && coreOnlyHeld(devnets.registry(), r.network)) {
         Object.assign(r, { status: 'failed', error: CORE_ONLY, finishedAt: new Date().toISOString() }); save(r); write(r.id, `not run: ${CORE_ONLY}`);
+        // As when it fails or is cancelled: the entry must not stay at "Platform is starting".
+        if (r.request?.action === 'devnet-platform') devnets.markPlatformFailed?.(r.network);
         continue;
       }
       running.set(r.network, { id: r.id, child: null });
