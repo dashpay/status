@@ -91,17 +91,22 @@ calling all of it down:
 "coreOnly": { "note": "pq25: Platform and the services are off on purpose", "since": "2026-12-06T19:23:00Z" }
 ```
 
-`coreNetwork` is the chain Core reports and `images.core` the image the nodes run.
-With `coreOnly` set, Core is judged as everywhere (chain, sync, ChainLocks,
-masternode state, a stopped Core or Tor container), Platform is not looked for,
-containers of Platform and the services that are not running are listed as facts,
-the service names are not checked, and no fault is filed for any of it. The
-console runs **no operation** on such a devnet but its deletion (upgrade, health
-check, services, Platform reset, and confirming or resuming an earlier operation
-are refused): its plan no longer describes what runs there, and using it would
-undo the work. The entry is edited on the host, as the file's owner and written
-whole in one rename; there is no form and no API for it, and removing the key
-makes the devnet an ordinary one again. Connect still shows the facts of the
+`coreNetwork` is the chain Core reports and `images.core` the image the nodes run
+(`hostImages`, where the entry has it, names an image per host and comes first:
+correct or remove it). `coreOnly` is `true` or an object; anything else is not a
+declaration. With it set, Core is judged as everywhere (chain, sync, ChainLocks,
+masternode state, a stopped Core, miner or Tor container, the Core image),
+Platform is not looked for, containers of Platform and the services that are not
+running are listed as facts, the service names are not checked, what earlier
+operations pinned is not compared, and no fault is filed for any of it. A service
+that does run is judged as ever. The console runs **no operation** on such a
+devnet but its deletion: upgrade, health check, services and Platform reset are
+refused, an operation that was queued or confirmed before is closed instead of
+run, and an earlier one cannot be confirmed or resumed (cancel it). Its plan no
+longer describes what runs there, and using it would undo the work. The entry is
+edited on the host, as the file's owner and written whole in one rename; no form
+and no API sets the key (`settings.json` cannot), and removing it makes the devnet
+an ordinary one again. Connect still shows the facts of the
 deployment the console made, under a line that says so; it does not learn the new
 chain's genesis or masternode records, and revealing the devnet's private keys
 there is refused (the plan and the chain no longer agree).

@@ -290,3 +290,56 @@ test('a devnet declared Core only is checked for Core alone', async () => {
   }
   assert.equal(rows(n, host({ containers: [core, tor, { ...off[0], running: true, state: 'running', health: 'unhealthy' }] })).rows[0].level, 'warn', 'a container that does run is judged as ever');
 });
+
+test('Core only is declared by a console devnet\'s registry entry and by nothing else', async () => {
+  const { coreOnlyOf, coreOnlyHeld, devnetEntry, validateSettings: validate } = await import('./settings.js');
+  const { isCoreOnly } = await import('./evaluate.js');
+  for (const odd of ['false', 'no', 'true', 1, [], [{ note: 'x' }], false, 0, '', null, undefined]) assert.equal(coreOnlyOf({ coreOnly: odd }), null, JSON.stringify(odd));
+  assert.deepEqual(coreOnlyOf({ coreOnly: {} }), { note: '', since: null });
+  assert.deepEqual(coreOnlyOf({ coreOnly: { note: 7, since: 'never', extra: 'x'.repeat(5000) } }), { note: '', since: null }, 'only a one-line note and a date come out');
+  assert.equal(coreOnlyOf({ coreOnly: { note: 'x'.repeat(5000) } }).note.length, 300);
+  assert.equal(coreOnlyHeld({ a: { status: 'ready', coreOnly: true } }, 'a'), true);
+  assert.equal(coreOnlyHeld({ a: { status: 'deleted', coreOnly: true } }, 'a'), false, 'a deleted devnet holds nothing: the name can be used again');
+  for (const registry of [null, undefined, [], 'x', { a: null }, { a: 'x' }, {}]) assert.equal(coreOnlyHeld(registry, 'a'), false);
+
+  // settings.json cannot declare it: the key is dropped from every network read from there,
+  const doc = structuredClone(settings);
+  doc.networks[0].coreOnly = { note: 'not from the registry' };
+  assert.equal(validate(doc).networks[0].coreOnly, undefined);
+  // and an entry that carries it anyway is not a console devnet's.
+  const managed = { ...network, coreOnly: { note: 'x' } };
+  assert.equal(isCoreOnly(managed), false);
+  const down = evaluateNetwork(managed, { hosts: [evo('a', { tenderdash: null })] }, settings);
+  assert.equal(down.rows[0].level, 'down');
+  assert.equal(projectNetwork(managed, down, { hosts: [] }, false).coreOnly, null);
+  assert.equal(isCoreOnly(devnetEntry('devnet-x', { status: 'ready', coreOnly: true })), true);
+});
+
+test('a Core-only devnet is held to its Core image and to Core\'s containers, whatever ran there before', async () => {
+  const { devnetEntry } = await import('./settings.js');
+  const digest = `sha256:${'a'.repeat(64)}`, image3 = `dashpay/dashd:24.1.0-test@${digest}`;
+  const n = devnetEntry('devnet-pasta', { status: 'ready', coreNetwork: 'devnet-pq25', images: { core: image3, drive: 'dashpay/drive:5' }, coreOnly: true });
+  const healthy = { chain: 'devnet-pq25', blocks: 100, chainLockHeight: 100, synced: true, masternode: { state: 'READY', posePenalty: 0 } };
+  const core = { name: 'v-core', repo: 'dashpay/dashd', service: 'core', image: `index.docker.io/dashpay/dashd@${digest}`, digest, running: true, state: 'running' };
+  const row = (containers, expected = {}, extra = {}) => evaluateNetwork(n, { endpoints: [{ label: 'Insight', kind: 'http', ok: false, at: new Date().toISOString() }],
+    hosts: [{ ...evo('validators-001', { core: healthy, tenderdash: null, dapi: null, containers }), arch: 'arm64', ...extra }] }, settings, Date.now(), {}, expected);
+  // An earlier upgrade pinned Drive on this host; Drive is gone on purpose.
+  const pinned = { 'validators-001': { drive: { to: 'dashpay/drive:5.1.1', since: '2026-12-05T00:00:00Z' }, core: { to: 'dashpay/dashd:24.0.5', since: '2026-12-05T00:00:00Z' } } };
+  const ok = row([core], pinned);
+  assert.equal(ok.rows[0].level, 'ok', JSON.stringify(ok.rows[0].reasons));
+  assert.deepEqual(ok.rows[0].convergence, [{ component: 'core', status: 'matched', expected: image3 }]);
+  assert.equal(ok.level, 'ok', 'a service name listed by a state written earlier is not judged');
+  assert.deepEqual(ok.endpoints, []);
+  // Another Core image than the entry names is still drift.
+  const drift = row([{ ...core, image: 'dashpay/dashd:24.0.5', digest: `sha256:${'b'.repeat(64)}` }]);
+  assert.equal(drift.rows[0].level, 'warn');
+  assert.ok(drift.rows[0].reasons.some((r) => r.code === 'images'));
+  // Core's containers are known by their service too: a miner or Tor from another image, stopped, is a fault.
+  for (const k of [{ name: 'w-miner', repo: 'example/cpuminer', service: 'miner' }, { name: 'v-core_tor', repo: 'example/tor', service: 'core_tor' }, { name: 'v-core', repo: 'sha256', service: 'core' }]) {
+    const r = row([core, { ...k, image: `${k.repo}:1`, running: false, state: 'exited', exitCode: 1 }]).rows[0];
+    assert.equal(r.level, 'down', k.name);
+  }
+  // Platform that still answers and stands still is not this devnet's fault either.
+  assert.equal(row([core], {}, { observation: { platform: { stalledSeconds: 3600 }, core: { stalledSeconds: 0 } } }).rows[0].level, 'ok');
+  assert.equal(row([core], {}, { observation: { core: { stalledSeconds: 3600 } } }).rows[0].level, 'down', 'a Core chain that stands still is');
+});

@@ -141,7 +141,8 @@ export function validateSettings(input) {
     if (n.description !== undefined && (typeof n.description !== 'string' || n.description.length > 500)) throw new Error(`${n.name}: description too long`);
     if (n.kind !== undefined && !['managed', 'dashnet', 'external'].includes(n.kind)) throw new Error(`${n.name}: kind must be managed, dashnet or external`);
     if (n.source !== undefined && n.source !== 'report') throw new Error(`${n.name}: unsupported observation source`);
-    delete n.lifecycle;
+    // Both come from the devnet registry alone; settings.json cannot declare them.
+    delete n.lifecycle; delete n.coreOnly;
   }
   return s;
 }
@@ -291,10 +292,17 @@ export const devnetChain = (core) => (core.startsWith('devnet-') ? core : `devne
 // console does not operate it (its plan no longer describes what runs there).
 export const coreOnlyOf = (reg) => {
   const c = reg?.coreOnly;
-  if (!c) return null;
+  // `true` or an object: a string or a list is somebody's mistake, not a declaration.
+  if (c !== true && (c === null || typeof c !== 'object' || Array.isArray(c))) return null;
   const line = (v, max) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '');
   return { note: line(c.note, 300), since: Number.isFinite(Date.parse(c.since)) ? new Date(Date.parse(c.since)).toISOString() : null };
 };
+// A Core-only devnet is run by hand: the plan the console holds for it no longer
+// describes what runs there, so anything the console did with that plan would
+// undo the work. It can still be deleted.
+export const CORE_ONLY_REFUSAL = 'this devnet is declared Core only and is run by hand; the console does not operate it (it can be deleted)';
+// True while the registry holds this name as a Core-only devnet (a deleted one is not held).
+export const coreOnlyHeld = (registry, name) => { const reg = registry?.[name]; return !!reg && typeof reg === 'object' && reg.status !== 'deleted' && !!coreOnlyOf(reg); };
 
 export function devnetEntry(name, reg) {
   const dns = reg.dns || {}, coreOnly = coreOnlyOf(reg);

@@ -2,7 +2,7 @@
 // concrete facts that produced it; there is no status without a reason.
 import { liveServiceEndpoints } from './mainnet.js';
 import { convergence, monitoringSummary } from './monitoring.js';
-import { COMPONENT_REPOS, SIDECAR_REPOS } from './settings.js';
+import { COMPONENT_REPOS, SIDECAR_REPOS, coreOnlyOf } from './settings.js';
 import { REASON_CODES } from './reasons.js';
 
 export const LEVELS = ['ok', 'warn', 'down', 'unreachable', 'stopped', 'deploying'];
@@ -82,7 +82,7 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
   // A devnet declared Core only (shared/settings.js, coreOnlyOf) has Platform and
   // its services off on purpose: neither is looked for, and a container of theirs
   // that is not running is a fact, not a fault. Core is judged as everywhere.
-  const coreOnly = !!network.coreOnly;
+  const coreOnly = isCoreOnly(network);
   const rows = hosts.map((h) => {
     const d = live(h) || {};
     const reasons = [];
@@ -144,7 +144,8 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
         // a replacement of the same service can supersede a stopped service.
         const replaced = !k.oneShot && (d.containers || []).some((o) => o !== k && o.running && o.repo === k.repo && (k.service ? o.service === k.service : !o.service));
         // On a Core-only devnet only Core's own containers (Core, its miner, Tor) are expected to run.
-        const idle = coreOnly && !replaced && COMPONENT_OF[k.repo] !== 'core' && sidecarOf(k) !== 'Tor';
+        // They are known by their image, or by the name of their service whatever the image.
+        const idle = coreOnly && !replaced && COMPONENT_OF[k.repo] !== 'core' && sidecarOf(k) !== 'Tor' && !['core', 'core_tor', 'miner'].includes(k.service);
         if (completed) flag('container', 'info', `${why}; one-shot completed successfully`, k.name);
         else if (!k.running) flag('container', replaced || idle || k.state === 'created' ? 'info' : 'down', replaced ? `${why}; superseded by a running ${k.repo} container` : idle ? `${why}; not expected to run on a Core-only devnet` : why, k.name);
         else if (k.health === 'unhealthy') flag('container', 'warn', `container ${k.name} unhealthy`, k.name);
@@ -166,7 +167,7 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
         else if (service.down > 0) flag('scrapes', 'warn', `${service.service} has ${service.down} failing scrape targets`, service.service);
       }
       if (h.observation?.core?.stalledSeconds >= 1800) flag('core_progress', 'down', 'Core height unchanged through 30 minutes of continuous observation');
-      if (h.observation?.platform?.stalledSeconds >= 1800) flag('platform_progress', 'down', 'Platform height unchanged through 30 minutes of continuous observation');
+      if (!coreOnly && h.observation?.platform?.stalledSeconds >= 1800) flag('platform_progress', 'down', 'Platform height unchanged through 30 minutes of continuous observation');
       if (h.observation?.restarts > 0) flag('note', 'info', `${h.observation.restarts} container restart/replacement(s) since previous sample`);
       if (d.faucet?.kind === 'dash-faucet') {
         if (d.faucet.state === 'low_balance') flag('faucet_balance', 'warn', `faucet balance ${d.faucet.balance} below payout reserve`);
@@ -209,7 +210,9 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
         if (banned != null && banned >= banThreshold) flag('mainnet', 'warn', `mainnet newly PoSe-banned masternodes ${banned} in one hour`);
       }
     }
-    const imageChecks = convergence(h, d, network, expected, COMPONENT_OF);
+    // What the console's operations pinned belongs to the deployment it made. A Core-only
+    // devnet is held to the Core image its entry names (images.core, hostImages), and to nothing else.
+    const imageChecks = coreOnly ? convergence(h, d, network, {}, COMPONENT_OF).filter((c) => c.component === 'core') : convergence(h, d, network, expected, COMPONENT_OF);
     if (imageChecks.some((c) => ['drift', 'missing'].includes(c.status))) flag('images', 'warn', 'running images differ from the last confirmed deployment target');
     if (imageChecks.some((c) => c.status === 'rolling')) flag('note', 'info', 'image rollout in progress');
     // A console devnet under construction is not failing: say what is happening.
@@ -256,7 +259,7 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
     },
     dapi: { ok: validatorRows.filter((r) => r.data.dapi?.ok).length, total: coreOnly ? 0 : validatorRows.filter((r) => r.host.state === 'running').length },
   };
-  if (network.chainType !== 'mainnet') summary.monitoring = monitoringSummary(rows, state?.endpoints || [], now);
+  if (network.chainType !== 'mainnet') summary.monitoring = monitoringSummary(rows, coreOnly ? [] : state?.endpoints || [], now);
   const mainnetRow = rows.find((r) => ['fullnode', 'validator'].includes(r.host.role) && r.data.mainnet);
   if (network.chainType === 'mainnet' && mainnetRow) {
     const m = mainnetRow.data.mainnet || {};
@@ -271,13 +274,17 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
       platformSyncing: m.platformSyncing ?? null, newBans: m.newBans ?? null,
     };
   }
-  const endpoints = liveServiceEndpoints(state?.endpoints, now);
+  // A state written before the declaration may still list the service names: they are not judged.
+  const endpoints = coreOnly ? [] : liveServiceEndpoints(state?.endpoints, now);
   const endpointFailure = endpoints.some((e) => e.ok === false);
   const seedChains = summary.monitoring?.dapi.seedChains || [];
   const seedMismatch = seedChains.length > 1 || summary.monitoring?.dapi.seedHeightSpread > t.platformLagBlocks;
   const level = rows.reduce((a, r) => (r.host.duplicate || r.host.role === 'vpn' ? a : RANK[r.level] > RANK[a] ? r.level : a), 'ok');
   return { level: reportStale ? 'unreachable' : building ? 'deploying' : (endpointFailure || seedMismatch) && RANK[level] < RANK.warn ? 'warn' : level === 'stopped' ? 'ok' : level, rows, summary, tags, endpoints, generatedAt: state?.generatedAt || null, ageSeconds: state?.generatedAt ? Math.round((now - Date.parse(state.generatedAt)) / 1000) : null };
 }
+
+// Only a console devnet can be declared Core only, and only by its registry entry (devnetEntry).
+export const isCoreOnly = (network) => network?.kind === 'dashnet' && !!coreOnlyOf(network);
 
 function chainMatches(chain, network) {
   if (network.chainType === 'devnet') return chain === network.coreNetwork || chain === 'devnet';
@@ -317,7 +324,7 @@ export function projectNetwork(network, evaluation, state, operator) {
   });
   return {
     name: network.name, displayName: network.displayName, description: network.description || '', chainType: network.chainType, coreNetwork: network.coreNetwork,
-    public: network.public, deployable: network.deployable, kind: network.kind || 'managed', coreOnly: network.coreOnly || null, upgradeScopes: network.upgradeScopes || null, images: network.images || null, dashmate: !!network.dashmate, lifecycle: network.lifecycle || null, observationWindow: network.observationWindow, operationTimeout: network.operationTimeout, level: evaluation.level, generatedAt: evaluation.generatedAt, ageSeconds: evaluation.ageSeconds,
+    public: network.public, deployable: network.deployable, kind: network.kind || 'managed', coreOnly: isCoreOnly(network) ? coreOnlyOf(network) : null, upgradeScopes: network.upgradeScopes || null, images: network.images || null, dashmate: !!network.dashmate, lifecycle: network.lifecycle || null, observationWindow: network.observationWindow, operationTimeout: network.operationTimeout, level: evaluation.level, generatedAt: evaluation.generatedAt, ageSeconds: evaluation.ageSeconds,
     pollSeconds: state?.pollSeconds || null, discovery: state?.discovery ? { at: state.discovery.at, error: operator ? state.discovery.error : state.discovery.error ? 'discovery failed' : null } : null,
     summary: evaluation.summary, endpoints: (evaluation.endpoints ?? state?.endpoints ?? []).map((e) => ({ label: e.label, kind: e.kind, url: e.url, status: e.status, ok: e.ok, ms: e.ms, error: e.error, height: e.height, version: e.version, chainId: e.chainId, state: e.state })),
     hosts, journal: operator ? state?.journal || null : undefined,
