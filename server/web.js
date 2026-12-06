@@ -23,7 +23,7 @@ import { egressView, publicInventory } from './aws-public.js';
 import { createBlocklist, refusal } from './blocklist.js';
 import { WORKER } from '../shared/blocklist.js';
 import { peerAddress, validNeverBlock } from '../shared/egress.js';
-import { COMPONENTS, COMPONENT_REPOS, accessFor, adminFor, keepNewerDevnetVersions, memberOf, operatorFor, patchDevnetVersions, readJSON, readSettings, saveSettings, validateSettings, writeAtomic } from '../shared/settings.js';
+import { COMPONENTS, COMPONENT_REPOS, CORE_ONLY_REFUSAL, accessFor, coreOnlyHeld, adminFor, keepNewerDevnetVersions, memberOf, operatorFor, patchDevnetVersions, readJSON, readSettings, saveSettings, validateSettings, writeAtomic } from '../shared/settings.js';
 import { expectations } from '../shared/monitoring.js';
 import { evaluateNetwork, projectNetwork } from '../shared/evaluate.js';
 import { requestDevnetKeys } from './devnet-keys.js';
@@ -535,6 +535,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
       const r = readJSON(join(dirs.ops, `${req.params.id}.json`));
       if (type === 'confirm' && (r?.status !== 'review' || req.body?.planId !== r.review?.planId)) return res.status(409).json({ error: 'The plan changed or is not awaiting review' });
       if (LIFECYCLE_ACTIONS.includes(r?.request?.action) && !isAdmin(req)) return res.status(403).json({ error: 'Only admins confirm, cancel or resume devnet lifecycle and Platform resets' });
+      // The agent refuses it too; said here, the person who clicked learns why.
+      if (type !== 'cancel' && r?.request?.action !== 'delete-devnet' && coreOnlyHeld(registry(), req.network)) return res.status(400).json({ error: CORE_ONLY_REFUSAL });
       request({ type, id: req.params.id, network: req.network, planId: req.body?.planId, actor: identity(req.session.user) });
       res.status(202).json({ ok: true });
     });

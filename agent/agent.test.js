@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { classify } from './discover.js';
 import { createOps, manifestFor, operationBudget, validateRequest } from './ops.js';
 import { gatewayPublicPort } from './collector.js';
-import { DEFAULT_SETTINGS } from '../shared/settings.js';
+import { DEFAULT_SETTINGS, mergeDevnets } from '../shared/settings.js';
 import { legacyNetwork } from './fixtures/legacy-network.js';
 
 const settings = structuredClone(DEFAULT_SETTINGS);
@@ -782,4 +782,73 @@ test('a deleted devnet releases its name: the new one reuses none of its files o
   await assert.rejects(devnets.executeCreate(fresh), /provision failed/);
   assert.equal(entry().previous.length, 1);
   await assert.rejects(devnets.executeCreate({ ...op('old-op', '2026-11-01T10:00:00.000Z'), review: { planId } }), /belongs to another creation/);
+});
+
+test('the console does not operate a devnet declared Core only, and can still delete it', () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  const reg = { status: 'ready', coreNetwork: 'devnet-pq25', upgradeScopes: ['platform', 'tenderdash', 'core'], images: { core: 'dashpay/dashd:24' } };
+  const s = mergeDevnets(structuredClone(DEFAULT_SETTINGS), { 'devnet-pasta': reg });
+  const upgrade = { id, network: 'devnet-pasta', action: 'upgrade', nodes: ['validators-001'], components: ['core'], images: { core: 'dashpay/dashd:24.1.0' } };
+  assert.ok(validateRequest(s, upgrade, { 'devnet-pasta': reg }), 'an ordinary console devnet takes the upgrade');
+  const held = { 'devnet-pasta': { ...reg, coreOnly: { note: 'pq25' } } }, hs = mergeDevnets(structuredClone(DEFAULT_SETTINGS), held);
+  for (const q of [upgrade, { id, network: 'devnet-pasta', action: 'doctor' }, { id, network: 'devnet-pasta', action: 'devnet-services', services: {} },
+    { id, network: 'devnet-pasta', action: 'platform-reset' }, { id, network: 'devnet-pasta', action: 'deploy', nodes: ['validators-001'], components: ['core'] }]) {
+    assert.throws(() => validateRequest(hs, q, held), /declared Core only and is run by hand/, q.action);
+  }
+  assert.deepEqual(validateRequest(hs, { id, network: 'devnet-pasta', action: 'delete-devnet', confirmName: 'devnet-pasta' }, held), { lifecycle: true });
+  // A name used again after the Core-only devnet was deleted is an ordinary devnet.
+  assert.throws(() => validateRequest(hs, { id, network: 'devnet-pasta', action: 'doctor' }, { 'devnet-pasta': { ...held['devnet-pasta'], status: 'deleted' } }), /devnet is not ready|not deployable|unsupported/);
+});
+
+test('operations accepted before a devnet was declared Core only do not reach the engine', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'core-only-ops-'));
+  const dirs = { data: root, private: join(root, 'private'), requests: join(root, 'req'), ops: join(root, 'ops'), work: join(root, 'work'), state: join(root, 'state') };
+  const actor = { id: 9920871, login: 'ktechmidas' }, engine = [], platformFailed = [];
+  let registry = { 'devnet-pasta': { status: 'ready', platform: 'ready', coreNetwork: 'devnet-pq25', upgradeScopes: ['core'], images: { core: 'dashpay/dashd:24' }, coreOnly: { note: 'pq25' } } };
+  const call = (what, then = () => {}) => async (r) => { engine.push(`${what}:${r.request.action}`); then(r); };
+  const review = (planId) => (r) => { r.review = { planId, preparedAt: new Date().toISOString(), changes: [] }; };
+  const devnetsImpl = { registry: () => registry, prepareCreate: call('prepare', review('create-1')), executeCreate: call('execute'), prepareUpgrade: call('prepare', review('up-1')), executeUpgrade: call('execute'),
+    doctor: call('doctor', (r) => { r.result = { healthy: true, nodes: {} }; }), executePlatform: call('execute'), prepareServices: call('prepare'), executeServices: call('execute'),
+    prepareDelete: call('prepare', review('delete-1')), executeDelete: call('execute'), markFailed: () => {}, markPlatformFailed: (name) => platformFailed.push(name) };
+  const ops = createOps({ settings: () => mergeDevnets(structuredClone(DEFAULT_SETTINGS), registry), dirs, key: { path: '/key' }, pool: { knownHosts: () => '', pins: {} }, binary: 'dashnet', log: () => {},
+    spawnImpl: () => { engine.push('spawn'); throw new Error('no engine in this test'); }, devnetsImpl });
+  const record = (id) => JSON.parse(readFileSync(join(dirs.ops, `${id}.json`), 'utf8'));
+  const put = (id, action, status, extra = {}) => { const now = new Date().toISOString();
+    writeFileSync(join(dirs.ops, `${id}.json`), JSON.stringify({ id, network: 'devnet-pasta', actor, createdAt: now, status, steps: [], request: { id, network: 'devnet-pasta', action, nodes: [], components: [], images: {}, options: {} }, ...extra })); };
+  const ask = (type, id, extra = {}) => writeFileSync(join(dirs.requests, `${id}.${type}.json`), JSON.stringify({ type, id, network: 'devnet-pasta', actor, ...extra }));
+  const spin = async () => { for (let i = 0; i < 20; i++) { ops.tick(); await new Promise((r) => setTimeout(r, 5)); } };
+  const now = new Date().toISOString(), confirmed = { confirmedBy: actor, confirmedAt: now, review: { planId: 'p', preparedAt: now, changes: [] } };
+  const ids = ['1', '2', '3', '4', '5', '6', '7'].map((d) => `${d.repeat(8)}-${d.repeat(4)}-4${d.repeat(3)}-8${d.repeat(3)}-${d.repeat(12)}`);
+  put(ids[0], 'upgrade', 'confirmed', confirmed); put(ids[1], 'doctor', 'queued'); put(ids[2], 'devnet-platform', 'confirmed', confirmed); put(ids[3], 'devnet-services', 'confirmed', confirmed);
+  await spin();
+  for (const id of ids.slice(0, 4)) {
+    assert.deepEqual([record(id).status, /declared Core only/.test(record(id).error)], ['failed', true], record(id).request.action);
+  }
+  assert.deepEqual(engine, [], 'nothing was prepared or run');
+  assert.deepEqual(platformFailed, ['devnet-pasta'], 'the entry does not stay at "Platform is starting"');
+  // A plan left in review is closed when somebody confirms it, and a stopped one is not taken up again.
+  put(ids[4], 'upgrade', 'review', { review: { planId: 'up-1', preparedAt: now, changes: [] } }); put(ids[5], 'upgrade', 'interrupted', confirmed);
+  ask('confirm', ids[4], { planId: 'up-1' }); ask('resume', ids[5]);
+  await spin();
+  assert.deepEqual([record(ids[4]).status, record(ids[5]).status, engine], ['failed', 'interrupted', []]);
+  assert.match(record(ids[4]).error, /declared Core only/);
+  // It can be deleted, and the name used again by an ordinary devnet although the old entry still carries the key.
+  put(ids[6], 'delete-devnet', 'confirmed', confirmed);
+  await spin();
+  assert.deepEqual([record(ids[6]).status, engine], ['succeeded', ['execute:delete-devnet']]);
+  registry = { 'devnet-pasta': { ...registry['devnet-pasta'], status: 'deleted' } };
+  const again = '99999999-9999-4999-8999-999999999999';
+  put(again, 'create-devnet', 'review', { review: { planId: 'create-1', preparedAt: new Date().toISOString() } });
+  ask('confirm', again, { planId: 'create-1' });
+  await spin();
+  assert.deepEqual([record(again).status, engine.at(-1)], ['succeeded', 'execute:create-devnet']);
+  // Declared while a "run as soon as ready" upgrade is being planned: the plan is not confirmed for anybody.
+  const ordinary = { status: 'ready', platform: 'ready', coreNetwork: 'devnet-x', upgradeScopes: ['core'], images: { core: 'dashpay/dashd:24' } };
+  registry = { 'devnet-pasta': ordinary };
+  devnetsImpl.prepareUpgrade = call('prepare', (r) => { review('up-2')(r); registry = { 'devnet-pasta': { ...ordinary, coreOnly: true } }; });
+  const auto = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', before = engine.length;
+  put(auto, 'upgrade', 'queued'); const queued = record(auto); queued.request.options = { autoRun: true }; writeFileSync(join(dirs.ops, `${auto}.json`), JSON.stringify(queued));
+  await spin();
+  assert.deepEqual([record(auto).status, engine.slice(before)], ['failed', ['prepare:upgrade']]);
+  assert.match(record(auto).error, /declared Core only/);
 });

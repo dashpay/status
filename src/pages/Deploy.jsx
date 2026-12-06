@@ -60,6 +60,7 @@ export default function Deploy({ name }) {
   if (!canOperate(session, name)) return <div className="mt-6"><Empty>Sign in as an operator of this network to deploy.</Empty></div>;
   if (error) return <div className="mt-6"><Err error={error} /></div>;
   if (!n) return <div className="mt-6 text-dim">Loading…</div>;
+  if (n.coreOnly) return <div className="mt-6"><Empty>{n.displayName} is declared Core only and is run by hand. The console checks it and does not operate it.</Empty></div>;
   if (!n.deployable) return <div className="mt-6"><Empty>{n.displayName} is monitored only. Enable “deployable” in Settings to operate it.</Empty></div>;
   if (['starting', 'stopped'].includes(n.lifecycle?.platform)) return <div className="mt-6"><Empty>Platform has not started on {n.displayName} yet. Upgrades are available once its Platform operation has finished.</Empty></div>;
 

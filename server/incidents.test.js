@@ -498,3 +498,21 @@ test('CI remediation exclusions retain observations, leave the case unrevised, a
   s = reconcile(s, d, now + 180_000);
   assert.deepEqual([s.issues.find((i) => i.id === id).remediationExcluded, s.issues.find((i) => i.id === id).suppressed, revision()], [false, false, 2]);
 });
+
+test('a devnet declared Core only files no fault for Platform and services that are off', async () => {
+  const { mergeDevnets } = await import('../shared/settings.js');
+  const reg = { status: 'ready', coreNetwork: 'devnet-pq25', dns: { insight: { host: 'insight.pasta.networks.dash.org' } } };
+  const state = { generatedAt: at, pollSeconds: 30, discovery: { at }, endpoints: [], hosts: [{ name: 'validators-001', role: 'validator', state: 'running', instanceId: 'i-0aaaaaaaaaaaaaaaa', publicIp: '192.0.2.1',
+    probe: { ok: true, at, data: { core: { chain: 'devnet-pq25', blocks: 100, headers: 100, chainLockHeight: 100, synced: true, ibd: false, masternode: { state: 'READY', posePenalty: 0 } },
+      containers: [{ name: 'v-core', repo: 'dashpay/dashd', image: 'dashpay/dashd:24', running: true, state: 'running' }, { name: 'v-gateway', repo: 'dashpay/envoy', image: 'dashpay/envoy:1', running: false, state: 'exited', exitCode: 0 }],
+      system: { disks: [{ mount: '/', used: 10, size: 100 }], memTotal: 100, memAvailable: 50 } } } }] };
+  const issuesOf = (registry) => deriveIssues({ settings: mergeDevnets({ ...structuredClone(DEFAULT_SETTINGS), networks: [] }, registry), states: { 'devnet-pasta': state }, now })
+    .issues.filter((i) => i.scope === 'devnet-pasta');
+  const usual = issuesOf({ 'devnet-pasta': reg });
+  assert.deepEqual(usual.map((i) => [i.code, i.target, i.severity]), [['host_health', 'validators-001', 'critical']]);
+  assert.ok(usual[0].evidence.reasons.includes('Tenderdash RPC not answering'));
+  assert.deepEqual(issuesOf({ 'devnet-pasta': { ...reg, coreOnly: { note: 'pq25' } } }), []);
+  // Core on another chain than the registry names is still a fault there.
+  const wrong = issuesOf({ 'devnet-pasta': { ...reg, coreNetwork: 'devnet-pasta', coreOnly: { note: 'pq25' } } });
+  assert.deepEqual(wrong.map((i) => [i.code, i.evidence.reasons]), [['host_health', ['Core on chain "devnet-pq25"']]]);
+});

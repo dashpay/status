@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { COMPONENTS, COMPONENT_REPOS, adminFor, operatorFor, readJSON, validateDevnetDefaults, writeAtomic } from '../shared/settings.js';
+import { COMPONENTS, COMPONENT_REPOS, CORE_ONLY_REFUSAL as CORE_ONLY, adminFor, coreOnlyHeld, operatorFor, readJSON, validateDevnetDefaults, writeAtomic } from '../shared/settings.js';
 import { createDevnets, validateDevnetRequest } from './devnets.js';
 import { createReset, validateReset } from './reset.js';
 
@@ -54,6 +54,7 @@ export const LIFECYCLE = new Set(['create-devnet', 'delete-devnet', 'devnet-serv
 export function validateRequest(settings, q, registry = {}) {
   if (!q || !UUID.test(q.id)) throw new Error('invalid request id');
   if (q.action === 'create-devnet') { validateDevnetRequest(settings, q, registry); return { lifecycle: true }; }
+  if (q.action !== 'delete-devnet' && coreOnlyHeld(registry, q.network)) throw new Error(CORE_ONLY);
   // Queued by a creation once Core is ready; never requested directly.
   if (q.action === 'devnet-platform') throw new Error('Platform starts automatically after a devnet is created');
   if (q.action === 'platform-reset') { validateReset(settings, q); return { lifecycle: true }; }
@@ -348,6 +349,8 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
   // shown, and confirmed on the requester's behalf (upgrades/restores only).
   function autoConfirm(r) {
     if (r.request.options?.autoRun !== true || r.status !== 'review' || !['upgrade', 'deploy'].includes(r.request.action) || r.cancelRequested) return;
+    // Declared Core only while the plan was being made: it is not confirmed on anybody's behalf.
+    if (coreOnlyHeld(devnets.registry(), r.network)) throw new Error(CORE_ONLY);
     Object.assign(r, { status: 'confirmed', confirmedBy: r.actor, confirmedAt: new Date().toISOString(), autoConfirmed: true });
     save(r);
     write(r.id, `plan ${r.review?.planId} confirmed automatically for ${r.actor.login} (run as soon as ready)`);
@@ -417,6 +420,13 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
       seen.set(f, { mtime, status: r?.status });
       if (!r || running.has(r.network) || !['queued', 'confirmed'].includes(r.status)) continue;
       if ([...running.keys()].includes(r.network)) continue;
+      // Accepted before the devnet was declared Core only: it does not reach the engine.
+      if (r.request?.action !== 'delete-devnet' && coreOnlyHeld(devnets.registry(), r.network)) {
+        Object.assign(r, { status: 'failed', error: CORE_ONLY, finishedAt: new Date().toISOString() }); save(r); write(r.id, `not run: ${CORE_ONLY}`);
+        // As when it fails or is cancelled: the entry must not stay at "Platform is starting".
+        if (r.request?.action === 'devnet-platform') devnets.markPlatformFailed?.(r.network);
+        continue;
+      }
       running.set(r.network, { id: r.id, child: null });
       run(r).finally(() => { if (running.get(r.network)?.id === r.id) running.delete(r.network); });
     }
@@ -441,6 +451,13 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
     const r = UUID.test(q.id || '') ? load(q.id) : null;
     if (!r || r.network !== q.network) throw new Error('unknown operation');
     if (live.has(r.id) && q.type !== 'cancel') throw new Error('operation is running; cancel it first');
+    // An earlier operation of a devnet since declared Core only is not confirmed or
+    // taken up again, and its record says why: a plan left in review is closed.
+    if (q.type !== 'cancel' && r.request?.action !== 'delete-devnet' && coreOnlyHeld(devnets.registry(), r.network)) {
+      write(r.id, `${q.type} by ${who} refused: ${CORE_ONLY}`);
+      if (r.status === 'review') { Object.assign(r, { status: 'failed', error: CORE_ONLY, finishedAt: new Date().toISOString() }); save(r); }
+      return;
+    }
     if (q.type === 'confirm') {
       if (r.status !== 'review' || q.planId !== r.review?.planId) throw new Error('plan changed or not awaiting review');
       if (Date.now() - Date.parse(r.review.preparedAt) > 60 * 60_000) { r.status = 'failed'; r.error = 'review expired after 60 minutes; prepare again'; save(r); return; }

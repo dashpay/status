@@ -141,7 +141,8 @@ export function validateSettings(input) {
     if (n.description !== undefined && (typeof n.description !== 'string' || n.description.length > 500)) throw new Error(`${n.name}: description too long`);
     if (n.kind !== undefined && !['managed', 'dashnet', 'external'].includes(n.kind)) throw new Error(`${n.name}: kind must be managed, dashnet or external`);
     if (n.source !== undefined && n.source !== 'report') throw new Error(`${n.name}: unsupported observation source`);
-    delete n.lifecycle;
+    // Both come from the devnet registry alone; settings.json cannot declare them.
+    delete n.lifecycle; delete n.coreOnly;
   }
   return s;
 }
@@ -284,18 +285,38 @@ const lifecycleOf = (reg) => ({ status: reg.status, operation: reg.operation, cr
 // Core reports a devnet's chain as devnet-<name>; dashnet plans carry <name>.
 export const devnetChain = (core) => (core.startsWith('devnet-') ? core : `devnet-${core}`);
 
+// A console devnet whose Platform and services were switched off on purpose, and
+// whose nodes are then run by hand, says so in its registry entry: `coreOnly`,
+// with a `note` for the page. It is written into devnets.json on the host; there
+// is no form and no API for it. Such a devnet is checked for Core alone, and the
+// console does not operate it (its plan no longer describes what runs there).
+export const coreOnlyOf = (reg) => {
+  const c = reg?.coreOnly;
+  // `true` or an object: a string or a list is somebody's mistake, not a declaration.
+  if (c !== true && (c === null || typeof c !== 'object' || Array.isArray(c))) return null;
+  const line = (v, max) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '');
+  return { note: line(c.note, 300), since: Number.isFinite(Date.parse(c.since)) ? new Date(Date.parse(c.since)).toISOString() : null };
+};
+// A Core-only devnet is run by hand: the plan the console holds for it no longer
+// describes what runs there, so anything the console did with that plan would
+// undo the work. It can still be deleted.
+export const CORE_ONLY_REFUSAL = 'this devnet is declared Core only and is run by hand; the console does not operate it (it can be deleted)';
+// True while the registry holds this name as a Core-only devnet (a deleted one is not held).
+export const coreOnlyHeld = (registry, name) => { const reg = registry?.[name]; return !!reg && typeof reg === 'object' && reg.status !== 'deleted' && !!coreOnlyOf(reg); };
+
 export function devnetEntry(name, reg) {
-  const dns = reg.dns || {};
+  const dns = reg.dns || {}, coreOnly = coreOnlyOf(reg);
   return {
     name, displayName: reg.displayName || name, tag: name, chainType: 'devnet', coreNetwork: devnetChain(reg.coreNetwork || `${name.replace(/^devnet-/, '')}-g1`),
-    p2pPort: 20001, public: reg.public !== false, deployable: reg.status === 'ready', showBalances: true, kind: 'dashnet',
+    p2pPort: 20001, public: reg.public !== false, deployable: reg.status === 'ready' && !coreOnly, showBalances: true, kind: 'dashnet', coreOnly,
     // Components this devnet's dash-network-go can upgrade in place.
     upgradeScopes: reg.upgradeScopes || ['platform', 'tenderdash'],
     // The images it runs now; with dashmate set, the helper is the dashmate
     // release that renders its services.
     images: reg.images || null, hostImages: reg.hostImages || null, minerImage: reg.minerImage || null, dashmate: !!reg.dashmate,
     description: '',
-    endpoints: [
+    // The services of a Core-only devnet are off: their names are not checked.
+    endpoints: coreOnly ? [] : [
       dns.insight && { label: 'Insight', url: `https://${dns.insight.host}/insight-api/status` },
       dns.quorums && { label: 'Quorums', url: `https://${dns.quorums.host}/health` },
       dns.explorer && { label: 'Explorer', url: `https://${dns.explorer.host}/` },

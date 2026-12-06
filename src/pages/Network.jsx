@@ -30,7 +30,7 @@ export default function Network({ name, tab }) {
             <Link to={`/n/${name}`} className={`btn ${tab === 'hosts' ? '!border-accent' : ''}`}>Hosts</Link>
             <Link to={`/n/${name}/ops`} className={`btn ${tab === 'ops' ? '!border-accent' : ''}`}>Operations</Link>
             {n.kind === 'dashnet' && <Link to={`/n/${name}/connect`} className={`btn ${tab === 'connect' ? '!border-accent' : ''}`}>Connect</Link>}
-            {session.admin && n.chainType === 'devnet' && n.kind !== 'external' && <Link to={`/n/${name}/reset`} className="btn btn-danger">Platform reset…</Link>}
+            {session.admin && n.chainType === 'devnet' && n.kind !== 'external' && !n.coreOnly && <Link to={`/n/${name}/reset`} className="btn btn-danger">Platform reset…</Link>}
             {operator && n.deployable && <Link to={`/n/${name}/deploy`} className="btn btn-primary">Deploy…</Link>}
           </div>
         )}
@@ -39,12 +39,12 @@ export default function Network({ name, tab }) {
       {n.lifecycle && <Lifecycle n={n} member={member} admin={session.admin} />}
       {operator && n.deployable && !['starting', 'stopped'].includes(n.lifecycle?.platform) && <Updates n={n} />}
 
-      {tab === 'ops' && member ? <Operations network={n} operator={operator} /> : tab === 'connect' && member && n.kind === 'dashnet' ? <Connect name={name} /> : (
+      {tab === 'ops' && member ? <Operations network={n} operator={operator} /> : tab === 'connect' && member && n.kind === 'dashnet' ? <Connect name={name} coreOnly={n.coreOnly} chain={s.core?.chain || n.coreNetwork} /> : (
         <>
           <div className="mt-3 grid gap-2 grid-cols-2 sm:grid-cols-4 lg:grid-cols-8">
             <Stat label="Core height" value={num(s.core?.height)} sub={coreAge != null ? `last block ${ago(s.core.blockTime, now)}` : '—'} level={coreAge > 1800 ? 'warn' : undefined} />
             <Stat label="ChainLock" value={num(s.core?.chainLock)} sub={s.core?.chainLock ? `tip − ${s.core.height - s.core.chainLock}` : 'no ChainLock yet'} />
-            <Stat label="Platform height" value={num(s.platform?.height)} sub={platAge != null ? `last block ${ago(s.platform.blockTime, now)}` : 'no platform'} level={platAge > 600 ? 'warn' : undefined} />
+            <Stat label="Platform height" value={num(s.platform?.height)} sub={platAge != null ? `last block ${ago(s.platform.blockTime, now)}` : n.coreOnly ? 'off: Core only' : 'no platform'} level={platAge > 600 ? 'warn' : undefined} />
             <Stat label="Protocol" value={s.platform?.protocol != null ? `v${s.platform.protocol}` : '—'} sub={`core p2p ${s.core?.protocol ?? '—'}`} />
             <Stat label="Validator set" value={s.platform?.validatorSet ?? '—'} sub="tenderdash /validators" />
             <Stat label="MN READY" value={s.masternodes.total ? `${s.masternodes.ready}/${s.masternodes.total}` : '—'} sub={`${s.masternodes.pose} with PoSe`} level={s.masternodes.ready < s.masternodes.total ? 'warn' : undefined} />
@@ -421,22 +421,23 @@ function Lifecycle({ n, member, admin }) {
     <div className="panel mt-3 px-3 py-2 text-[12px] flex flex-wrap items-center gap-x-5 gap-y-2">
       <span className="label">console devnet</span>
       <span className={`lv-${level}`}>{l.status}</span>
-      {l.status === 'ready' && l.platform === 'starting' && <span className="lv-info">Platform starts as soon as the quorums form</span>}
-      {l.status === 'ready' && l.platform === 'stopped' && <span className="lv-down">Platform has not started: resume its operation</span>}
-      <span className="text-dim">Core block every {l.blockTimeSeconds}s{l.platformEpochSeconds ? ` · Platform epoch ${span(l.platformEpochSeconds)}` : ''}</span>
-      {n.dashmate && <span className="text-dim" title="Every node's services are rendered by this dashmate release and run from its compose files">services by dashmate <span className="mono">{imageTag(n.images?.helper) || '—'}</span></span>}
+      {n.coreOnly && <span className="lv-info" title="Platform and the services are off on purpose and the nodes are run by hand. The console checks Core only and runs no operation here.">Core only{n.coreOnly.note ? `: ${n.coreOnly.note}` : ''}</span>}
+      {!n.coreOnly && l.status === 'ready' && l.platform === 'starting' && <span className="lv-info">Platform starts as soon as the quorums form</span>}
+      {!n.coreOnly && l.status === 'ready' && l.platform === 'stopped' && <span className="lv-down">Platform has not started: resume its operation</span>}
+      <span className="text-dim">Core block every {l.blockTimeSeconds}s{l.platformEpochSeconds && !n.coreOnly ? ` · Platform epoch ${span(l.platformEpochSeconds)}` : ''}</span>
+      {n.dashmate && !n.coreOnly && <span className="text-dim" title="Every node's services are rendered by this dashmate release and run from its compose files">services by dashmate <span className="mono">{imageTag(n.images?.helper) || '—'}</span></span>}
       <span className="text-dim">created by {l.createdBy} {l.createdAt ? ago(l.createdAt) + ' ago' : ''}</span>
       {member && l.operation && <Link className="link" to={`/n/${n.name}/ops/${l.operation}`}>creation log</Link>}
-      {l.dns && Object.entries(l.dns).filter(([k]) => !k.startsWith('seed-')).map(([k, v]) => <a key={k} className="link mono" href={`https://${v.host}/`} target="_blank" rel="noreferrer">{k}</a>)}
-      {l.dns?.['seed-1'] && (() => {
+      {l.dns && !n.coreOnly && Object.entries(l.dns).filter(([k]) => !k.startsWith('seed-')).map(([k, v]) => <a key={k} className="link mono" href={`https://${v.host}/`} target="_blank" rel="noreferrer">{k}</a>)}
+      {l.dns?.['seed-1'] && !n.coreOnly && (() => {
         const seeds = Object.entries(l.dns).filter(([k]) => k.startsWith('seed-')).map(([, v]) => v.url);
         return <span className="mono text-dim" title={seeds.join('\n')}>DAPI seeds {seeds[0].replace(/^https:\/\/seed-1/, `seed-1..${seeds.length}`)}</span>;
       })()}
-      {admin && !open && ['ready', 'failed', 'services'].includes(l.status) && <button className="btn !py-0.5 ml-auto" onClick={async () => {
+      {admin && !open && !n.coreOnly && ['ready', 'failed', 'services'].includes(l.status) && <button className="btn !py-0.5 ml-auto" onClick={async () => {
         setError(null);
         try { const r = await api(`/api/networks/${n.name}/ops`, { method: 'POST', body: { action: 'devnet-services' } }); navigate(`/n/${n.name}/ops/${r.id}`); } catch (e) { setError(e); }
       }}>Update services…</button>}
-      {admin && !open && <button className={`btn btn-danger !py-0.5 ${['ready', 'failed', 'services'].includes(l.status) ? '' : 'ml-auto'}`} onClick={() => setOpen(true)}>Delete devnet…</button>}
+      {admin && !open && <button className={`btn btn-danger !py-0.5 ${['ready', 'failed', 'services'].includes(l.status) && !n.coreOnly ? '' : 'ml-auto'}`} onClick={() => setOpen(true)}>Delete devnet…</button>}
       {admin && open && <span className="ml-auto flex items-center gap-2"><span className="text-dim">type <span className="mono">{n.name}</span></span>
         <input className="input mono w-56" value={confirm} onChange={(e) => setConfirm(e.target.value.trim())} />
         <button className="btn btn-danger !py-0.5" disabled={confirm !== n.name} onClick={remove}>Prepare deletion</button>

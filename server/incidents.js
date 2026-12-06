@@ -2,7 +2,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { evaluateNetwork, explorerReadiness } from '../shared/evaluate.js';
+import { evaluateNetwork, explorerReadiness, isCoreOnly } from '../shared/evaluate.js';
 import { expectations } from '../shared/monitoring.js';
 import { REASON_CODES } from '../shared/reasons.js';
 import { readJSON, writeAtomic } from '../shared/settings.js';
@@ -299,7 +299,8 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
           fresh(h.probe?.at, now, max) ? h.probe.at : iso(now), hi);
       }
     }
-    for (const e of list(s.endpoints)) {
+    // The service names of a Core-only devnet are not checked; a state written before it was declared may still list them.
+    for (const e of isCoreOnly(n) ? [] : list(s.endpoints)) {
       if (!text(e.label)) continue;
       // Endpoint observations are produced in the same collection batch. If
       // an explicit per-endpoint clock is provided it must also be fresh.
