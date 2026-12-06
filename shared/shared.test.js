@@ -242,3 +242,51 @@ test('API token grants only narrow the account they act for', async () => {
   assert.equal(as(1, 'admin', ['*']), null, 'no account, no access');
   assert.equal(as(6, 'owner', ['testnet']), null, 'unknown role');
 });
+
+test('a devnet declared Core only is checked for Core alone', async () => {
+  const { devnetEntry, mergeDevnets } = await import('./settings.js');
+  const reg = { status: 'ready', displayName: 'Pasta', coreNetwork: 'devnet-pq25', images: { core: 'dashpay/dashd:24' },
+    dns: { insight: { host: 'insight.pasta.networks.dash.org' }, faucet: { host: 'faucet.pasta.networks.dash.org' } } };
+  const usual = devnetEntry('devnet-pasta', reg);
+  assert.equal(usual.coreOnly, null);
+  assert.equal(usual.deployable, true);
+  assert.equal(usual.endpoints.length, 2);
+  const n = devnetEntry('devnet-pasta', { ...reg, coreOnly: { note: '  pq25:\n Platform off  ', since: '2026-12-06T19:23:00Z' } });
+  assert.deepEqual(n.coreOnly, { note: 'pq25: Platform off', since: '2026-12-06T19:23:00.000Z' });
+  assert.equal(n.deployable, false, 'the console does not operate it');
+  assert.deepEqual(n.endpoints, [], 'the names of services that are off are not checked');
+  assert.deepEqual(devnetEntry('devnet-pasta', { ...reg, coreOnly: true }).coreOnly, { note: '', since: null }, 'a bare flag is enough');
+  assert.equal(mergeDevnets(structuredClone(settings), { 'devnet-pasta': { ...reg, coreOnly: { note: 'x' } } }).networks.find((x) => x.name === 'devnet-pasta').coreOnly.note, 'x');
+
+  const core = { name: 'v-core', repo: 'dashpay/dashd', image: 'dashpay/dashd:24', running: true, state: 'running' };
+  const tor = { name: 'v-core_tor', repo: 'osminogin/tor-simple', image: 'osminogin/tor-simple:0.4', running: true, state: 'running' };
+  const off = [{ name: 'v-gateway', repo: 'dashpay/envoy', image: 'dashpay/envoy:1', running: false, state: 'exited', exitCode: 0 },
+    { name: 'v-acme', repo: 'goacme/lego', image: 'goacme/lego:v5', running: false, state: 'exited', exitCode: 137 },
+    { name: 'v-gateway_rate_limiter_redis', repo: 'redis', image: 'redis:8', running: false, state: 'exited', exitCode: 0 }];
+  const host = (extra = {}) => evo('validators-001', { core: { chain: 'devnet-pq25', blocks: 100, chainLockHeight: 100, synced: true, masternode: { state: 'READY', posePenalty: 0 } },
+    tenderdash: null, dapi: null, containers: [core, tor, ...off], ...extra });
+  const rows = (network, h) => evaluateNetwork(network, { hosts: [h] }, settings);
+
+  const before = rows(usual, host()).rows[0];
+  assert.equal(before.level, 'down', 'without the declaration, Platform off is a fault');
+  assert.ok(before.reasons.some((r) => r.code === 'platform_rpc'));
+
+  const e = rows(n, host()), row = e.rows[0];
+  assert.equal(row.level, 'ok', JSON.stringify(row.reasons));
+  assert.equal(e.level, 'ok');
+  assert.deepEqual(row.reasons.map((r) => [r.level, r.code]), [['info', 'container'], ['info', 'container'], ['info', 'container']]);
+  assert.match(row.reasons[0].text, /container v-gateway exited; not expected to run on a Core-only devnet/);
+  assert.equal(e.summary.dapi.total, 0, 'no DAPI is counted as failing');
+  assert.equal(projectNetwork(n, e, { hosts: [host()] }, false).coreOnly.note, 'pq25: Platform off');
+
+  // Core is judged as everywhere.
+  assert.equal(rows(n, host({ core: { chain: 'devnet-pasta', blocks: 100, chainLockHeight: 100, synced: true, masternode: { state: 'READY', posePenalty: 0 } } })).rows[0].level, 'down', 'the wrong chain');
+  assert.equal(rows(n, host({ core: { chain: 'devnet-pq25', blocks: 100, chainLockHeight: 100, synced: true, masternode: { state: 'POSE_BANNED', posePenalty: 0 } } })).rows[0].level, 'down', 'a masternode that is not READY');
+  assert.equal(rows(n, host({ core: null })).rows[0].level, 'down', 'Core RPC not answering');
+  for (const stopped of [{ ...core, running: false, state: 'exited', exitCode: 1 }, { ...tor, running: false, state: 'exited', exitCode: 1 }]) {
+    const r = rows(n, host({ containers: [stopped, ...off] })).rows[0];
+    assert.equal(r.level, 'down', `${stopped.name} stopped`);
+    assert.ok(r.reasons.some((x) => x.level === 'down' && x.code === 'container' && x.subject === stopped.name));
+  }
+  assert.equal(rows(n, host({ containers: [core, tor, { ...off[0], running: true, state: 'running', health: 'unhealthy' }] })).rows[0].level, 'warn', 'a container that does run is judged as ever');
+});

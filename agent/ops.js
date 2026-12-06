@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { COMPONENTS, COMPONENT_REPOS, adminFor, operatorFor, readJSON, validateDevnetDefaults, writeAtomic } from '../shared/settings.js';
+import { COMPONENTS, COMPONENT_REPOS, adminFor, coreOnlyOf, operatorFor, readJSON, validateDevnetDefaults, writeAtomic } from '../shared/settings.js';
 import { createDevnets, validateDevnetRequest } from './devnets.js';
 import { createReset, validateReset } from './reset.js';
 
@@ -51,9 +51,15 @@ export function manifestFor(settings, network, state) {
 
 export const LIFECYCLE = new Set(['create-devnet', 'delete-devnet', 'devnet-services', 'devnet-platform', 'platform-reset']);
 
+// A Core-only devnet is run by hand: the plan the console holds for it no longer
+// describes what runs there, so anything the console did with that plan would
+// undo the work. It can still be deleted.
+const CORE_ONLY = 'this devnet is declared Core only and is run by hand; the console does not operate it (it can be deleted)';
+
 export function validateRequest(settings, q, registry = {}) {
   if (!q || !UUID.test(q.id)) throw new Error('invalid request id');
   if (q.action === 'create-devnet') { validateDevnetRequest(settings, q, registry); return { lifecycle: true }; }
+  if (q.action !== 'delete-devnet' && registry[q.network]?.status !== 'deleted' && coreOnlyOf(registry[q.network])) throw new Error(CORE_ONLY);
   // Queued by a creation once Core is ready; never requested directly.
   if (q.action === 'devnet-platform') throw new Error('Platform starts automatically after a devnet is created');
   if (q.action === 'platform-reset') { validateReset(settings, q); return { lifecycle: true }; }
@@ -441,6 +447,8 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
     const r = UUID.test(q.id || '') ? load(q.id) : null;
     if (!r || r.network !== q.network) throw new Error('unknown operation');
     if (live.has(r.id) && q.type !== 'cancel') throw new Error('operation is running; cancel it first');
+    // An earlier operation of a devnet since declared Core only is not confirmed or taken up again.
+    if (q.type !== 'cancel' && r.request?.action !== 'delete-devnet' && coreOnlyOf(devnets.registry()[r.network])) throw new Error(CORE_ONLY);
     if (q.type === 'confirm') {
       if (r.status !== 'review' || q.planId !== r.review?.planId) throw new Error('plan changed or not awaiting review');
       if (Date.now() - Date.parse(r.review.preparedAt) > 60 * 60_000) { r.status = 'failed'; r.error = 'review expired after 60 minutes; prepare again'; save(r); return; }

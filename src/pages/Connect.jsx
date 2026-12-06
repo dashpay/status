@@ -18,7 +18,7 @@ function CopyButton({ text, label = 'copy' }) {
 
 // Members' view of a console devnet's connection files, in the shape of the
 // legacy dash-network-configs outputs (devnet-<name>.conf / .inventory / .yml).
-export default function Connect({ name }) {
+export default function Connect({ name, coreOnly, chain }) {
   const { data, error } = useResource(`/api/networks/${name}/config`, (t, d) => t === 'network' && (d.name === name || d.name === '*'));
   const [file, setFile] = useState(0);
   const session = useSession();
@@ -29,6 +29,7 @@ export default function Connect({ name }) {
   const current = files[file] || files[0];
   return (
     <div>
+      {coreOnly && <div className="panel mt-4 px-3 py-2 text-[12px] lv-warn">These are the facts of the deployment the console made. The nodes are now run by hand, Core only, on chain <span className="mono">{chain}</span>: the devnet name, genesis, masternode records, images and everything about Platform below may not describe what runs. Ask whoever runs the devnet for the settings to join it.</div>}
       <div className="mt-4 grid gap-2 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
         <Stat label="Core devnet" value={f.core.devnet} sub={`${f.core.chain} · port ${f.core.port}`} />
         <Stat label="Core block time" value={`${f.core.blockSeconds} s`} sub={`genesis height ${f.core.genesisCoreHeight ?? '—'}`} />

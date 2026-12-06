@@ -79,6 +79,33 @@ addresses, DNS). A deleted devnet's name can be used again: the new devnet start
 empty files and a new registry entry, and dash-network-go replaces the EC2 journal
 record only when that record shows the old network's addresses were released.
 
+**A devnet run by hand, Core only.** When the nodes of a console devnet are taken
+over by hand for a test that needs Core alone (Platform and the services switched
+off, the chain started again under another devnet name), its entry in
+`data/devnets.json` says so, and the board then describes what runs instead of
+calling all of it down:
+
+```json
+"coreNetwork": "devnet-pq25",
+"images": { "core": "dashpay/dashd:<tag>@sha256:<digest>" },
+"coreOnly": { "note": "pq25: Platform and the services are off on purpose", "since": "2026-12-06T19:23:00Z" }
+```
+
+`coreNetwork` is the chain Core reports and `images.core` the image the nodes run.
+With `coreOnly` set, Core is judged as everywhere (chain, sync, ChainLocks,
+masternode state, a stopped Core or Tor container), Platform is not looked for,
+containers of Platform and the services that are not running are listed as facts,
+the service names are not checked, and no fault is filed for any of it. The
+console runs **no operation** on such a devnet but its deletion (upgrade, health
+check, services, Platform reset, and confirming or resuming an earlier operation
+are refused): its plan no longer describes what runs there, and using it would
+undo the work. The entry is edited on the host, as the file's owner and written
+whole in one rename; there is no form and no API for it, and removing the key
+makes the devnet an ordinary one again. Connect still shows the facts of the
+deployment the console made, under a line that says so; it does not learn the new
+chain's genesis or masternode records, and revealing the devnet's private keys
+there is refused (the plan and the chain no longer agree).
+
 **Platform wipe/redeploy** (admins, dashmate devnets including console-created dashnet deployments) follows the
 Platform reset rulebook: baseline and private backups on every HPMN and the seed,
 image staging, a fresh ChainLock anchor verified everywhere and a canary on a

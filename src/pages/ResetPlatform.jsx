@@ -17,6 +17,7 @@ export default function ResetPlatform({ name }) {
   if (error) return <div className="mt-6"><Err error={error} /></div>;
   if (!n) return <div className="mt-6 text-dim">Loading…</div>;
   if (n.chainType !== 'devnet' || n.kind === 'external') return <div className="mt-6"><Empty>Platform wipe/redeploy applies to dashmate-managed devnets.</Empty></div>;
+  if (n.coreOnly) return <div className="mt-6"><Empty>{n.displayName} is declared Core only: Platform is off on purpose, and the console does not operate this devnet.</Empty></div>;
   const native = n.kind === 'dashnet';
   const validators = n.hosts.filter((h) => h.role === 'validator' && !h.duplicate);
   const seeds = n.hosts.filter((h) => h.role === 'seed' && !h.duplicate);

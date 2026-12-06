@@ -79,6 +79,10 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
   const platformHost = hosts.find((h) => (live(h)?.tenderdash?.height || 0) === platformTip && live(h)?.tenderdash?.blockTime);
 
   const building = ['creating', 'services'].includes(network.lifecycle?.status);
+  // A devnet declared Core only (shared/settings.js, coreOnlyOf) has Platform and
+  // its services off on purpose: neither is looked for, and a container of theirs
+  // that is not running is a fact, not a fault. Core is judged as everywhere.
+  const coreOnly = !!network.coreOnly;
   const rows = hosts.map((h) => {
     const d = live(h) || {};
     const reasons = [];
@@ -114,7 +118,7 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
           }
         }
       }
-      if (h.role === 'validator') {
+      if (h.role === 'validator' && !coreOnly) {
         const td = d.tenderdash;
         if (!td) flag('platform_rpc', 'down', 'Tenderdash RPC not answering');
         else {
@@ -139,8 +143,10 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
         // Shared images can serve different jobs (migration and indexer). Only
         // a replacement of the same service can supersede a stopped service.
         const replaced = !k.oneShot && (d.containers || []).some((o) => o !== k && o.running && o.repo === k.repo && (k.service ? o.service === k.service : !o.service));
+        // On a Core-only devnet only Core's own containers (Core, its miner, Tor) are expected to run.
+        const idle = coreOnly && !replaced && COMPONENT_OF[k.repo] !== 'core' && sidecarOf(k) !== 'Tor';
         if (completed) flag('container', 'info', `${why}; one-shot completed successfully`, k.name);
-        else if (!k.running) flag('container', replaced || k.state === 'created' ? 'info' : 'down', replaced ? `${why}; superseded by a running ${k.repo} container` : why, k.name);
+        else if (!k.running) flag('container', replaced || idle || k.state === 'created' ? 'info' : 'down', replaced ? `${why}; superseded by a running ${k.repo} container` : idle ? `${why}; not expected to run on a Core-only devnet` : why, k.name);
         else if (k.health === 'unhealthy') flag('container', 'warn', `container ${k.name} unhealthy`, k.name);
       }
       const s = d.system;
@@ -248,7 +254,7 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
       total: rows.filter((r) => ['validator', 'masternode'].includes(r.host.role) && r.host.state === 'running').length,
       pose: rows.filter((r) => r.data.core?.masternode?.posePenalty > 0).length,
     },
-    dapi: { ok: validatorRows.filter((r) => r.data.dapi?.ok).length, total: validatorRows.filter((r) => r.host.state === 'running').length },
+    dapi: { ok: validatorRows.filter((r) => r.data.dapi?.ok).length, total: coreOnly ? 0 : validatorRows.filter((r) => r.host.state === 'running').length },
   };
   if (network.chainType !== 'mainnet') summary.monitoring = monitoringSummary(rows, state?.endpoints || [], now);
   const mainnetRow = rows.find((r) => ['fullnode', 'validator'].includes(r.host.role) && r.data.mainnet);
@@ -311,7 +317,7 @@ export function projectNetwork(network, evaluation, state, operator) {
   });
   return {
     name: network.name, displayName: network.displayName, description: network.description || '', chainType: network.chainType, coreNetwork: network.coreNetwork,
-    public: network.public, deployable: network.deployable, kind: network.kind || 'managed', upgradeScopes: network.upgradeScopes || null, images: network.images || null, dashmate: !!network.dashmate, lifecycle: network.lifecycle || null, observationWindow: network.observationWindow, operationTimeout: network.operationTimeout, level: evaluation.level, generatedAt: evaluation.generatedAt, ageSeconds: evaluation.ageSeconds,
+    public: network.public, deployable: network.deployable, kind: network.kind || 'managed', coreOnly: network.coreOnly || null, upgradeScopes: network.upgradeScopes || null, images: network.images || null, dashmate: !!network.dashmate, lifecycle: network.lifecycle || null, observationWindow: network.observationWindow, operationTimeout: network.operationTimeout, level: evaluation.level, generatedAt: evaluation.generatedAt, ageSeconds: evaluation.ageSeconds,
     pollSeconds: state?.pollSeconds || null, discovery: state?.discovery ? { at: state.discovery.at, error: operator ? state.discovery.error : state.discovery.error ? 'discovery failed' : null } : null,
     summary: evaluation.summary, endpoints: (evaluation.endpoints ?? state?.endpoints ?? []).map((e) => ({ label: e.label, kind: e.kind, url: e.url, status: e.status, ok: e.ok, ms: e.ms, error: e.error, height: e.height, version: e.version, chainId: e.chainId, state: e.state })),
     hosts, journal: operator ? state?.journal || null : undefined,

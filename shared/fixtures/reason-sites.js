@@ -13,7 +13,9 @@ export function reasonSites(now) {
   const late = { ...mainnet, name: 'mainnet-late' };
   const building = devnetEntry('devnet-building', { status: 'creating' });
   building.lifecycle = { status: 'creating' };
-  settings.networks = [testnet, mainnet, late, building];
+  // Run by hand with Platform off: what does not run there is a fact, not a fault.
+  const coreOnly = devnetEntry('devnet-coreonly', { status: 'ready', coreNetwork: 'devnet-coreonly', coreOnly: { note: 'Platform off on purpose' } });
+  settings.networks = [testnet, mainnet, late, building, coreOnly];
 
   let n = 0;
   const host = (name, role, data, extra = {}) => ({ name, role, state: 'running', instanceId: `i-${String(++n).padStart(4, '0')}`, arch: 'arm64',
@@ -86,6 +88,8 @@ export function reasonSites(now) {
     mainnet: state([observer('mainnet-observer', {}), observer('mainnet-observer-2', signals)]),
     'mainnet-late': state([observer('mainnet-observer', fine)], now - 600_000),
     'devnet-building': state([host('seed-1', 'seed', { containers: [] })]),
+    'devnet-coreonly': state([host('validators-001', 'validator', { core: core({ chain: 'devnet-coreonly', masternode: ready }),
+      containers: [dashd('24'), { name: 'gateway', repo: 'dashpay/envoy', state: 'exited', exitCode: 0, running: false }] })]),
   };
   return { settings, states, operations };
 }
