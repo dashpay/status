@@ -59,6 +59,8 @@ export const DEFAULT_SETTINGS = {
         { label: 'Quorums', url: 'https://quorums.testnet.networks.dash.org/health' },
         { label: 'DAPI seed-1', url: 'https://seed-1.testnet.networks.dash.org:1443/', kind: 'dapi' },
         { label: 'DAPI seed-2', url: 'https://seed-2.testnet.networks.dash.org:1443/', kind: 'dapi' },
+        // Not a devnet's explorer on its wallet host: a site of its own, checked from here (agent/collector.js, explorerCheck).
+        { label: 'Explorer', url: 'https://explorer.testnet.networks.dash.org/', kind: 'explorer' },
       ]),
       observationWindow: '4m', operationTimeout: '110m',
     },
@@ -136,7 +138,7 @@ export function validateSettings(input) {
       if (typeof e.label !== 'string' || !e.label.trim() || e.label.length > 40) throw new Error(`${n.name}: endpoint label required`);
       let url; try { url = new URL(e.url); } catch { throw new Error(`${n.name}: endpoint URL invalid`); }
       if (url.protocol !== 'https:' || url.username || url.password) throw new Error(`${n.name}: endpoints must be credential-free https URLs`);
-      if (e.kind !== undefined && !['http', 'dapi', 'quorum', 'faucet'].includes(e.kind)) throw new Error(`${n.name}: endpoint kind must be http, dapi, quorum or faucet`);
+      if (e.kind !== undefined && !['http', 'dapi', 'quorum', 'faucet', 'explorer'].includes(e.kind)) throw new Error(`${n.name}: endpoint kind must be http, dapi, quorum, faucet or explorer`);
     }
     if (n.description !== undefined && (typeof n.description !== 'string' || n.description.length > 500)) throw new Error(`${n.name}: description too long`);
     if (n.kind !== undefined && !['managed', 'dashnet', 'external'].includes(n.kind)) throw new Error(`${n.name}: kind must be managed, dashnet or external`);

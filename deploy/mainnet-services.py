@@ -19,6 +19,9 @@ SEEDS = [f'seed-{n}.mainnet.networks.dash.org' for n in range(1, 4)]
 RUNTIME = Path(os.environ.get('MAINNET_SERVICES_RUNTIME', '/opt/dash-mainnet-services/runtime'))
 NODE_IMAGE = 'node:24-bookworm-slim@sha256:0e0ff40c39bc087845bfb27465a0df4ea419520094bc35842ff83dd8cbe6f9b6'
 CHANNEL = 'C0AMAE6E82F'
+EXPLORER = 'explorer.mainnet.networks.dash.org'
+# Platform blocks the Explorer may be behind; the console's default platformLagBlocks.
+EXPLORER_LAG = 10
 
 def atomic(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +101,25 @@ def insight(reference):
     ok = sync.get('status') == 'finished' and abs(reference['blocks']-latest['height']) <= 6 and same
     return {'ok': ok, 'reason': 'healthy' if ok else 'stale-data', 'height': latest['height']}
 
+def page(url):
+    # The page itself must answer 200: an error status raises, a redirect to another address does not count.
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 Dash-Mainnet-Monitor'})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        if r.status != 200 or r.geturl() != url: raise ValueError('page not served')
+
+def explorer(platform_height):
+    # platform_height: the mainnet Platform height the console shows, or None when it is not known.
+    page(f'https://{EXPLORER}/')
+    v = get(f'https://api.{EXPLORER}/status')
+    if v.get('network') != 'evo1': return {'ok': False, 'reason': 'wrong-chain'}
+    indexed, tip = [((v.get(k) or {}).get('block') or {}).get('height') for k in ('api', 'tenderdash')]
+    if not all(type(h) is int and h > 0 for h in (indexed, tip)): raise ValueError('heights unavailable')
+    # The indexer against its own node first: that needs no reference.
+    if tip-indexed > EXPLORER_LAG: return {'ok': False, 'reason': 'stale-data', 'height': indexed}
+    if platform_height is None: return {'ok': None, 'reason': 'reference-unavailable', 'height': indexed}
+    ok = platform_height-indexed <= EXPLORER_LAG
+    return {'ok': ok, 'reason': 'healthy' if ok else 'stale-data', 'height': indexed}
+
 def seed(host):
     expires = tls(host); count = bootstrap(host)
     return {'ok': expires-time.time() > 36*3600, 'reason': 'healthy' if expires-time.time() > 36*3600 else 'certificate-expiring',
@@ -145,6 +167,10 @@ def collect():
         return {'ok': good, 'reason': 'healthy' if good else 'consensus-signal'}
     jobs['observer'] = lambda: {'ok': age <= 240 and reference is not None, 'reason': 'healthy' if age <= 240 and reference is not None else 'reference-unavailable'}
     for name in ['core','platform','chainlocks']: jobs[name] = lambda name=name: chain(name)
+    # The Explorer is held to the Platform height of that report, when the report is fresh and its node is not catching up.
+    height = m.get('platformHeight')
+    known = age <= 240 and m.get('platformSyncing') is False and type(height) is int and height > 0
+    jobs['explorer'] = lambda: explorer(height if known else None)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         results = list(pool.map(lambda item: sampled(*item), jobs.items()))
     result = {'at': time.time(), 'services': results}

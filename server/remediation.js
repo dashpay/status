@@ -55,7 +55,7 @@ export function describe(issue) {
   const link = (url) => (typeof url === 'string' && GITHUB.test(url) ? url : null);
   switch (issue.code) {
     case 'host_health': return { detail: join(Array.isArray(e.reasons) ? e.reasons.slice(0, 8).map((r) => text(r, 160)) : []) };
-    case 'endpoint_failed': return { detail: join([text(e.kind, 20) || 'http', Number.isSafeInteger(e.status) ? `HTTP ${e.status}` : 'no response']) };
+    case 'endpoint_failed': return { detail: join([text(e.kind, 20) || 'http', Number.isSafeInteger(e.status) ? `HTTP ${e.status}` : text(e.error, 160) || 'no response']) };
     case 'job_failed': return { detail: join([text(e.repo, 100), text(e.workflow, 100), text(e.jobName, 200), text(e.branch, 100), e.attempt > 1 ? `attempt ${e.attempt}` : null, text(e.runner, 100)]),
       link: link(`https://github.com/${e.repo}/actions/runs/${e.runId}`), group: join([text(e.repo, 100), text(e.jobName, 200)]) };
     case 'queue_wait': return { detail: join([text(e.repo, 100), text(e.workflow, 100), text(e.name, 200), text(e.branch, 100), iso(e.createdAt) ? `queued ${iso(e.createdAt).replace('T', ' ').slice(0, 16)}Z` : null]),

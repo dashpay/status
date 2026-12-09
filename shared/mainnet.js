@@ -18,6 +18,7 @@ const MASTERNODE_STATES = ['READY', 'WAITING_FOR_PROTX', 'POSE_BANNED', 'REMOVED
 const SERVICES = {
   quorums: ['Quorums · fresh Core comparison', 'https://quorums.mainnet.networks.dash.org/quorums'],
   insight: ['Insight · indexed block/transaction', 'https://insight.dash.org/insight/'],
+  explorer: ['Platform Explorer · site + indexed tip', 'https://explorer.mainnet.networks.dash.org/'],
   'seed-1': ['Platform seed 1 · TLS + bootstrap', 'https://seed-1.mainnet.networks.dash.org'],
   'seed-2': ['Platform seed 2 · TLS + bootstrap', 'https://seed-2.mainnet.networks.dash.org'],
   'seed-3': ['Platform seed 3 · TLS + bootstrap', 'https://seed-3.mainnet.networks.dash.org'],
@@ -35,7 +36,7 @@ export function serviceEndpoints(input, now) {
   return Object.entries(SERVICES).map(([id, [label, url]]) => {
     const samples = rows.filter((s) => s?.id === id);
     const s = fresh && samples.length === 1 ? samples[0] : null;
-    const reason = enumeration(s?.reason, ['healthy', 'reference-unavailable', 'stale-data', 'certificate-expiring', 'probe-failed', 'consensus-signal']);
+    const reason = enumeration(s?.reason, ['healthy', 'reference-unavailable', 'stale-data', 'wrong-chain', 'certificate-expiring', 'probe-failed', 'consensus-signal']);
     return { label, url, kind: 'mainnet-service', ok: s ? boolean(s.ok) : false,
       status: s?.ok === true ? 'OK' : null, ms: finite(s?.ms), height: integer(s?.height),
       error: s?.ok === true ? null : reason || (!s ? STALE : boolean(s.ok) === null ? 'not observed' : 'probe-failed'),

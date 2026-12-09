@@ -15,6 +15,7 @@ The observer deployed on the host has the forwarding code;
 |---|---|
 | `quorums` | The quorum API's hash set equals the `llmq_100_67` list of the host's own mainnet Core |
 | `insight` | Insight is synced, within 6 blocks of Core, serves a block and a transaction, and agrees with Core on the block hash |
+| `explorer` | The Platform Explorer's site (`explorer.mainnet.networks.dash.org`) answers 200; its API's `/status` answers 200 for the chain `evo1`; what it has indexed is within 10 blocks of its own node's tip and of the Platform height in the console's mainnet report |
 | `seed-1`, `seed-2`, `seed-3` | Trusted TLS with more than 36 hours left, then a `@dashevo/dapi-client` bootstrap through that seed alone |
 | `bootstrap` | A `@dashevo/dapi-client` bootstrap with the client's default seeds |
 | `quorums-tls`, `insight-tls` | Trusted TLS with more than 36 hours left |
@@ -23,6 +24,16 @@ The observer deployed on the host has the forwarding code;
 
 A check that has no reference to compare against reports `reference-unavailable`,
 never a success. A check that throws reports `probe-failed`.
+
+The Explorer check reports `stale-data` when the indexer is behind, `wrong-chain`
+when the API answers for another chain, and `probe-failed` when the site or
+`/status` does not answer 200. Its reference is the Platform height of the
+console's mainnet report, taken only while that report is younger than 4 minutes
+and its node is not catching up. An indexer behind its own node fails without it.
+
+The console lists the rows it expects (`shared/mainnet.js`, `SERVICES`) and
+shows one that has no sample as failed. So a new check goes onto the host
+before the console that lists it is deployed.
 
 ## What it needs on the host
 

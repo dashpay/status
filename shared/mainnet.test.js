@@ -101,8 +101,11 @@ test('service projection allowlists identity, fails stale/missing samples, prese
   const r = fixture();
   r.serviceChecks = { at: now/1000, services: [{ id: 'insight', ok: true, ms: 3, height: 100, password: 'SECRET' },
     { id: 'quorums', ok: false, reason: 'stale-data', url: 'https://SECRET' }, { id: 'observer', ok: null, reason: 'SECRET' },
-    { id: 'seed-2', ok: false }, { id: 'seed-3', ok: false, reason: 'SECRET' }] };
+    { id: 'seed-2', ok: false }, { id: 'seed-3', ok: false, reason: 'SECRET' },
+    { id: 'explorer', ok: false, reason: 'wrong-chain', height: 489996, network: 'SECRET' }] };
   let endpoints = validateMainnetReport(r,now).endpoints;
+  const explorer = endpoints.find(e=>e.label.startsWith('Platform Explorer ·'));
+  assert.deepEqual([explorer.ok, explorer.status, explorer.error, explorer.height, explorer.url], [false, null, 'wrong-chain', 489996, 'https://explorer.mainnet.networks.dash.org/']);
   assert.equal(endpoints.find(e=>e.label.startsWith('Insight ·')).ok,true);
   assert.equal(endpoints.find(e=>e.label.startsWith('Quorums ·')).ok,false);
   assert.equal(endpoints.find(e=>e.label.startsWith('Independent')).ok,null);
@@ -161,7 +164,7 @@ test('a version suffix is a short label, never an address; a Core user-agent com
 
 test('a service sample fresh at ingest expires when read later; a still-fresh one stays OK', () => {
   const mainnet = DEFAULT_SETTINGS.networks.find((n) => n.name === 'mainnet'), r = fixture();
-  const ids = ['quorums', 'insight', 'seed-1', 'seed-2', 'seed-3', 'bootstrap', 'quorums-tls', 'insight-tls', 'observer', 'core', 'platform', 'chainlocks'];
+  const ids = ['quorums', 'insight', 'explorer', 'seed-1', 'seed-2', 'seed-3', 'bootstrap', 'quorums-tls', 'insight-tls', 'observer', 'core', 'platform', 'chainlocks'];
   r.serviceChecks = { at: now / 1000 - 200, services: ids.map((id) => ({ id, ok: true, ms: 3, height: 100 })) };
   r.serviceChecks.services[0] = { id: 'quorums', ok: null };
   const state = validateMainnetReport(r, now);

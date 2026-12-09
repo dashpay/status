@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { deriveIssues, reconcile, publicIssues, apiAuthorized, loadIncidentState, saveIncidentState } from './incidents.js';
 import { cycle } from './incident-service.js';
 import { recognizeActivity, SETTLE_MS } from './change-activity.js';
+import { describe } from './remediation.js';
 import { DEFAULT_SETTINGS } from '../shared/settings.js';
 const now = Date.parse('2026-10-02T12:00:00Z'), at = new Date(now).toISOString();
 const fault = { id: 'a'.repeat(24), domain: 'network', scope: 'testnet', target: 'private-host', code: 'host_health', severity: 'critical', sourceKey: 'test-source', observedAt: at, evidence: { secret: 'must-not-be-public' } };
@@ -185,6 +186,24 @@ test('maintenance holds a case unrevised, retains active incidents, and requires
   assert.ok(muted.issues.filter((i) => i.domain === 'network').every((i) => i.revision === undefined), 'a case held from its first sight has no revision yet');
   const active = reconcile(muted, deriveNetwork(now + 60_000, network(now + 60_000, [host(now + 60_000, failing.hosts[0].probe.data)])), now + 60_000);
   assert.equal(byCode(active, 'host_health')[0].revision, 1);
+});
+
+test('a failed endpoint check that says why keeps its reason for the case; one with a status reads as before', () => {
+  const options = { endpoints: [{ label: 'Explorer', kind: 'explorer', url: 'https://explorer.example.org/' }] };
+  const failed = (endpoint) => byCode(deriveNetwork(now, network(now, [host(now)], [{ label: 'Explorer', kind: 'explorer', ok: false, ...endpoint }]), options), 'endpoint_failed');
+  const [behind] = failed({ status: null, error: 'explorer indexer 30 blocks behind' });
+  assert.deepEqual([behind.target, behind.severity, behind.evidence], ['Explorer', 'warning', { kind: 'explorer', status: null, error: 'explorer indexer 30 blocks behind' }]);
+  assert.equal(describe(behind).detail, 'explorer · explorer indexer 30 blocks behind');
+  assert.deepEqual(failed({ status: 503 })[0].evidence, { kind: 'explorer', status: 503 });
+  assert.equal(describe(failed({ status: 503, error: 'x' })[0]).detail, 'explorer · HTTP 503');
+  assert.equal(describe(failed({ status: null })[0]).detail, 'explorer · no response');
+  assert.equal(failed({ status: null, error: 'x'.repeat(500) })[0].evidence.error.length, 160);
+  // The reason is not part of what the case is: a lag that grows is the same case, unrevised.
+  let s = reconcile(null, deriveNetwork(now, network(now, [host(now)], [{ label: 'Explorer', kind: 'explorer', ok: false, status: null, error: 'explorer indexer 30 blocks behind' }]), options), now);
+  s = reconcile(s, deriveNetwork(now + 30_000, network(now + 30_000, [host(now + 30_000)], [{ label: 'Explorer', kind: 'explorer', ok: false, status: null, error: 'explorer indexer 31 blocks behind' }]), options), now + 30_000);
+  assert.deepEqual(byCode(s, 'endpoint_failed').map((i) => [i.id, i.revision, i.evidence.error]), [[behind.id, 1, 'explorer indexer 31 blocks behind']]);
+  s = reconcile(s, deriveNetwork(now + 60_000, network(now + 60_000, [host(now + 60_000)], [{ label: 'Explorer', kind: 'explorer', ok: true, status: 200 }]), options), now + 60_000);
+  assert.equal(byCode(s, 'endpoint_failed')[0].status, 'resolved');
 });
 
 test('a recognised reboot holds the host, its endpoint and its instance; a fault that outlives the settle window is released', () => {
