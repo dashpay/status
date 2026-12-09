@@ -30,7 +30,7 @@ const pool = createPool({ key, stateDir: PRIVATE, region: settings.aws.region, a
 let discover = createDiscovery({ region: settings.aws.region, tagKey: settings.aws.tagKey });
 let awsKey = JSON.stringify([settings.aws.region, settings.aws.tagKey]);
 // Peer addresses the probe reports stay in the agent's own directory.
-const collector = createCollector({ pool, stateDir: dirs.state, peersDir: join(PRIVATE, 'peers'), log });
+const collector = createCollector({ pool, stateDir: dirs.state, peersDir: join(PRIVATE, 'peers'), thresholds: () => settings.thresholds, log });
 const aws = createAwsInventory({ dataDir: DATA, home: settings.aws.region, tagKey: () => settings.aws.tagKey, log });
 const awsHealth = createAwsHealth({ dataDir: DATA, log });
 const awsEgress = createAwsEgress({ dataDir: DATA, peersDir: join(PRIVATE, 'peers'), tags: () => settings.networks.map((n) => n.tag), tagKey: () => settings.aws.tagKey,

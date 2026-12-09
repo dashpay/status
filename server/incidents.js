@@ -308,7 +308,8 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
       const ei = [...identity, e.kind || 'http', list(n.endpoints).find((v) => v.label === e.label)?.url || e.url || e.label];
       const valid = source(ek, e.at ?? s.generatedAt, true, max);
       check('network', n.name, e.label, 'endpoint_failed', ek, valid && e.ok === true, ei, { suppressed: suppressed || hostChanging });
-      if (valid && e.ok === false) add('network', n.name, e.label, 'endpoint_failed', 'warning', ek, { kind: e.kind, status: e.status }, sources[ek].observedAt, ei);
+      // A check that got no status may say why (a mainnet service's reason, the explorer's sentence): kept for the case's one line.
+      if (valid && e.ok === false) add('network', n.name, e.label, 'endpoint_failed', 'warning', ek, { kind: e.kind, status: e.status, ...(text(e.error) ? { error: e.error.slice(0, 160) } : {}) }, sources[ek].observedAt, ei);
     }
   }
   for (const reg of list(ci?.reporters)) {

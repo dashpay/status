@@ -31,6 +31,11 @@ test('default settings validate; bad edits are rejected with a reason', () => {
   const url = structuredClone(settings);
   url.networks[0].endpoints.push({ label: 'x', url: 'http://user:pw@example.com' });
   assert.throws(() => validateSettings(url), /credential-free https/);
+  // Testnet's Platform Explorer is a checked endpoint of a kind of its own.
+  assert.deepEqual(network.endpoints.filter((e) => e.kind === 'explorer'), [{ label: 'Explorer', url: 'https://explorer.testnet.networks.dash.org/', kind: 'explorer' }]);
+  const kind = structuredClone(settings);
+  kind.networks[0].endpoints.push({ label: 'x', url: 'https://example.com/', kind: 'indexer' });
+  assert.throws(() => validateSettings(kind), /endpoint kind must be http, dapi, quorum, faucet or explorer/);
   assert.equal(operatorFor(settings, { id: 9920871 }, 'testnet'), true);
   assert.equal(operatorFor(settings, { id: 1 }, 'testnet'), false);
 });

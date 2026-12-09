@@ -105,6 +105,47 @@ export async function faucetCheck(url, timeoutMs = 8000) {
   } catch (e) { return { url, ok: false, status: null, ms: Date.now() - start, error: e.name }; }
 }
 
+// What one pass saw of Platform on the network's own nodes: the chain they are
+// on and its tip, as the evaluator takes them (shared/evaluate.js, platformTip).
+export function platformSeen(hosts) {
+  const data = hosts.filter((h) => h.probe?.ok).map((h) => h.probe.data || {});
+  return { chainId: data.map((d) => d.tenderdash?.network).find(Boolean) || null,
+    height: Math.max(0, ...data.map((d) => d.tenderdash?.height || d.dapi?.height || 0)) };
+}
+
+// The Platform chain a network of each kind runs. A devnet names its own.
+const PLATFORM_CHAINS = { testnet: /^dash-testnet-\d+$/, mainnet: /^evo1$/ };
+const blockHeight = (v) => (Number.isSafeInteger(v?.block?.height) && v.block.height > 0 ? v.block.height : null);
+
+// A Platform Explorer run as a site of its own (pshenmic/platform-explorer):
+// the page at `url`, its API on api.<the same host>. Healthy when both answer,
+// the API is on this network's chain, and what it has indexed is within
+// `maxLag` blocks of its own node's tip and of the tip the network's nodes
+// showed (`seen`, platformSeen). As with a mainnet service row, `status` is
+// set only by a check that passed; a failed one says why in `error`, in the
+// words the evaluator has for a devnet's explorer.
+export async function explorerCheck(url, { chainType, seen = {}, maxLag = 10 } = {}, { timeoutMs = 8000, fetchImpl = fetch } = {}) {
+  const start = Date.now();
+  const failed = (error) => ({ url, status: null, ok: false, ms: Date.now() - start, error });
+  try {
+    const site = await fetchImpl(url, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+    await site.body?.cancel();
+    if (site.status !== 200) return failed(`explorer site HTTP ${site.status}`);
+    const api = new URL('/status', url); api.hostname = `api.${api.hostname}`;
+    const r = await fetchImpl(api, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+    if (r.status !== 200) { await r.body?.cancel(); return failed(`explorer API /status HTTP ${r.status}`); }
+    const v = await r.json();
+    const chain = typeof v?.network === 'string' ? v.network.slice(0, 64) : null;
+    if (!chain || PLATFORM_CHAINS[chainType]?.test(chain) === false || (seen.chainId && chain !== seen.chainId)) return failed(`explorer on chain "${chain ?? 'unknown'}"`);
+    const indexed = blockHeight(v.api), tip = blockHeight(v.tenderdash);
+    if (!indexed || !tip) return failed('explorer indexing heights unavailable');
+    const lag = Math.max(seen.height || 0, tip) - indexed;
+    if (lag > maxLag) return { ...failed(`explorer indexer ${lag} blocks behind`), height: indexed, chainId: chain };
+    return { url, status: 200, ok: true, ms: Date.now() - start, height: indexed, chainId: chain,
+      version: typeof v.api?.version === 'string' ? v.api.version.slice(0, 32) : null };
+  } catch (e) { return failed(e.cause?.code || e.name || e.message); }
+}
+
 // The probe names the peers a node sends bulk data to (probe.py, bulkPeers).
 // Their addresses are third parties': they are taken out of the probe result
 // here, before it is kept, written to the state file or evaluated, and go to a
@@ -118,7 +159,7 @@ export function takeBulkPeers(data) {
   return peers;
 }
 
-export function createCollector({ pool, stateDir, peersDir = null, log = console.log }) {
+export function createCollector({ pool, stateDir, peersDir = null, thresholds = () => null, log = console.log }) {
   const previous = new Map();
 
   async function probeHost(network, host) {
@@ -158,7 +199,9 @@ export function createCollector({ pool, stateDir, peersDir = null, log = console
       const last = probe.ok ? null : previous.get(key) || null;
       return { ...host, probe, lastGood: last ? { at: last.at, data: last.data } : null, p2p, dapiPublic };
     });
-    const endpoints = await Promise.all((network.endpoints || []).map(async (e) => ({ label: e.label, kind: e.kind || 'http', ...(await (e.kind === 'dapi' ? dapiCheck(e.url) : e.kind === 'faucet' ? faucetCheck(e.url) : httpCheck(e.url))) })));
+    // The explorer is held to what this pass saw on the network's own nodes.
+    const explorer = (e) => explorerCheck(e.url, { chainType: network.chainType, seen: platformSeen(results), maxLag: thresholds()?.platformLagBlocks });
+    const endpoints = await Promise.all((network.endpoints || []).map(async (e) => ({ label: e.label, kind: e.kind || 'http', ...(await (e.kind === 'dapi' ? dapiCheck(e.url) : e.kind === 'faucet' ? faucetCheck(e.url) : e.kind === 'explorer' ? explorer(e) : httpCheck(e.url))) })));
     observe(results, readJSON(join(stateDir, `${network.name}.json`)));
     const state = { network: network.name, generatedAt: new Date().toISOString(), ...meta, endpoints, hosts: results };
     writeAtomic(join(stateDir, `${network.name}.json`), JSON.stringify(state));

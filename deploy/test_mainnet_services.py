@@ -86,6 +86,60 @@ class Tests(unittest.TestCase):
    self.assertEqual(s.quorum({'quorums':['new']})['reason'],'stale-data')
   with patch.object(s,'get',side_effect=[{'success':True,'data':[{'quorum_hash':'old','height':10}]},{'success':True,'data':[{}]}]):
    self.assertIsNone(s.quorum(None)['ok'])
+ def test_explorer_fails_on_lag_wrong_chain_and_status(self):
+  import urllib.error
+  def answer(indexed,tip,network='evo1'):return {'network':network,'api':{'block':{'height':indexed}},'tenderdash':{'block':{'height':tip}}}
+  def run(status,reference=1000):
+   with patch.object(s,'page',return_value=None),patch.object(s,'get',return_value=status):return s.explorer(reference)
+  self.assertEqual(run(answer(1000,1000)),{'ok':True,'reason':'healthy','height':1000})
+  self.assertIs(run(answer(990,1000))['ok'],True)
+  # The indexer behind its own node fails with or without a reference.
+  for reference in [1000,None]:self.assertEqual(run(answer(989,1000),reference),{'ok':False,'reason':'stale-data','height':989})
+  # Its node behind the Platform height the console shows.
+  self.assertEqual(run(answer(1000,1000),1011),{'ok':False,'reason':'stale-data','height':1000})
+  self.assertEqual(run(answer(1000,1000),None),{'ok':None,'reason':'reference-unavailable','height':1000})
+  self.assertEqual(run(answer(1000,1000,'dash-testnet-51')),{'ok':False,'reason':'wrong-chain'})
+  for bad in [answer(None,1000),answer(1000,'1000'),answer(0,0),answer(True,True),{'network':'evo1'}]:
+   with self.assertRaises(ValueError):run(bad)
+  # /status not answering 200: urllib raises, and the sample is a failure.
+  refused=urllib.error.HTTPError('https://api.example/status',503,'Service Unavailable',{},None)
+  with patch.object(s,'page',return_value=None),patch.object(s,'get',side_effect=refused):
+   sample=s.sampled('explorer',lambda:s.explorer(1000))
+  self.assertEqual([sample['id'],sample['ok'],sample['reason'],sample['errorClass']],['explorer',False,'probe-failed','HTTPError'])
+  # The site: 200 from the address asked, nothing else.
+  class Reply:
+   def __init__(self,status,url):self.status=status;self.url=url
+   def __enter__(self):return self
+   def __exit__(self,*a):return False
+   def geturl(self):return self.url
+  site=f'https://{s.EXPLORER}/'
+  with patch.object(s.urllib.request,'urlopen',return_value=Reply(200,site)) as opened:
+   self.assertIsNone(s.page(site));self.assertEqual(opened.call_args[0][0].full_url,site)
+  for reply in [Reply(204,site),Reply(200,'https://elsewhere.example/')]:
+   with patch.object(s.urllib.request,'urlopen',return_value=reply):
+    with self.assertRaises(ValueError):s.page(site)
+    self.assertEqual(s.sampled('explorer',lambda:s.explorer(1000))['reason'],'probe-failed')
+ def test_collect_holds_the_explorer_to_the_console_platform_height(self):
+  import contextlib,datetime,io,json
+  def collected(summary,age=0):
+   board={'generatedAt':(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=age)).isoformat().replace('+00:00','Z'),'summary':{'mainnet':summary}}
+   def get(url):
+    if url=='https://status.testnet.networks.dash.org/api/networks/mainnet':return board
+    if url==f'https://api.{s.EXPLORER}/status':return {'network':'evo1','api':{'block':{'height':1000}},'tenderdash':{'block':{'height':1000}}}
+    raise OSError('not part of this test')
+   def offline(*a,**k):raise OSError('not part of this test')
+   with tempfile.TemporaryDirectory() as d,patch.object(s,'ROOT',pathlib.Path(d)),patch.object(s,'get',get),patch.object(s,'page',return_value=None),\
+     patch.object(s,'cli',offline),patch.object(s,'tls',offline),patch.object(s,'bootstrap',offline),contextlib.redirect_stdout(io.StringIO()) as out:
+    s.collect()
+    self.assertEqual(s.read(s.ROOT/'samples.json'),json.loads(out.getvalue()))
+   sample=[v for v in json.loads(out.getvalue())['services'] if v['id']=='explorer']
+   self.assertEqual(len(sample),1)
+   return sample[0]['ok'],sample[0]['reason'],sample[0].get('height')
+  self.assertEqual(collected({'platformHeight':1005,'platformSyncing':False}),(True,'healthy',1000))
+  self.assertEqual(collected({'platformHeight':1011,'platformSyncing':False}),(False,'stale-data',1000))
+  # No reference: the report is old, its node is catching up, or it has no height.
+  for summary,age in [({'platformHeight':1011,'platformSyncing':False},300),({'platformHeight':1011,'platformSyncing':True},0),({'platformSyncing':False},0),({},0)]:
+   self.assertEqual(collected(summary,age),(None,'reference-unavailable',1000))
  def test_stale_monitor_does_not_fake_service_recovery(self):
   with tempfile.TemporaryDirectory() as d,patch.object(s,'ROOT',pathlib.Path(d)):
    s.atomic(s.ROOT/'alerts.json',{'insight':{'thread':'old','at':1,'failures':3}})

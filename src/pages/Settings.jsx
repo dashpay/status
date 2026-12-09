@@ -133,7 +133,7 @@ function NetworkEditor({ n, ro, update, remove }) {
             <input className="input w-40" disabled={ro} placeholder="label" value={e.label} onChange={(ev) => update((x) => { x.endpoints[j].label = ev.target.value; })} />
             <input className="input flex-1 mono" disabled={ro} value={e.url} onChange={(ev) => update((x) => { x.endpoints[j].url = ev.target.value.trim(); })} />
             <select className="input w-40" disabled={ro} value={e.kind || 'http'} onChange={(ev) => update((x) => { if (ev.target.value === 'http') delete x.endpoints[j].kind; else x.endpoints[j].kind = ev.target.value; })}>
-              <option value="http">HTTP GET</option><option value="dapi">DAPI getStatus</option>
+              <option value="http">HTTP GET</option><option value="dapi">DAPI getStatus</option><option value="explorer">Platform Explorer</option>
             </select>
             {!ro && <button className="btn btn-danger !py-0.5" onClick={() => update((x) => { x.endpoints.splice(j, 1); })}>×</button>}
           </div>

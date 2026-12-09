@@ -341,6 +341,66 @@ test('a truncated DAPI gRPC-web reply fails fast instead of hanging', async () =
   } finally { server.close(); }
 });
 
+// The Explorer's /status as testnet's answered on 2026-12-09, cut down to what the check reads.
+const explorerStatus = (indexed, tip, network = 'dash-testnet-51') => ({ network, api: { version: '2.6.2', block: { height: indexed } }, tenderdash: { version: '2.0.0', block: { height: tip } } });
+// One answer per host name; a host without one does not resolve.
+const explorerFetch = (answers) => async (url) => {
+  const a = answers[new URL(url).hostname];
+  if (!a) throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } });
+  return new Response(a.body === undefined ? '<html></html>' : JSON.stringify(a.body), { status: a.status ?? 200 });
+};
+const explorerUrl = 'https://explorer.testnet.networks.dash.org/';
+
+test('the explorer check passes only with the site up, the API on the network\'s chain and the indexer at the tip', async () => {
+  const { explorerCheck, platformSeen } = await import('./collector.js');
+  const check = (api, site = {}, ref = {}) => explorerCheck(explorerUrl, { chainType: 'testnet', maxLag: 10, ...ref },
+    { fetchImpl: explorerFetch({ 'explorer.testnet.networks.dash.org': site, 'api.explorer.testnet.networks.dash.org': api }) });
+  const failure = async (...args) => { const r = await check(...args); assert.deepEqual([r.ok, r.status], [false, null]); return r.error; };
+  const seen = { chainId: 'dash-testnet-51', height: 1000 }, level = { body: explorerStatus(1000, 1000) };
+  assert.deepEqual({ ...await check(level, {}, { seen }), ms: 0 }, { url: explorerUrl, status: 200, ok: true, ms: 0, height: 1000, chainId: 'dash-testnet-51', version: '2.6.2' });
+  assert.equal((await check({ body: explorerStatus(990, 1000) }, {}, { seen })).ok, true, 'ten blocks behind is within the threshold');
+  // The indexer behind its own node; and its node behind the tip the network's own nodes showed.
+  assert.equal(await failure({ body: explorerStatus(989, 1000) }), 'explorer indexer 11 blocks behind');
+  assert.equal(await failure(level, {}, { seen: { ...seen, height: 1030 } }), 'explorer indexer 30 blocks behind');
+  assert.equal((await check(level, {}, { seen: { ...seen, height: 1030 }, maxLag: 30 })).ok, true, 'the threshold is the setting');
+  assert.equal((await check(level, {}, { seen: { chainId: null, height: 0 } })).ok, true, 'no node of the network answered: the explorer is held to its own node');
+  // Either address not answering 200.
+  assert.equal(await failure({ status: 503, body: {} }), 'explorer API /status HTTP 503');
+  assert.equal(await failure(level, { status: 502 }), 'explorer site HTTP 502');
+  assert.equal(await failure(level, { status: 301 }), 'explorer site HTTP 301');
+  assert.equal(await failure(undefined), 'ENOTFOUND');
+  // Another chain: not a testnet one, or not the one the network's nodes are on (a Platform reset leaves the old one behind).
+  assert.equal(await failure({ body: explorerStatus(1000, 1000, 'evo1') }), 'explorer on chain "evo1"');
+  assert.equal(await failure(level, {}, { seen: { chainId: 'dash-testnet-52', height: 5 } }), 'explorer on chain "dash-testnet-51"');
+  assert.equal(await failure({ body: { api: {}, tenderdash: {} } }), 'explorer on chain "unknown"');
+  assert.equal((await check({ body: explorerStatus(1000, 1000, 'evo1') }, {}, { chainType: 'mainnet' })).ok, true);
+  for (const body of [explorerStatus(null, 1000), explorerStatus(1000, '1000'), explorerStatus(0, 0), { network: 'dash-testnet-51' }]) assert.equal(await failure({ body }), 'explorer indexing heights unavailable');
+
+  const node = (data, ok = true) => ({ probe: { ok, data } });
+  assert.deepEqual(platformSeen([node({ core: {} }), node({ tenderdash: { network: 'dash-testnet-51', height: 990 } }), node({ dapi: { height: 1000 } }),
+    node({ tenderdash: { network: 'other', height: 5000 } }, false), { probe: undefined }]), seen);
+  assert.deepEqual(platformSeen([]), { chainId: null, height: 0 });
+});
+
+test('a network\'s explorer endpoint is held to the Platform tip its own hosts showed in the same pass', async (t) => {
+  const { createCollector } = await import('./collector.js');
+  const real = globalThis.fetch;
+  t.after(() => { globalThis.fetch = real; });
+  globalThis.fetch = explorerFetch({ 'explorer.testnet.networks.dash.org': {}, 'api.explorer.testnet.networks.dash.org': { body: explorerStatus(1000, 1000) } });
+  let lag = 10;
+  const pool = { exec: async () => JSON.stringify({ tenderdash: { network: 'dash-testnet-51', height: 1030 } }) };
+  const collector = createCollector({ pool, stateDir: mkdtempSync(join(tmpdir(), 'collect-')), thresholds: () => ({ platformLagBlocks: lag }), log: () => {} });
+  // Testnet as the defaults have it, with the explorer alone.
+  const network = { ...testnet, endpoints: testnet.endpoints.filter((e) => e.kind === 'explorer') };
+  assert.deepEqual(network.endpoints, [{ label: 'Explorer', url: explorerUrl, kind: 'explorer' }]);
+  const hosts = [{ name: 'services-1', role: 'service', state: 'running', publicIp: '192.0.2.1', instanceId: 'i-0000000000000001' }];
+  const behind = (await collector.collectNetwork(network, hosts, {})).endpoints;
+  assert.deepEqual(behind.map((e) => [e.label, e.kind, e.ok, e.status, e.error]), [['Explorer', 'explorer', false, null, 'explorer indexer 30 blocks behind']]);
+  lag = 30;
+  const within = (await collector.collectNetwork(network, hosts, {})).endpoints;
+  assert.deepEqual(within.map((e) => [e.label, e.kind, e.ok, e.status, e.height]), [['Explorer', 'explorer', true, 200, 1000]]);
+});
+
 test('cancel during a running operation ends it as cancelled', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ops-'));
   const dirs = { data: root, private: join(root, 'private'), requests: join(root, 'req'), ops: join(root, 'ops'), work: join(root, 'work'), state: join(root, 'state') };
