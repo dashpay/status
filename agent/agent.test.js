@@ -366,6 +366,12 @@ test('the explorer check passes only with the site up, the API on the network\'s
   assert.equal((await check(level, {}, { seen: { chainId: null, height: 0 } })).ok, true, 'no node of the network answered: the explorer is held to its own node');
   // Either address not answering 200.
   assert.equal(await failure({ status: 503, body: {} }), 'explorer API /status HTTP 503');
+  assert.equal(await failure({ status: 503, body: { ...explorerStatus(1000, 1000), api: { block: { height: null } } } }), 'explorer API /status HTTP 503', 'no indexed height: its backend is down');
+  assert.equal(await failure({ status: 500, body: explorerStatus(1000, 1000) }), 'explorer API /status HTTP 500');
+  // The API's own 503: its indexer is more than one block behind its node (testnet, 2026-12-11, a block every 1.5 s). The threshold decides.
+  assert.equal((await check({ status: 503, body: explorerStatus(997, 1000) }, {}, { seen })).ok, true, 'three blocks behind is within the threshold, whatever the API calls it');
+  assert.equal(await failure({ status: 503, body: explorerStatus(989, 1000) }), 'explorer indexer 11 blocks behind');
+  assert.equal(await failure({ status: 503, body: explorerStatus(1000, 1000, 'evo1') }), 'explorer on chain "evo1"');
   assert.equal(await failure(level, { status: 502 }), 'explorer site HTTP 502');
   assert.equal(await failure(level, { status: 301 }), 'explorer site HTTP 301');
   assert.equal(await failure(undefined), 'ENOTFOUND');
