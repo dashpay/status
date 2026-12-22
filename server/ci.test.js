@@ -195,7 +195,7 @@ test('dash-ci-pool hosts: pools count as capacity, single-use runner jobs are ti
   const p = s.pools[0];
   assert.deepEqual([p.status, p.size, p.online, p.busy, p.idle, p.starting], ['ok', 4, 3, 1, 2, 1]);
   assert.deepEqual(p.running, [{ name: 'r730-light-aaaaaa', since: iso(T0 - 60_000), job: null }]);
-  ci.ingest(id, { ...report(), runners: [], pools: [{ ...pool, idle: 1, starting: 0 }] });
+  ci.ingest(id, { ...report(), runners: [], pools: [{ ...pool, idle: 0, starting: 0 }] });
   assert.equal(ci.summary().pools[0].status, 'short');
   // Draining empties the pool on purpose: what is left is the capacity, not its size.
   ci.ingest(id, { ...report(), runners: [], pools: [{ ...pool, idle: 0, starting: 0, draining: true }] });
@@ -234,6 +234,42 @@ test('dash-ci-pool hosts: pools count as capacity, single-use runner jobs are ti
   later += 4 * 60_000;
   const off = stale.summary();
   assert.deepEqual([off.pools[0].status, off.pools[0].online, off.pools[0].running.length, off.totals.online], ['offline', 0, 0, 0]);
+});
+
+test('a pool is below size when it lacks over half its runners, or any for five minutes of reports', () => {
+  let now = T0;
+  const ci = createCi({ dataDir: mkdtempSync(join(tmpdir(), 'ci-')), clock: () => now });
+  const { id } = ci.addReporter('r730');
+  const light = (idle, extra = {}) => ({ name: 'light', controller: 'r730', backend: 'docker', labels: ['dash-x64-light'], size: 8, idle, busy: 0, starting: 0, draining: false, at: iso(now), instances: [], ...extra });
+  const send = (...pools) => { ci.ingest(id, { ...report(), at: iso(now), runners: [], pools }); return ci.summary().pools.map((p) => p.status); };
+  const minutes = (n, ...pools) => { let last; for (let i = 0; i < n; i++) { now += 60_000; last = send(...pools); } return last; };
+
+  assert.deepEqual(send(light(7)), ['ok'], 'one runner missing in one report');
+  assert.equal(ci.summary().pools[0].online, 7, 'the count still shows it');
+  assert.deepEqual(send(light(4)), ['ok'], 'half');
+  assert.deepEqual(send(light(3)), ['short'], 'less than half');
+  assert.deepEqual(send(light(3, { starting: 1 })), ['ok'], 'a starting runner counts');
+  assert.deepEqual(send(light(0)), ['offline']);
+
+  assert.deepEqual(send(light(8)), ['ok']);
+  assert.deepEqual(minutes(5, light(7)), ['ok'], 'four minutes');
+  assert.deepEqual(minutes(1, light(6)), ['short'], 'five minutes, however many are missing');
+  assert.equal(ci.publicSummary().pools[0].status, 'short');
+  assert.deepEqual(minutes(1, light(8)), ['ok'], 'full again');
+  assert.deepEqual(minutes(5, light(7)), ['ok'], 'counted from the new shortfall');
+
+  // Reports stop: time without one proves nothing, before or after it is stale.
+  now += 2 * 60_000;
+  assert.equal(ci.summary().pools[0].status, 'ok');
+  now += 10 * 60_000;
+  assert.equal(ci.summary().pools[0].status, 'offline');
+  assert.deepEqual(send(light(7)), ['ok']);
+
+  // Two controllers' pools of one name are timed apart; draining is no shortfall.
+  assert.deepEqual(minutes(6, light(7), light(8, { controller: 'other' })), ['short', 'ok']);
+  assert.deepEqual(minutes(1, light(7), light(7, { controller: 'other' })), ['short', 'ok']);
+  assert.deepEqual(minutes(1, light(7, { draining: true })), ['draining']);
+  assert.deepEqual(minutes(1, light(7)), ['ok']);
 });
 
 test('pools without a job ledger: busy time is sampled from the busy runners each report lists', () => {

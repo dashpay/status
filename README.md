@@ -172,6 +172,10 @@ token. Each report carries:
 - every finished job, parsed from the listener log (`Runner_*.log`), with
   repository, workflow, run and branch taken from the job's worker log.
 
+A dash-ci-pool pool replaces each runner after one job, so it is often a few short
+of its size for a minute. It is marked **below size** only when it has less than half
+its runners (starting ones count), or when every report for five minutes had it short.
+
 Undelivered jobs are kept and retried. A new host needs an admin to issue a token
 on the CI page, then:
 
