@@ -6,7 +6,8 @@
 //
 //   data/ci/reporters.json      reporter id -> { label, hash (sha256 of token) }
 //   data/ci/hosts/<id>.json     latest report of that host (+ hours it reported,
-//                               busy spans of its pool runners)
+//                               busy spans of its pool runners, since when a
+//                               pool has been below its size)
 //   data/ci/jobs/<id>.json      its finished jobs, 30 days
 //   data/ci/github.json         per-run GitHub job timing, current queue
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -17,6 +18,10 @@ import { readJSON, writeAtomic } from '../shared/settings.js';
 const DAY = 86_400_000;
 const KEEP_DAYS = 30;
 const STALE_MS = 3 * 60_000;
+// Single-use runners are replaced after every job, so a pool is often a few short
+// for a report or two. That is a warning once it lasts this long, or at once when
+// the pool has less than half its size.
+const POOL_SHORT_MS = 5 * 60_000;
 // Busy spans are kept for the 48-hour strip; one per single-use runner.
 const SPAN_KEEP_MS = 49 * 3_600_000;
 const SPAN_MAX = 2000;
@@ -42,6 +47,10 @@ export const overlap = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.m
 // (cache checks, labelers, PR policy): thousands a day that would drown the real
 // jobs, so job counts and the daily chart keep them apart.
 const isLight = (j) => j.pool === 'light';
+
+const poolKey = (p) => `${p.controller || ''}|${p.name}`;
+const poolRunners = (p) => (p.idle || 0) + (p.busy || 0) + (p.starting || 0);
+const belowSize = (p) => !p.error && !p.draining && poolRunners(p) < (p.size || 0);
 
 function cleanJob(j, hostId) {
   const start = ts(j?.start);
@@ -150,7 +159,10 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     // A job that hit its time limit is recorded without an end: its span keeps the busy time.
     for (const j of incoming) if (j.runnerName && j.end) delete spans[j.runnerName];
     const keptSpans = Object.fromEntries(Object.entries(spans).filter(([, v]) => v.end > now - SPAN_KEEP_MS).sort((a, b) => b[1].end - a[1].end).slice(0, SPAN_MAX));
-    writeAtomic(hostPath, JSON.stringify({ id, receivedAt: new Date(now).toISOString(), ...rest, seen, spans: keptSpans }));
+    // After a gap in the reports nobody knows whether the pool stayed short: count again.
+    const priorShort = now - Date.parse(prior.receivedAt) <= STALE_MS ? prior.shortSince || {} : {};
+    const shortSince = Object.fromEntries(report.pools.filter(belowSize).map((p) => [poolKey(p), priorShort[poolKey(p)] ?? now]));
+    writeAtomic(hostPath, JSON.stringify({ id, receivedAt: new Date(now).toISOString(), ...rest, seen, spans: keptSpans, shortSince }));
     if (incoming.length) {
       const path = join(dirs.jobs, `${id}.json`);
       const merged = new Map(readJSON(path, []).map((j) => [jobKey(j), j]));
@@ -375,8 +387,10 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
         const day = dayStats(mine, busyIn);
         const size = p.size || 0, count = (k) => (stale ? 0 : p[k] || 0);
         const idle = count('idle'), busy = count('busy'), starting = count('starting'), online = idle + busy;
-        // A new runner starts as each one finishes its job: only a shortfall beyond those is a problem.
-        const status = stale ? 'offline' : p.error ? 'error' : p.draining ? 'draining' : size && !online && !starting ? 'offline' : online + starting < size ? 'short' : 'ok';
+        // A new runner starts as each one finishes its job: only a shortfall beyond those counts,
+        // and only a large or a lasting one is a problem.
+        const short = belowSize(p) && (poolRunners(p) < size / 2 || live - (h.shortSince?.[poolKey(p)] ?? live) >= POOL_SHORT_MS);
+        const status = stale ? 'offline' : p.error ? 'error' : p.draining ? 'draining' : size && !online && !starting ? 'offline' : short ? 'short' : 'ok';
         pools.push({
           host: h.id, hostLabel, receivedAt: h.receivedAt, stale, status, name: p.name, controller: p.controller, backend: p.backend, labels: p.labels,
           // A drained pool is emptied on purpose; one that shrank still counts the runners it has.
