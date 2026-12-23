@@ -32,7 +32,7 @@ export default function QueueCapacity({ as, now }) {
   useEffect(() => { const t = setInterval(reload, 60_000); return () => clearInterval(t); }, [reload]);
   const windows = data?.windows || ['24h', '7d', '14d'];
   const right = (
-    <div className="flex items-center gap-3">
+    <div className="flex flex-wrap items-center gap-3">
       <StripLegend low="never" high="always at capacity" hatched="not recorded" />
       <div className="flex gap-1">{windows.map((w) => <button key={w} className={`btn !py-0 !text-[11px] ${w === win ? '!border-accent' : ''}`} onClick={() => setWin(w)}>{w}</button>)}</div>
     </div>

@@ -4,7 +4,8 @@
 import { useCallback, useState } from 'react';
 
 export const SEQ = ['#184f95', '#256abf', '#3987e5', '#6da7ec', '#9ec5f4'];
-export const SERIES = ['#3987e5', '#d95926', '#199e70'];
+export const SERIES = ['#3987e5', '#d95926', '#199e70', '#c98500', '#d55181', '#9085e9'];
+export const REST = '#5d6877'; // everything not named in the legend
 
 // bind(render) -> pointer/focus handlers for a mark; tip -> what TipLayer shows.
 export function useTip() {

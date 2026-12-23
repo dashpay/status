@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { readJSON, writeAtomic } from '../shared/settings.js';
 import { median, pctile, str } from './ci.js';
 import { WINDOWS, capacityStats } from './ci-capacity.js';
+import { createGithubApi } from './ci-github.js';
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -55,11 +56,13 @@ function cleanJob(j, repo) {
     labels: Array.isArray(j.labels) ? j.labels.slice(0, 12).map((l) => str(l, 60)).filter(Boolean) : [],
     createdAt: time(j.created_at), startedAt: RANK[status] < 1 ? null : time(j.started_at), completedAt: time(j.completed_at),
     runner: str(j.runner_name, 100), runnerGroup: str(j.runner_group_name, 100), branch: str(j.head_branch), url: str(j.html_url, 300),
+    steps: status === 'completed' && Array.isArray(j.steps) ? j.steps.slice(0, 200).map((s) => ({ name: str(s?.name), conclusion: str(s?.conclusion, 20), startedAt: time(s?.started_at), completedAt: time(s?.completed_at) })) : undefined,
   };
 }
 
 // pools() -> (labels) -> the runners our pools have now for a label set ({ runners, online, pools }), or null.
-export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github = null, token = null, fetcher = fetch, clock = Date.now, pools = () => () => null, log = () => {} }) {
+// onJob(job) hears of every finished job once, onRun(run, repository) of every workflow_run delivery (ci-store.js).
+export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github = null, token = null, fetcher = fetch, clock = Date.now, pools = () => () => null, onJob = () => {}, onRun = () => {}, log = () => {} }) {
   const path = join(dataDir, 'ci', 'org-queue.json');
   const historyPath = join(dataDir, 'ci', 'org-queue-history.jsonl');
   // served: label set -> last start by any job (`all`) and by a public-repository job (`pub`).
@@ -107,12 +110,14 @@ export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github
   }
   st.historySince ||= iso();
   const inHistory = new Set(history.map((h) => h.i));
-  function record(d, ran) {
+  function record(d, ran, steps) {
     if (d.conclusion === 'skipped' || inHistory.has(d.id)) return;
     const h = shared(toLine(d, ran));
     if (!Number.isFinite(h.e)) return;
     history.push(h);
     inHistory.add(h.i);
+    onJob({ id: d.id, runId: d.runId, attempt: d.attempt, repo: d.repo, private: d.private, workflow: d.workflow, name: d.name, labels: d.labels, branch: d.branch, runner: d.runner, runnerGroup: d.runnerGroup,
+      queuedAt: d.queuedAt, startedAt: d.startedAt, completedAt: d.completedAt, conclusion: d.conclusion, ran, steps });
     try { appendFileSync(historyPath, `${JSON.stringify(h)}\n`); } catch (e) { log('ci queue history append:', e.message); }
   }
   // Old lines are dropped once an hour's worth has expired, by rewriting the file.
@@ -138,7 +143,14 @@ export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github
   // queue wait is that long, so a hold was in it). After a hold with no `queued` seen it is unknown
   // (null) and stays out of the wait statistics.
   function apply(job, seenAt) {
+    // Re-running the failed jobs of a run copies those that passed into the new attempt: a new id and
+    // creation time, and the start and end they had. Nothing ran again.
     const key = String(job.id);
+    if (job.status === 'completed' && Date.parse(job.createdAt) - Date.parse(job.completedAt) > 1000) {
+      const listed = Object.hasOwn(st.jobs, key);
+      delete st.jobs[key];
+      return listed;
+    }
     const prior = st.jobs[key];
     if (prior && RANK[prior.status] > RANK[job.status]) return false;
     if (inHistory.has(job.id) || st.done.some((d) => d.id === job.id)) return false;
@@ -156,7 +168,8 @@ export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github
         queuedAt, startedAt: job.startedAt || prior?.startedAt || null, completedAt: job.completedAt || seenAt, conclusion: job.conclusion };
       st.done.push(d);
       // GitHub names the runner of every job that ran; one cancelled while queued has none.
-      record({ ...d, workflow: job.workflow || prior?.workflow, name: job.name !== '—' ? job.name : prior?.name }, !!(job.runner || prior?.runner) || prior?.status === 'in_progress');
+      record({ ...d, workflow: job.workflow || prior?.workflow, name: job.name !== '—' ? job.name : prior?.name, runId: job.runId || prior?.runId, attempt: job.attempt, branch: job.branch || prior?.branch,
+        runner: job.runner || prior?.runner, runnerGroup: job.runnerGroup || prior?.runnerGroup }, !!(job.runner || prior?.runner) || prior?.status === 'in_progress', job.steps);
     } else {
       st.jobs[key] = { ...prior, ...job, createdAt: job.createdAt || prior?.createdAt || seenAt, queuedAt, wasHeld, seenAt };
     }
@@ -172,8 +185,10 @@ export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github
 
   // Who should hear that the queue changed: 'all', 'members' (a private job only) or false.
   function webhook(event, body) {
-    if (event !== 'workflow_job') return false;
+    if (event !== 'workflow_job' && event !== 'workflow_run') return false;
     if (body?.organization?.login && body.organization.login.toLowerCase() !== org.toLowerCase()) return false;
+    // Changes nothing in the queue: a run tells the history which workflow file and trigger its jobs have.
+    if (event === 'workflow_run') { if (id(body?.workflow_run?.id) && REPO.test(body.repository?.full_name || '')) onRun(body.workflow_run, { full_name: body.repository.full_name, private: body.repository.private !== false }); return false; }
     const job = cleanJob(body?.workflow_job, body?.repository);
     if (!job) throw new Error('not a workflow_job event');
     st.lastEventAt = iso();
@@ -186,17 +201,9 @@ export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github
   }
 
   // ---- sweep ---------------------------------------------------------------
+  const client = createGithubApi({ token, github, fetcher, clock, rate: st.rate });
   async function api(p) {
-    if (st.rate && st.rate.remaining < RATE_FLOOR && st.rate.reset * 1000 > clock()) throw new Error('GitHub rate limit low; waiting for reset');
-    const auth = token ? `Bearer ${token}` : github ? `Basic ${Buffer.from(`${github.id}:${github.secret}`).toString('base64')}` : null;
-    const r = await fetcher(`https://api.github.com${p}`, {
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'dash-status', 'X-GitHub-Api-Version': '2022-11-28', ...(auth ? { Authorization: auth } : {}) },
-      signal: AbortSignal.timeout(15_000),
-    });
-    const remaining = Number(r.headers.get('x-ratelimit-remaining')), reset = Number(r.headers.get('x-ratelimit-reset'));
-    if (Number.isFinite(remaining) && Number.isFinite(reset)) st.rate = { remaining, reset };
-    if (!r.ok) throw new Error(`GitHub ${r.status} for ${p.split('?')[0]}`);
-    return r.json();
+    try { return await client.get(p, { floor: RATE_FLOOR }); } finally { st.rate = client.rate(); }
   }
   // Up to PAGES pages of a list; `complete` is false when there may be more.
   async function pages(p, key) {
@@ -395,5 +402,12 @@ export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github
   const runningJobs = () => new Map(Object.values(st.jobs).filter((j) => j.status === 'in_progress' && j.runner)
     .map((j) => [j.runner, { repo: j.repo, private: j.private, runId: j.runId, workflow: j.workflow, name: j.name, start: j.startedAt, url: j.url }]));
 
-  return { verify, webhook, tick, summary, capacity, runningJobs, flush, configured: () => !!secret };
+  // Jobs that run, or wait for a runner, now (as summary() counts them): for the CI history's view of the present.
+  function activeJobs() {
+    const stuckRuns = new Set(st.stuck.map((r) => r.runId));
+    return Object.values(st.jobs).filter((j) => !HELD.has(j.status) && !stuckRuns.has(j.runId))
+      .map((j) => ({ id: j.id, runId: j.runId, repo: j.repo, private: j.private, workflow: j.workflow, name: j.name, labels: j.labels, branch: j.branch, runner: j.runner, runnerGroup: j.runnerGroup, queuedAt: j.queuedAt || j.createdAt, startedAt: j.status === 'in_progress' ? j.startedAt : null }));
+  }
+
+  return { verify, webhook, tick, summary, capacity, runningJobs, activeJobs, flush, configured: () => !!secret };
 }
