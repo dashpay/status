@@ -24,6 +24,7 @@ export function createCiAnalytics({ dataDir, org = 'dashpay', token = null, gith
     w.unref();
     w.on('message', (m) => {
       if (m.log) return log(...m.log);
+      if (m.hidden) { for (const [k, e] of kept) if (!e.full) kept.delete(k); return; }
       const p = waiting.get(m.id);
       if (!p) return;
       waiting.delete(m.id);
@@ -65,7 +66,7 @@ export function createCiAnalytics({ dataDir, org = 'dashpay', token = null, gith
     const key = JSON.stringify([name, args]), hit = kept.get(key);
     if (hit && clock() - hit.at < hit.ttl) return hit.value;
     const value = ask(name, active ? { ...args, active } : args);
-    const entry = { at: clock(), ttl: TTL[args.window], value };
+    const entry = { full: !!args.full, at: clock(), ttl: TTL[args.window], value };
     kept.delete(key); kept.set(key, entry);
     for (const k of kept.keys()) { if (kept.size <= MAX_KEPT) break; kept.delete(k); }
     value.catch(() => { if (kept.get(key) === entry) kept.delete(key); });

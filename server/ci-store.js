@@ -84,7 +84,7 @@ const resultOf = (c) => (c === 'success' || c === 'neutral' ? 'success' : c === 
 const ranFor = (r) => (r.ran && r.s != null ? Math.max(0, r.e - r.s) : null);
 const waitedFor = (r) => (r.ran && r.s != null && r.q != null ? Math.max(0, r.s - r.q) : null);
 
-export function createCiStore({ path, historyPath = null, clock = Date.now, log = () => {} }) {
+export function createCiStore({ path, historyPath = null, clock = Date.now, log = () => {}, onHidden = () => {} }) {
   const db = new DatabaseSync(path);
   db.exec(SCHEMA);
   const now = () => Math.floor(clock() / 1000);
@@ -118,7 +118,7 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
 
   // ---- writing ---------------------------------------------------------------
   // A repository known as public turns out to be private: before the next listing says so.
-  const hide = (repo) => sql('INSERT INTO repo (name, priv) VALUES (?, 1) ON CONFLICT (name) DO UPDATE SET priv = 1 WHERE priv = 0').run(repo);
+  const hide = (repo) => { if (sql('INSERT INTO repo (name, priv) VALUES (?, 1) ON CONFLICT (name) DO UPDATE SET priv = 1 WHERE priv = 0').run(repo).changes) onHidden(); };
 
   // d: a finished job as ci-queue.js or the REST API has it. A job already
   // known only gains what was missing, and keeps the queue time it has: the
@@ -165,8 +165,9 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
   function addRun(r, repo) {
     const created = secOf(r?.created_at);
     if (!Number.isSafeInteger(r?.id) || !repo?.full_name || created == null) return;
-    if (repo.private !== false) hide(repo.full_name);
-    const vals = [idOf(repo.full_name), repo.private !== false ? 1 : 0, idOf(text(r.path?.split('@')[0], 300)), idOf(groupName(text(r.name))), idOf(text(r.event, 40)), idOf(text(r.triggering_actor?.login || r.actor?.login, 60)),
+    const priv = (r.repository?.private ?? repo.private) !== false;
+    if (priv) hide(repo.full_name);
+    const vals = [idOf(repo.full_name), priv ? 1 : 0, idOf(text(r.path?.split('@')[0], 300)), idOf(groupName(text(r.name))), idOf(text(r.event, 40)), idOf(text(r.triggering_actor?.login || r.actor?.login, 60)),
       idOf(text(r.head_branch)), r.run_number ?? null, r.run_attempt || 1, text(r.status, 20), idOf(text(r.conclusion, 20)), created, secOf(r.run_started_at), secOf(r.updated_at), now()];
     // A late delivery of an earlier state never undoes a finished attempt.
     sql(`INSERT INTO run (id, repo, priv, path, wf, event, actor, branch, num, attempt, status, c, created, started, updated, checked) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -180,12 +181,18 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
   // list: every repository the credentials see. One that is no longer in it was
   // deleted or made private: without a token that is all GitHub says about it.
   function setRepos(list) {
+    const before = new Map(sql('SELECT name, priv FROM repo').all().map((r) => [r.name, r.priv])), open = new Set(list.filter((r) => !r.private).map((r) => r.full_name));
     transaction(() => {
-      if (list.length) { sql('UPDATE repo SET priv = 1, archived = 1').run(); setMeta('listed', true); }
+      sql('UPDATE repo SET priv = 1, archived = 1').run();
+      setMeta('listed', true);
+      // A public repository under a name that was private may be another one: nothing read about the old one is kept for it.
+      for (const name of open) if (before.get(name) === 1) for (const q of ['DELETE FROM workflow WHERE repo = ?', 'DELETE FROM cache_day WHERE repo = ?']) sql(q).run(name);
       for (const r of list) sql(`INSERT INTO repo (name, priv, branch, pushed, archived) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT (name) DO UPDATE SET priv = excluded.priv, branch = excluded.branch, pushed = excluded.pushed, archived = excluded.archived`)
         .run(r.full_name, r.private ? 1 : 0, text(r.default_branch), secOf(r.pushed_at), r.archived ? 1 : 0);
     });
+    files = null; names.clear();
+    if ([...before].some(([name, priv]) => !priv && !open.has(name))) onHidden();
   }
   function setWorkflows(repo, list) {
     transaction(() => {
@@ -203,7 +210,18 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
       sql('DELETE FROM run WHERE created < ?').run(cut);
       sql('DELETE FROM step_day WHERE day < ?').run(day - STEP_DAYS);
       sql('DELETE FROM cache_day WHERE day < ?').run(day - KEEP_DAYS);
+      // The names of branches, people and runners go with the last row that has them.
+      const used = [...['repo', 'wf', 'name', 'labels', 'grp', 'runner', 'branch', 'c', 'step'].map((c) => `SELECT ${c} FROM job`), ...['repo', 'path', 'wf', 'event', 'actor', 'branch', 'c'].map((c) => `SELECT ${c} FROM run`),
+        ...['repo', 'wf', 'name', 'step'].map((c) => `SELECT ${c} FROM step_day`), 'SELECT str.id FROM str JOIN repo ON repo.name = str.v'];
+      sql(`DELETE FROM str WHERE id NOT IN (SELECT * FROM (${used.join(' UNION ')}) AS u WHERE 1 AND u.repo IS NOT NULL)`).run();
     });
+    for (const m of [ids, strings, labelSets, providers, names]) m.clear();
+  }
+  // Once a day, whether or not anything is read from GitHub.
+  function tidy() {
+    if (clock() - (meta('pruned') || 0) < DAY * 1000) return;
+    prune();
+    setMeta('pruned', clock());
   }
 
   // The queue keeps 14 days of finished jobs of its own (ci-queue.js). Whatever
@@ -385,7 +403,7 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
       totals: shape(total, prevKnown),
       timeline: line.map((b, i) => ({ at: isoOf(first + i * bucket), recorded: first + (i + 1) * bucket > recorded, success: b.success, failure: b.failure, cancelled: b.cancelled, runnerSec: total.series[i],
         running: b.runSec / span(i), waiting: b.waitSec / span(i), p90WaitSec: pctile(b.waits, 0.9) })),
-      groups: rows.length, rows: rows.slice(0, Math.min(500, Math.max(1, limit))),
+      groups: rows.length, rows: rows.slice(0, limit),
     };
   }
 
@@ -504,7 +522,7 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
 
   // ---- every workflow file ----------------------------------------------------------
   function workflows({ full = false, window = '7d', active = [] } = {}) {
-    const u = usage({ full, window, by: 'file', active, limit: 500 });
+    const u = usage({ full, window, by: 'file', active, limit: Infinity });
     const visible = runsVisible(full), rows = new Map(), key = (repo, file) => `${repo}\u0000${file}`;
     const repos = new Map(sql('SELECT name, priv, archived FROM repo').all().map((r) => [r.name, r]));
     for (const w of sql('SELECT repo, name, path, state FROM workflow').all()) {
@@ -545,8 +563,8 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
 
   // What stands out: the facts for the list of things that need a look (ci-attention.js).
   function signals({ full = false } = {}) {
-    const files = usage({ full, window: '7d', by: 'file', limit: 500 }), today = new Map(usage({ full, window: '24h', by: 'file', limit: 500 }).rows.map((r) => [`${r.repo}|${r.file}`, r]));
-    const slower = usage({ full, window: '7d', by: 'job', limit: 500 }).rows
+    const files = usage({ full, window: '7d', by: 'file', limit: Infinity }), today = new Map(usage({ full, window: '24h', by: 'file', limit: Infinity }).rows.map((r) => [`${r.repo}|${r.file}`, r]));
+    const slower = usage({ full, window: '7d', by: 'job', limit: Infinity }).rows
       .filter((r) => r.prev && r.timed >= 15 && r.prev.timed >= 15 && r.medianRunSec - r.prev.medianRunSec >= 2 * MIN && r.medianRunSec >= 1.3 * r.prev.medianRunSec)
       .map((r) => ({ repo: r.repo, file: r.file, workflow: r.workflow, job: r.job, fromSec: r.prev.medianRunSec, toSec: r.medianRunSec, jobs: r.timed }));
     const failingMore = files.rows.flatMap((w) => {
@@ -569,7 +587,7 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
   }
 
   return {
-    addJobs, addRuns, addRun, setRepos, setWorkflows, setCache, prune, meta, setMeta, sql, str, idOf,
+    addJobs, addRuns, addRun, setRepos, setWorkflows, setCache, prune, tidy, meta, setMeta, sql, str, idOf,
     usage, jobs, steps, failures, workflows, caches: ({ full = false } = {}) => ({ public: !full, at: isoOf(now()), limit: CACHE_LIMIT, repos: caches(full) }), signals, health,
     close: () => { prepared.clear(); db.close(); },
   };

@@ -17,7 +17,7 @@ const FILTERS = Object.keys(DIMENSION);
 
 export const shortRepo = (r) => (r || '').replace(/^dashpay\//, '');
 export const fileName = (f) => (!f ? '—' : f.startsWith('workflow:') ? f.slice(9) : f.replace(/^\.github\/workflows\//, ''));
-export const labelList = (k) => { try { return JSON.parse(k); } catch { return [k]; } };
+export const labelList = (k) => { try { const l = JSON.parse(k); return Array.isArray(l) && l.every((x) => typeof x === 'string') ? l : [k]; } catch { return [k]; } };
 export const nameOf = (dim, v) => (dim === 'repo' ? shortRepo(v) : dim === 'file' ? fileName(v) : dim === 'labels' ? labelList(v).join(', ') || 'no labels' : v);
 export const hours = (sec) => { const h = (sec || 0) / 3600; return h >= 100 ? Math.round(h).toLocaleString('en-US') : h === 0 ? '0' : h >= 0.1 ? h.toFixed(1) : '<0.1'; };
 export const share = (v) => (v == null ? '—' : v > 0 && v < 0.01 ? '<1%' : `${Math.round(v * 100)}%`);
@@ -47,9 +47,12 @@ export function useParams() {
 // answered the last answer stays (`stale`), so nothing on the page jumps.
 export function useReport(name, params = {}) {
   const session = useSession();
-  const { data, error, reload } = useResource(session.loaded ? `/api/ci/${name}${query({ ...params, as: session.user?.id || 'public' })}` : null);
-  const [last, setLast] = useState(null);
-  if (data && data !== last) setLast(data);
+  const as = session.user?.id || 'public';
+  const { data, error, reload } = useResource(session.loaded ? `/api/ci/${name}${query({ ...params, as })}` : null);
+  // Only for the account it was given to: what a member saw is gone once they sign out.
+  const [kept, setKept] = useState(null);
+  if (data && data !== kept?.data) setKept({ as, data });
+  const last = kept?.as === as ? kept.data : null;
   useEffect(() => { const t = setInterval(reload, 60_000); return () => clearInterval(t); }, [reload]);
   // An answer to an earlier question never stands in for one that failed.
   return { data: data || (error ? null : last), stale: !data && !error && !!last, error: data ? null : error };

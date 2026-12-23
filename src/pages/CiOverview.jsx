@@ -66,7 +66,7 @@ function Attention({ report }) {
             </article>
           ))}
         </div>
-      ) : <div className="panel px-3 py-2 text-[12px] flex items-center gap-2"><Dot level="ok" />Nothing stands out: no long waits, no failing default branches, every runner host reports.</div>)}</Report>
+      ) : <div className="panel px-3 py-2 text-[12px] flex items-center gap-2"><Dot level="ok" />Nothing stands out: no long waits, no known failures on default branches, every runner host reports.</div>)}</Report>
     </Section>
   );
 }

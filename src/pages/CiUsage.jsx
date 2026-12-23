@@ -14,7 +14,7 @@ export default function CiUsage() {
   const now = useNow(30_000);
   const [bind, tip] = useTip();
   const [mode, setMode] = useState('recent');
-  const by = DIMENSION[all.by] ? all.by : 'repo', metric = METRICS.some(([m]) => m === all.chart) ? all.chart : 'time', sort = all.sort || 'runnerSec';
+  const by = Object.hasOwn(DIMENSION, all.by) ? all.by : 'repo', metric = METRICS.some(([m]) => m === all.chart) ? all.chart : 'time', sort = all.sort || 'runnerSec';
   const usage = useReport('usage', { ...filters, window, by, sort });
   const jobs = useReport('jobs', { ...filters, window, mode });
   const d = usage.data, t = d?.totals;

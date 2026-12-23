@@ -10,7 +10,11 @@ import { createRunSync } from './ci-runs.js';
 const QUERIES = new Set(['usage', 'jobs', 'steps', 'failures', 'workflows', 'caches', 'signals', 'health']);
 const log = (...a) => parentPort.postMessage({ log: a.map(String) });
 const { path, historyPath, org, token, github } = workerData;
-const store = createCiStore({ path, historyPath, log });
+// What visitors were told before is thrown away when a repository turns private.
+const store = createCiStore({ path, historyPath, log, onHidden: () => parentPort.postMessage({ hidden: true }) });
+const tidy = () => { try { store.tidy(); } catch (e) { log('ci store tidy:', e.message); } };
+setTimeout(tidy, 60_000).unref();
+setInterval(tidy, 3_600_000).unref();
 let timer = null;
 if (token || github) {
   const sync = createRunSync({ store, org, scope: token ? 'all' : 'public', api: createGithubApi({ token, github }), log });

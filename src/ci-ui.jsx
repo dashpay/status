@@ -158,7 +158,7 @@ export function Breakdown({ data, params = {}, brief = false, limit = Infinity, 
   const rows = found.slice(0, limit);
   return (
     <div className="panel">
-      {!brief && data.rows.length > 12 && (
+      {!brief && (data.rows.length > 12 || find) && (
         <div className="px-2 py-2 border-b border-line flex items-center gap-3 text-[11.5px] text-dim">
           <input className="input w-64 max-w-full" type="search" placeholder={`Find a ${DIMENSION[by].toLowerCase()}`} aria-label={`Find a ${DIMENSION[by].toLowerCase()}`} value={find} onChange={(e) => setFind(e.target.value)} />
           <span>{find ? `${found.length} of ${data.rows.length}` : data.groups > data.rows.length ? `the first ${data.rows.length} of ${num(data.groups)}` : num(data.groups)}</span>

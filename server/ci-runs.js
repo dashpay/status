@@ -16,6 +16,7 @@ const INVENTORY_MS = 12 * HOUR, CACHE_MS = HOUR;
 // Per tick (a minute).
 const MAX_REPOS = 12, MAX_OPEN = 20, MAX_SIDE = 8, MAX_JOB_READS = 20, MAX_BACK_PAGES = 10;
 const RETRY_MS = 15 * MIN, GIVE_UP = 3, IN_A_ROW = 5;
+const MAX_LIST_PAGES = 20;
 const PAGES = 10; // GitHub lists at most 1000 runs for one query
 
 const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -60,16 +61,17 @@ export function createRunSync({ store, api, org, scope = 'public', clock = Date.
     return { until: oldest, pages: maxPages };
   }
 
-  // A list of up to `max` pages. With `key` it is in that field of the answer, and a repository or run that is gone has none.
-  async function readList(path, max, key) {
+  // A whole list. With `key` it is in that field of the answer, and a repository or run that is gone has none.
+  async function readList(path, key) {
     const all = [];
-    for (let page = 1; page <= max; page++) {
+    for (let page = 1; page <= MAX_LIST_PAGES; page++) {
       const v = await api.get(`${path}per_page=100&page=${page}`, { floor: FLOOR, missing: key && {} });
       const list = key ? v[key] || [] : v;
       all.push(...list);
-      if (list.length < 100) break;
+      if (list.length < 100) return all;
     }
-    return all;
+    // Half a list must not pass for a whole one: what is missing in it would count as gone.
+    throw new Error(`more than ${MAX_LIST_PAGES} pages for ${path.split('?')[0]}`);
   }
 
   const repos = () => sql('SELECT name, priv, pushed FROM repo WHERE archived = 0').all().filter((r) => scope === 'all' || !r.priv).map((r) => ({ full_name: r.name, private: !!r.priv, pushed: (r.pushed || 0) * 1000 }));
@@ -77,7 +79,7 @@ export function createRunSync({ store, api, org, scope = 'public', clock = Date.
   async function readRepos() {
     const last = meta('repos');
     if (last && clock() - last < HOUR) return;
-    store.setRepos(await readList(`/orgs/${org}/repos?type=${scope}&`, 5));
+    store.setRepos(await readList(`/orgs/${org}/repos?type=${scope}&`));
     setMeta('repos', clock());
   }
 
@@ -122,7 +124,7 @@ export function createRunSync({ store, api, org, scope = 'public', clock = Date.
     const now = clock();
     const due = (key, ms) => list.filter((r) => !resting(`${key} ${r.full_name}`) && now - (meta(`${key}:${r.full_name}`) || 0) >= (now - r.pushed < 60 * DAY ? ms : 7 * DAY)).slice(0, MAX_SIDE);
     for (const r of due('files', INVENTORY_MS)) await attempt(`files ${r.full_name}`, async () => {
-      store.setWorkflows(r.full_name, await readList(`/repos/${r.full_name}/actions/workflows?`, 3, 'workflows'));
+      store.setWorkflows(r.full_name, await readList(`/repos/${r.full_name}/actions/workflows?`, 'workflows'));
       setMeta(`files:${r.full_name}`, now);
     });
     for (const r of due('cache', CACHE_MS)) await attempt(`cache ${r.full_name}`, async () => {
@@ -151,15 +153,16 @@ export function createRunSync({ store, api, org, scope = 'public', clock = Date.
   // ended before jobs were recorded with their run. Newest first.
   async function readJobs() {
     const before = Math.floor((clock() - 10 * MIN) / 1000);
-    const rows = sql(`SELECT id, repo, priv, wf, branch, c, attempt FROM run WHERE jobs = 0 AND status = 'completed' AND updated < ? ORDER BY created DESC LIMIT 400`).all(before);
-    const done = (id) => sql('UPDATE run SET jobs = 1 WHERE id = ?').run(id);
+    const rows = sql(`SELECT id, repo, priv, wf, branch, c, attempt FROM run WHERE jobs = 0 AND status = 'completed' AND updated < ? ${scope === 'all' ? '' : 'AND priv = 0'} ORDER BY created DESC LIMIT 400`).all(before);
+    // Of the attempt that was looked at: the run may have been started again meanwhile.
+    const done = (r) => sql('UPDATE run SET jobs = 1 WHERE id = ? AND attempt = ?').run(r.id, r.attempt);
     let left = MAX_JOB_READS;
     for (const row of rows) {
       const n = sql('SELECT count(*) AS n, count(c) AS known FROM job WHERE run = ? AND attempt >= ?').get(row.id, row.attempt);
       const empty = ['skipped', 'startup_failure', 'action_required'].includes(store.str(row.c));
-      if (empty || (n.n > 0 && n.known === n.n) || (row.priv && scope !== 'all')) { done(row.id); continue; }
+      if (empty || (n.n > 0 && n.known === n.n) ) { done(row); continue; }
       const what = `jobs ${row.id}`;
-      if ((failed.get(what)?.n || 0) >= GIVE_UP) { failed.delete(what); done(row.id); continue; }
+      if ((failed.get(what)?.n || 0) >= GIVE_UP) { failed.delete(what); done(row); continue; }
       if (resting(what)) continue;
       if (left <= 0 || !spare()) return;
       left--;
@@ -167,7 +170,7 @@ export function createRunSync({ store, api, org, scope = 'public', clock = Date.
     }
   }
   async function readJobsOf(row, done) {
-    const repo = store.str(row.repo), all = await readList(`/repos/${repo}/actions/runs/${row.id}/jobs?filter=all&`, 5, 'jobs');
+    const repo = store.str(row.repo), all = await readList(`/repos/${repo}/actions/runs/${row.id}/jobs?filter=all&`, 'jobs');
     store.addJobs(all.filter((j) => j.status === 'completed').map((j) => ({
       id: j.id, runId: row.id, attempt: j.run_attempt, repo, private: !!row.priv, workflow: j.workflow_name || store.str(row.wf), name: j.name, labels: j.labels || [], branch: j.head_branch || store.str(row.branch), createdAt: j.created_at,
       // GitHub gives a job cancelled while queued its creation time as started_at, and no runner.
@@ -175,7 +178,7 @@ export function createRunSync({ store, api, org, scope = 'public', clock = Date.
       conclusion: j.conclusion, runner: j.runner_name, runnerGroup: j.runner_group_name, ran: !!j.runner_name,
       steps: (j.steps || []).map((s) => ({ name: s.name, conclusion: s.conclusion, startedAt: s.started_at, completedAt: s.completed_at })),
     })));
-    done(row.id);
+    done(row);
   }
 
   let ticking = false;
@@ -190,7 +193,6 @@ export function createRunSync({ store, api, org, scope = 'public', clock = Date.
       for (const part of [() => readNew(list), readOpen, () => readSide(list), () => readBack(list), readJobs]) {
         try { await part(); } catch (e) { error = e.message; if (e.stop) { stopped = true; break; } }
       }
-      if (clock() - (meta('pruned') || 0) >= DAY) { store.prune(); setMeta('pruned', clock()); }
     } catch (e) { error = e.message; stopped = true; } finally { ticking = false; }
     const last = meta('sync'), now = iso(clock());
     if (error && error !== last?.error) log('ci runs:', error);

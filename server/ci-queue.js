@@ -281,7 +281,8 @@ export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github
     // Repositories the sweep could not list keep their earlier stuck runs for a while.
     const keepOld = (r) => !listed.has(r.repo) && (repos.has(r.repo) || tracked.has(r.repo)) && Date.parse(r.confirmedAt) > started - 2 * HOUR;
     st.stuck = [...stuck, ...st.stuck.filter(keepOld)].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    st.sweep = { at: startedAt, ms: clock() - started, repos: covered.size, scope: token ? 'all' : 'public', error };
+    // goodAt: the last sweep that was not cut short. One repository that fails does not count as that.
+    st.sweep = { at: startedAt, goodAt: /rate limit/.test(error || '') ? st.sweep?.goodAt : startedAt, ms: clock() - started, repos: covered.size, scope: token ? 'all' : 'public', error };
   }
 
   // Jobs the sweep cannot check (private repositories without a token) are shown as unverified
@@ -349,7 +350,7 @@ export function createOrgQueue({ dataDir, org = 'dashpay', secret = null, github
       public: !full, at: new Date(now).toISOString(), org,
       configured: { webhook: !!secret, sweep: token ? 'all' : github ? 'public' : null },
       since: full ? st.since : st.publicSince, lastEventAt: full ? st.lastEventAt : st.lastPublicEventAt,
-      sweep: st.sweep && { at: st.sweep.at, scope: st.sweep.scope, ...(full ? { repos: st.sweep.repos, error: st.sweep.error, rate: st.rate } : {}) },
+      sweep: st.sweep && { at: st.sweep.at, goodAt: st.sweep.goodAt || null, scope: st.sweep.scope, ...(full ? { repos: st.sweep.repos, error: st.sweep.error, rate: st.rate } : {}) },
       totals: {
         waiting: waiting.length, oldestWaitingAt: waiting[0] ? since(waiting[0]) : null, running: running.length,
         held: held.length, approval: held.filter((j) => j.status === 'waiting').length, concurrency: held.filter((j) => j.status === 'pending').length,

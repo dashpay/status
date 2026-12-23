@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ago, bytes, clock, num, secs, useNow } from '../lib.js';
 import { Link, Section, Stat } from '../ui.jsx';
 import { CiHeader, Coverage, Report, Result, WindowPicker } from '../ci-ui.jsx';
@@ -15,7 +15,10 @@ export default function CiWorkflows() {
   const now = useNow(30_000);
   const [find, setFind] = useState('');
   const report = useReport('workflows', { window }), caches = useReport('caches');
-  const list = report.data?.workflows || [], show = TEST[all.show] ? all.show : 'all', repo = all.repo || '';
+  // The overview links to the caches, which are below a table that has to load first.
+  const cachesAt = useRef(null), ready = !!report.data && !!caches.data;
+  useEffect(() => { if (ready && location.hash === '#caches') cachesAt.current?.scrollIntoView(); }, [ready]);
+  const list = report.data?.workflows || [], show = Object.hasOwn(TEST, all.show) ? all.show : 'all', repo = all.repo || '';
   const repos = [...new Set(list.map((w) => w.repo))].sort();
   const text = find.toLowerCase();
   const rows = list.filter((w) => TEST[show](w) && (!repo || w.repo === repo) && (!text || `${w.repo} ${w.file} ${w.workflow || ''}`.toLowerCase().includes(text)));
@@ -66,6 +69,7 @@ export default function CiWorkflows() {
           </div>
         )}</Report>
       </div>
+      <div ref={cachesAt} id="caches" className="scroll-mt-14" />
       <Section title="Actions caches" right={<span className="text-dim text-[11px]">10 GB included per repository</span>}>
         <Report report={caches} height={160}>{(d) => (
           <div className="panel overflow-auto max-h-[420px]">

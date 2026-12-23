@@ -24,7 +24,7 @@ export default function CiFailures() {
 
       <Section title="Failing on the default branch now">
         <Report report={report} height={140}>{(d) => (
-          <Table head={['Workflow file', 'Since', 'Failed runs in a row', 'Last passed', 'Last run']} rows={d.branches} empty="Every workflow passed its last run on the default branch." render={(b) => [
+          <Table head={['Workflow file', 'Since', 'Failed runs in a row', 'Last passed', 'Last run']} rows={d.branches} empty="No workflow is known to fail on its default branch." render={(b) => [
             <File key="f" g={b} to={fileLink(b)} />, age(b.since), <span key="n" className="mono">{b.failures}{b.branch ? ` on ${b.branch}` : ''}</span>, b.lastSuccessAt ? age(b.lastSuccessAt) : <span className="text-dim">not in 30 days</span>, <Out key="o" url={b.url}>{age(b.lastRunAt)}, {b.event}</Out>]} to={fileLink} />
         )}</Report>
       </Section>

@@ -69,7 +69,7 @@ export function attention({ signals, queue, fleet, health, now }) {
   // ---- this page's own sources ----
   const own = [];
   if (queue.configured.webhook && queue.lastEventAt && since(queue.lastEventAt) > HOUR) own.push({ text: 'No job event from GitHub', note: `for ${lasted(since(queue.lastEventAt))}` });
-  if (queue.configured.sweep && queue.sweep && since(queue.sweep.at) > HOUR) own.push({ text: 'The queue was not checked against GitHub', note: `for ${lasted(since(queue.sweep.at))}` });
+  if (queue.configured.sweep && queue.sweep?.goodAt && since(queue.sweep.goodAt) > 90 * MIN) own.push({ text: 'The queue was not checked against GitHub', note: `for ${lasted(since(queue.sweep.goodAt))}` });
   if (!signals) own.push({ text: 'The CI history cannot be read', note: 'usage and failures are missing' });
   // Waiting for the hourly budget is normal, and never takes longer than an hour.
   else if (health?.sync && since(health.sync.goodAt) > 90 * MIN) own.push({ text: 'Runs are not being read from GitHub', note: `for ${lasted(since(health.sync.goodAt))}` });

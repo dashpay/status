@@ -768,7 +768,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // The CI history (server/ci-store.js). Every answer is the public one unless the account sees the infrastructure pages.
   const word = (v, max = 40) => (typeof v === 'string' && v.length <= max ? v : undefined);
   const ciQuestion = (req) => ({ full: seesInfrastructure(user(req)), window: word(req.query.window),
-    filters: Object.fromEntries(DIMENSIONS.map((k) => [k, word(req.query[k], 600)]).filter(([, v]) => v)) });
+    filters: Object.fromEntries(DIMENSIONS.map((k) => [k, word(req.query[k], 1200)]).filter(([, v]) => v)) });
   const answer = (fn) => async (req, res) => {
     try { res.json(await fn(req)); } catch (e) { res.status(e.status || 500).json({ error: e.status ? e.message : 'The CI history could not be read' }); }
   };

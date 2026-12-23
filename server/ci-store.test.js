@@ -133,6 +133,38 @@ test('a repository that leaves the public listing, or sends a private job, is no
   s.close();
 });
 
+test('visitors are cut off at once: an empty listing, and a name that another repository took over', () => {
+  let hidden = 0;
+  const s = open({ onHidden: () => { hidden++; } }), listed = (name, more) => ({ full_name: name, private: false, default_branch: 'main', pushed_at: iso(T0), ...more });
+  s.setRepos([listed('dashpay/a')]);
+  s.addJobs([job({ repo: 'dashpay/a' })]);
+  assert.deepEqual([s.usage({ window: '24h' }).totals.jobs, hidden], [1, 0]);
+  s.setRepos([]);
+  assert.deepEqual([s.usage({ window: '24h' }).totals.jobs, hidden], [0, 1], 'the last public repository went private');
+  s.setRepos([listed('dashpay/b', { private: true })]);
+  s.setWorkflows('dashpay/b', [{ id: 9, name: 'Old secret', path: '.github/workflows/secret.yml', state: 'active' }]);
+  s.setCache('dashpay/b', 5e9, 2);
+  s.setRepos([listed('dashpay/b')]);
+  assert.deepEqual([s.workflows({ window: '24h' }).workflows, s.caches().repos], [[], []]);
+  s.close();
+});
+
+test('once a day what is too old goes, with the names only it had', () => {
+  let now = T0;
+  const s = open({ clock: () => now }), kept = () => s.sql('SELECT v FROM str').all().map((r) => r.v);
+  s.addRuns([run(1, { actor: { login: 'long-gone' } }), run(2, { created_at: iso(T0 + 50 * DAY), actor: { login: 'still-here' } })], dash);
+  s.addJobs([job({ runId: 1, branch: 'old-branch', runner: undefined }), job({ runId: 2, ago: -50 * DAY, branch: 'new-branch' })]);
+  s.tidy();
+  assert.ok(kept().includes('long-gone') && kept().includes('old-branch'));
+  now = T0 + 101 * DAY;
+  s.tidy();
+  assert.ok(!kept().includes('long-gone') && !kept().includes('old-branch') && kept().includes('still-here') && kept().includes('new-branch'));
+  assert.deepEqual(s.usage({ full: true, window: '90d', by: 'branch' }).rows.map((r) => [r.repo, r.branch]), [['dashpay/dash', 'new-branch']]);
+  s.addJobs([job({ ago: -100 * DAY, branch: 'old-branch' })]);
+  assert.equal(s.usage({ full: true, window: '24h', by: 'branch' }).rows[0].branch, 'old-branch', 'and can come back');
+  s.close();
+});
+
 test('one repository or run that GitHub refuses does not keep the others waiting', async () => {
   let now = T0;
   const s = open({ clock: () => now }), calls = [];

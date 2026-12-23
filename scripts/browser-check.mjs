@@ -230,7 +230,7 @@ try {
     await page.getByRole('link', { name: 'platform', exact: true }).first().click();
     await page.getByRole('heading', { name: 'CI usage' }).waitFor();
     await page.getByRole('link', { name: /^tests\.yml/ }).click();
-    await page.getByRole('link', { name: 'Swift SDK build' }).waitFor();
+    await page.getByRole('link', { name: 'Swift SDK build' }).first().waitFor();
     await page.getByText('Run the tests').first().waitFor();
     assert.deepEqual(Object.fromEntries(new URL(page.url()).searchParams), { repo: 'dashpay/platform', file: '.github/workflows/tests.yml', window: '7d', by: 'job' });
     await fits('the usage page');
