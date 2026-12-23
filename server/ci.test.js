@@ -387,3 +387,33 @@ test('signed out, a runner shows its running job only when the reporter says the
   assert.deepEqual(shownFor(undefined), masked);
   assert.deepEqual(shownFor('public'), { name: 'ship it', repo: 'dashpay/secret-infra', workflow: 'Deploy prod', start });
 });
+
+test('the job ledger is parsed once per change, and a changed one is read again', (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'ci-')), ci = createCi({ dataDir, clock: () => T0 });
+  const id = ci.authenticate(`Bearer ${ci.addReporter('mac').token}`);
+  ci.ingest(id, report([job(120, 30)]));
+  assert.equal(ci.summary().recent.length, 1);
+  const parse = t.mock.method(JSON, 'parse');
+  const ledgerReads = () => parse.mock.calls.filter((c) => Array.isArray(c.result)).length;
+  ci.summary(); ci.publicSummary();
+  assert.equal(ledgerReads(), 0);
+  parse.mock.restore();
+  ci.ingest(id, report([job(60, 30)]));
+  assert.equal(ci.summary().recent.length, 2);
+  ci.removeReporter(id);
+  assert.equal(ci.summary().recent.length, 0);
+});
+
+test('hour strip and daily chart: jobs count in the hours and on the UTC day they belong to', () => {
+  const ci = createCi({ dataDir: mkdtempSync(join(tmpdir(), 'ci-')), clock: () => T0 });
+  const id = ci.authenticate(`Bearer ${ci.addReporter('mac').token}`);
+  // T0 is noon: 90 minutes across two hours, one job across midnight, one that began before the strip and one long over.
+  ci.ingest(id, report([job(150, 90), job(12 * 60 + 30, 60), job(48 * 60, 90), job(5 * 24 * 60, 60)]));
+  const s = ci.summary(), busy = Object.fromEntries(s.runners[0].hours.map((h) => [h.hour, h.busy]));
+  assert.equal(s.runners[0].hours.length, 48);
+  assert.deepEqual(['2026-09-29T09:00Z', '2026-09-29T10:00Z', '2026-09-29T11:00Z'].map((h) => busy[h]), [0.5, 1, 0]);
+  assert.deepEqual(['2026-09-28T23:00Z', '2026-09-29T00:00Z'].map((h) => busy[h]), [0.5, 0.5]);
+  assert.equal(busy['2026-09-27T13:00Z'], 0.5);
+  assert.equal(s.runners[0].day.busySec, 150 * 60);
+  assert.deepEqual(Object.fromEntries(s.daily.filter((d) => d.succeeded).map((d) => [d.day, d.succeeded])), { '2026-09-24': 1, '2026-09-27': 1, '2026-09-28': 1, '2026-09-29': 1 });
+});

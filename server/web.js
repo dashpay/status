@@ -1,6 +1,7 @@
 // Public board + operator console. Holds no cloud or SSH credentials: it reads
 // agent state files, writes settings, and queues operation requests for the agent.
 import express from 'express';
+import compression from 'compression';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { randomUUID } from 'node:crypto';
@@ -118,6 +119,9 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // nginx on the host reaches the container through the Docker bridge gateway.
   app.set('trust proxy', ['loopback', 'uniquelocal']);
   app.use(helmet({ contentSecurityPolicy: { directives: { 'style-src': ["'self'", "'unsafe-inline'"], 'img-src': ["'self'", 'data:', 'https://avatars.githubusercontent.com'] } } }));
+  // The nginx in front compresses HTML only. An event stream is left alone: compressed, its events would sit in a buffer.
+  // Nor a part of a file, whose Content-Range counts the bytes as they are on disk.
+  app.use(compression({ filter: (req, res) => !/^text\/event-stream/.test(res.getHeader('Content-Type')) && !res.getHeader('Content-Range') && compression.filter(req, res) }));
   // GitHub org webhook (workflow_job events) for the Actions queue. The HMAC
   // covers the exact bytes GitHub sent, so this reads the raw body. It sits
   // before the /api rate limit, with a much higher one of its own: GitHub sends
@@ -155,7 +159,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     try {
       const r = ci.ingest(req.reporter, req.body);
       clearTimeout(debounce.get('ci'));
-      debounce.set('ci', setTimeout(() => push('ci', { at: new Date(clock()).toISOString() }), 2000));
+      debounce.set('ci', setTimeout(() => { dropCiAnswers(); push('ci', { at: new Date(clock()).toISOString() }); }, 2000));
       res.json(r);
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
@@ -754,7 +758,13 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // sanitized view (statistics, nothing identifying). Spend is never shown
   // before sign-in.
   const cached = ttlCache(clock);
-  app.get('/api/ci', (req, res) => res.json(seesInfrastructure(user(req)) ? ci.summary({ admin: isAdmin(req) }) : cached('ci', () => ci.publicSummary())));
+  // Every open CI page asks again on each report, so viewers with the same access share one answer until the next.
+  app.get('/api/ci', (req, res) => {
+    if (!seesInfrastructure(user(req))) return res.json(cached('ci', () => ci.publicSummary()));
+    const admin = isAdmin(req);
+    res.json(cached(`ci|${admin ? 'admin' : 'member'}`, () => ci.summary({ admin })));
+  });
+  const dropCiAnswers = () => { cached.delete('ci|admin'); cached.delete('ci|member'); };
   app.get('/api/ci/queue/capacity', (req, res) => {
     const window = typeof req.query.window === 'string' ? req.query.window : '7d';
     res.json(orgQueue.capacity({ full: seesInfrastructure(user(req)), window }));
@@ -763,11 +773,12 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   app.post('/api/ci/reporters', ...adminWrite, (req, res) => {
     try {
       const { id, token } = ci.addReporter(req.body?.label);
+      dropCiAnswers();
       res.status(201).json({ id, token, url: `${origin}/api/ci/report` });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
   app.delete('/api/ci/reporters/:id', ...adminWrite, (req, res) => {
-    try { ci.removeReporter(req.params.id); res.json({ ok: true }); } catch (e) { res.status(404).json({ error: e.message }); }
+    try { ci.removeReporter(req.params.id); dropCiAnswers(); res.json({ ok: true }); } catch (e) { res.status(404).json({ error: e.message }); }
   });
   // The Webhooks page. Like the other infrastructure pages: an account with
   // access sees every hook, by name, with its listeners and what arrived;
