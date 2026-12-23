@@ -565,6 +565,36 @@ test('Actions queue: signed org webhook in, public and member views out', async 
   } finally { anon.close(); }
 });
 
+test('CI history: what the webhook delivers is answered from its own thread, by who asks', async () => {
+  const w = await start(9920871, [], { ciQueue: { secret: 'hook-secret' } });
+  try {
+    const send = (event, payload) => {
+      const body = JSON.stringify({ organization: { login: 'dashpay' }, ...payload });
+      return w.req('/api/ci/github-webhook', { method: 'POST', body, headers: { 'content-type': 'application/json', 'x-github-event': event, 'x-hub-signature-256': `sha256=${createHmac('sha256', 'hook-secret').update(body).digest('hex')}` } });
+    };
+    const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
+    const finished = async (id, name, priv) => {
+      const repository = { full_name: name, private: priv };
+      await send('workflow_run', { action: 'completed', repository, workflow_run: { id, name: 'CI', path: '.github/workflows/ci.yml', event: 'push', actor: { login: 'someone-real' }, head_branch: 'feat/a', status: 'completed', conclusion: 'failure', created_at: ago(20) } });
+      const r = await send('workflow_job', { action: 'completed', repository, workflow_job: { id, run_id: id, run_attempt: 1, status: 'completed', conclusion: 'failure', name: 'lint', workflow_name: 'CI', labels: ['x'], runner_name: 'box-1', runner_group_name: 'Default', head_branch: 'feat/a',
+        created_at: ago(20), started_at: ago(15), completed_at: ago(5), steps: [{ name: 'Run lint', conclusion: 'failure', started_at: ago(14), completed_at: ago(6) }] } });
+      assert.equal(r.status, 200);
+    };
+    await finished(1, 'dashpay/dash', false);
+    await finished(2, 'dashpay/hotfix', true);
+    const get = async (path) => { const r = await w.req(path); assert.equal(r.status, 200, path); return r.json(); };
+    const paths = ['usage?window=24h&by=file', 'usage?window=24h&by=actor', 'jobs?window=24h', 'steps?window=24h', 'failures?window=24h', 'workflows?window=24h', 'caches', 'attention'];
+    const pub = JSON.stringify(await Promise.all(paths.map((p) => get(`/api/ci/${p}`))));
+    assert.ok(!/hotfix|someone-real|feat\/a|box-1/.test(pub), 'a visitor is told of no private repository, person, branch or runner');
+    assert.deepEqual((await get('/api/ci/usage?window=24h&by=file')).rows.map((r) => [r.repo, r.file, r.runnerSec, r.failRate]), [['dashpay/dash', '.github/workflows/ci.yml', 600, 1]]);
+    assert.equal((await get('/api/ci/jobs?window=24h&mode=failed')).jobs[0].step, 'Run lint');
+    assert.equal((await get('/api/ci/usage?window=nonsense&by=__proto__&repo[]=x')).window, '7d');
+    await w.login();
+    assert.deepEqual((await get('/api/ci/usage?window=24h&by=repo')).rows.map((r) => r.repo).sort(), ['dashpay/dash', 'dashpay/hotfix']);
+    assert.deepEqual((await get('/api/ci/usage?window=24h&by=runner')).rows.map((r) => r.runner), ['box-1']);
+  } finally { w.close(); }
+});
+
 test('Actions queue webhook is off without a secret', async () => {
   const w = await start();
   try {

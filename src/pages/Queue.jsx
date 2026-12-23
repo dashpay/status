@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ago, clock, secs, useNow, useResource, useSession } from '../lib.js';
 import { Empty, Err, Section, Stat } from '../ui.jsx';
-import { CiTabs } from './CI.jsx';
+import { CiTabs } from '../ci-ui.jsx';
 import QueueCapacity from './QueueCapacity.jsx';
 
 // Waiting longer than this for one label set means its runners are short or gone.
@@ -28,10 +28,10 @@ export default function Queue() {
   const filtered = repo || labels;
   return (
     <div>
-      <div className="mt-5 flex flex-wrap items-baseline gap-x-3">
-        <h1 className="text-[16px] font-semibold">Actions queue</h1>
+      <div className="mt-5 flex flex-wrap items-baseline gap-x-3 gap-y-2">
+        <h1 className="text-[16px] font-semibold">Live queue</h1>
         <span className="text-dim text-[12px]">every {data.org} workflow job waiting, held or running now, GitHub-hosted and self-hosted</span>
-        <CiTabs active="queue" />
+        <CiTabs />
       </div>
       {data.public && <div className="mt-2 text-[12px] text-dim">Public view: public repositories only; branches, links and runner names are left out. {session.user ? 'Your account has no access to more.' : 'Sign in for details.'}</div>}
       {!live ? (

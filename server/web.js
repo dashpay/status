@@ -11,6 +11,9 @@ import { websiteReport } from './websites.js';
 import { createAuth } from './auth.js';
 import { createCi } from './ci.js';
 import { createOrgQueue } from './ci-queue.js';
+import { createCiAnalytics } from './ci-analytics.js';
+import { attention } from './ci-attention.js';
+import { DIMENSIONS } from './ci-store.js';
 import { operationMaintenance } from './operation-maintenance.js';
 import { loadIncidentState, publicIssues, apiAuthorized, readSecret, validIgnoredCiJobs } from './incidents.js';
 import { remediationView } from './remediation.js';
@@ -111,7 +114,9 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   const cache = new Map();
   // Each module reads the other only when a request is served, so ci gets a late-bound runningJobs.
   const ci = createCi({ dataDir, fetcher, clock, github: ciGithub, runningJobs: () => orgQueue.runningJobs(), log: (...a) => console.log(new Date(clock()).toISOString(), ...a) });
-  const orgQueue = createOrgQueue({ dataDir, fetcher, clock, github: ciGithub, pools: ci.poolCapacity, ...ciQueue, log: (...a) => console.log(new Date(clock()).toISOString(), ...a) });
+  // Every finished job goes on to the CI history, which answers from a thread of its own.
+  const ciHistory = createCiAnalytics({ dataDir, clock, org: ciQueue.org, token: ciQueue.token, github: ciGithub, log: (...a) => console.log(new Date(clock()).toISOString(), ...a) });
+  const orgQueue = createOrgQueue({ dataDir, fetcher, clock, github: ciGithub, pools: ci.poolCapacity, onJob: ciHistory.addJob, onRun: ciHistory.addRun, ...ciQueue, log: (...a) => console.log(new Date(clock()).toISOString(), ...a) });
   const awsDir = join(dataDir, 'aws');
   mkdirSync(awsDir, { recursive: true });
 
@@ -760,6 +765,25 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     res.json(orgQueue.capacity({ full: seesInfrastructure(user(req)), window }));
   });
   app.get('/api/ci/queue', (req, res) => res.json(seesInfrastructure(user(req)) ? orgQueue.summary({ full: true }) : cached('ci-queue', () => orgQueue.summary())));
+  // The CI history (server/ci-store.js). Every answer is the public one unless the account sees the infrastructure pages.
+  const word = (v, max = 40) => (typeof v === 'string' && v.length <= max ? v : undefined);
+  const ciQuestion = (req) => ({ full: seesInfrastructure(user(req)), window: word(req.query.window),
+    filters: Object.fromEntries(DIMENSIONS.map((k) => [k, word(req.query[k], 1200)]).filter(([, v]) => v)) });
+  const answer = (fn) => async (req, res) => {
+    try { res.json(await fn(req)); } catch (e) { res.status(e.status || 500).json({ error: e.status ? e.message : 'The CI history could not be read' }); }
+  };
+  app.get('/api/ci/usage', answer((req) => ciHistory.query('usage', { ...ciQuestion(req), by: word(req.query.by), sort: word(req.query.sort) }, orgQueue.activeJobs())));
+  app.get('/api/ci/jobs', answer((req) => ciHistory.query('jobs', { ...ciQuestion(req), mode: word(req.query.mode) })));
+  app.get('/api/ci/steps', answer((req) => ciHistory.query('steps', ciQuestion(req))));
+  app.get('/api/ci/failures', answer((req) => ciHistory.query('failures', ciQuestion(req))));
+  app.get('/api/ci/workflows', answer((req) => { const { full, window } = ciQuestion(req); return ciHistory.query('workflows', { full, window }, orgQueue.activeJobs()); }));
+  app.get('/api/ci/caches', answer((req) => ciHistory.query('caches', { full: seesInfrastructure(user(req)) })));
+  app.get('/api/ci/attention', answer(async (req) => {
+    const full = seesInfrastructure(user(req));
+    const [signals, health] = await Promise.all(['signals', 'health'].map((q) => ciHistory.query(q, { full }).catch(() => null)));
+    const queue = full ? orgQueue.summary({ full: true }) : cached('ci-queue', () => orgQueue.summary());
+    return { public: !full, at: new Date(clock()).toISOString(), items: attention({ signals, health, queue, fleet: ci.fleet({ full }), now: clock() }), history: health };
+  }));
   app.post('/api/ci/reporters', ...adminWrite, (req, res) => {
     try {
       const { id, token } = ci.addReporter(req.body?.label);
@@ -948,7 +972,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     app.get('/{*path}', (req, res) => res.set('Cache-Control', 'no-cache').sendFile('index.html', { root: dist }));
   }
   app.use((error, req, res, next) => { if (res.headersSent) return next(error); res.status([400, 413].includes(error.status) ? error.status : 500).json({ error: error.status === 413 ? 'Request body too large' : 'Request could not be processed' }); });
-  app.close = () => { for (const w of watchers) w.close(); for (const c of clients) c.res.end(); hooks.close(); orgQueue.flush(); };
+  app.close = () => { for (const w of watchers) w.close(); for (const c of clients) c.res.end(); hooks.close(); orgQueue.flush(); ciHistory.close(); };
+  app.startCiHistory = () => ciHistory.start();
   app.ci = ci;
   app.triageTick = triageTick;
   app.tickQueue = () => orgQueue.tick().then(pushQueue);
@@ -976,6 +1001,7 @@ export function startWeb() {
   const app = createWeb({ dataDir, origin, ciGithub: id && secret ? { id, secret } : null, ciQueue, mainnetReportToken: process.env.MAINNET_REPORT_TOKEN });
   const ciTimer = setInterval(() => { app.ci.tick(); app.tickQueue(); app.triageTick(); }, 60_000);
   ciTimer.unref();
+  app.startCiHistory();
   const server = app.listen(Number(process.env.PORT) || 3001, process.env.BIND_ADDRESS || '127.0.0.1', () => console.log(`dash-status web on ${process.env.PORT || 3001}`));
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { app.close(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 3000).unref(); });
   return server;

@@ -80,7 +80,7 @@ export function useResource(path, match) {
   const reload = useCallback(() => {
     if (!path) return;
     const id = ++seq.current, latest = (apply) => (value) => { if (id === seq.current) apply(value); };
-    api(path).then(latest((data) => setState({ path, data, error: null })), latest((error) => setState((s) => ({ ...s, path, error }))));
+    api(path).then(latest((data) => setState({ path, data, error: null })), latest((error) => setState((s) => ({ path, data: s.path === path ? s.data : null, error }))));
   }, [path]);
   useEffect(() => { reload(); }, [reload]);
   const timer = useRef(null);
@@ -100,13 +100,14 @@ const routeSubs = new Set();
 let leaveGuard = null;
 export function setLeaveGuard(message) { leaveGuard = message; }
 const mayLeave = () => !leaveGuard || window.confirm(leaveGuard);
-export function navigate(to) {
+// keepScroll: for a filter or a sort, which changes the address but not the page.
+export function navigate(to, { keepScroll = false } = {}) {
   if (to === location.pathname + location.search) return;
   if (!mayLeave()) return;
   leaveGuard = null;
   history.pushState({}, '', to);
   routeSubs.forEach((f) => f());
-  window.scrollTo(0, 0);
+  if (!keepScroll) window.scrollTo(0, 0);
 }
 let current = location.pathname + location.search;
 window.addEventListener('popstate', () => {
