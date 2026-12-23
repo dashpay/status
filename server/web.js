@@ -764,7 +764,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     const admin = isAdmin(req);
     res.json(cached(`ci|${admin ? 'admin' : 'member'}`, () => ci.summary({ admin })));
   });
-  const dropCiAnswers = () => { cached.delete('ci|admin'); cached.delete('ci|member'); };
+  const dropCiAnswers = () => { for (const k of ['ci', 'ci|admin', 'ci|member']) cached.delete(k); };
   app.get('/api/ci/queue/capacity', (req, res) => {
     const window = typeof req.query.window === 'string' ? req.query.window : '7d';
     res.json(orgQueue.capacity({ full: seesInfrastructure(user(req)), window }));
@@ -778,7 +778,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
   app.delete('/api/ci/reporters/:id', ...adminWrite, (req, res) => {
-    try { ci.removeReporter(req.params.id); dropCiAnswers(); res.json({ ok: true }); } catch (e) { res.status(404).json({ error: e.message }); }
+    try { dropCiAnswers(); ci.removeReporter(req.params.id); res.json({ ok: true }); } catch (e) { res.status(404).json({ error: e.message }); }
   });
   // The Webhooks page. Like the other infrastructure pages: an account with
   // access sees every hook, by name, with its listeners and what arrived;

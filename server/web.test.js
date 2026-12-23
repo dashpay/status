@@ -1568,14 +1568,15 @@ test('CI: viewers with the same access share one summary until the next report; 
     const created = await w.req('/api/ci/reporters', { method: 'POST', body: JSON.stringify({ label: 'mac' }), headers: { 'content-type': 'application/json', 'x-csrf-token': csrf } });
     assert.equal(created.status, 201);
     assert.deepEqual((await read()).reporters.map((r) => r.id), ['mac']);
-    assert.equal((await read()).hosts.length, 0);
+    const signedOut = async () => (await (await fetch(w.base + '/api/ci')).json()).hosts.length;
+    assert.deepEqual([(await read()).hosts.length, await signedOut()], [0, 0]);
     const stream = await fetch(w.base + '/api/stream', { signal: AbortSignal.timeout(10_000) }), reader = stream.body.getReader();
     const { token } = await created.json();
     const report = { v: 1, host: { hostname: 'mac', os: 'macOS' }, runners: [], jobs: [] };
     assert.equal((await w.req('/api/ci/report', { method: 'POST', body: JSON.stringify(report), headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` } })).status, 200);
     for (let seen = ''; !seen.includes('event: ci\n');) seen += new TextDecoder().decode((await reader.read()).value);
     await reader.cancel();
-    assert.equal((await read()).hosts.length, 1, 'a page that reloads for the event gets the report it announces');
+    assert.deepEqual([(await read()).hosts.length, await signedOut()], [1, 1], 'a page that reloads for the event gets the report it announces');
     // The same account a moment later, no longer an administrator: the answer kept for administrators is not for it.
     const settingsFile = join(w.dataDir, 'settings.json'), settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
     const roles = (role) => { for (const o of settings.operators) if (o.id === 9920871) Object.assign(o, { role, networks: ['*'] }); writeFileSync(settingsFile, JSON.stringify(settings)); };

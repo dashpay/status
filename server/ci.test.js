@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCi } from './ci.js';
@@ -400,8 +400,8 @@ test('the job ledger is parsed once per change, and a changed one is read again'
   parse.mock.restore();
   ci.ingest(id, report([job(60, 30)]));
   assert.equal(ci.summary().recent.length, 2);
-  ci.removeReporter(id);
-  assert.equal(ci.summary().recent.length, 0);
+  rmSync(join(dataDir, 'ci', 'jobs'), { recursive: true });
+  assert.deepEqual([ci.summary().recent.length, ci.summary().runners.length], [0, 1], 'without ledgers the runners are still shown');
 });
 
 test('hour strip and daily chart: jobs count in the hours and on the UTC day they belong to', () => {

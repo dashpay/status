@@ -174,13 +174,14 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     return { accepted: incoming.length };
   }
 
-  const list = (d) => (existsSync(d) ? readdirSync(d) : []).filter((f) => f.endsWith('.json')).map((f) => readJSON(join(d, f))).filter(Boolean);
+  const files = (d) => (existsSync(d) ? readdirSync(d) : []).filter((f) => f.endsWith('.json'));
+  const list = (d) => files(d).map((f) => readJSON(join(d, f))).filter(Boolean);
   // The ledgers hold tens of thousands of jobs, so one is parsed again only when its file was replaced
   // (writeAtomic renames a new file into place). Callers share the parsed jobs and must not change them.
   let ledgers = new Map();
   function allJobs() {
     const next = new Map();
-    for (const f of readdirSync(dirs.jobs).filter((x) => x.endsWith('.json'))) {
+    for (const f of files(dirs.jobs)) {
       try {
         const path = join(dirs.jobs, f), st = statSync(path), key = `${st.ino}|${st.size}|${st.mtimeMs}|${st.ctimeMs}`;
         const hit = ledgers.get(f), jobs = hit?.key === key ? hit.jobs : readJSON(path);
