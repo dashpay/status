@@ -30,7 +30,7 @@ export function Stat({ label, value, sub, level, title }) {
 export function Section({ title, right, children, className = '' }) {
   return (
     <section className={`mt-5 ${className}`}>
-      <div className="flex items-end justify-between gap-3 mb-2">
+      <div className="flex flex-wrap items-end justify-between gap-x-3 gap-y-1.5 mb-2">
         <h2 className="label !text-[12px] !text-fg">{title}</h2>
         {right}
       </div>

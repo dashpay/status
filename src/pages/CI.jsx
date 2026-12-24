@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ago, api, bytes, clock, pct, secs, useNow, useResource, useSession } from '../lib.js';
-import { Dot, Empty, Err, Link, Meter, Section, Stat } from '../ui.jsx';
+import { Dot, Empty, Err, Meter, Section, Stat } from '../ui.jsx';
+import { CiTabs } from '../ci-ui.jsx';
 import { Columns, HourStrip, Legend, StripLegend, TipLayer, TipRow } from '../charts.jsx';
 import { SERIES, useTip } from '../viz.js';
 
@@ -18,15 +19,6 @@ const JOB_SERIES = [
   { key: 'other', label: 'Canceled / abandoned', color: SERIES[2] },
 ];
 
-export function CiTabs({ active }) {
-  return (
-    <div className="ml-auto flex gap-1">
-      <Link to="/ci" className={`btn ${active === 'runners' ? '!border-accent' : ''}`}>Runners</Link>
-      <Link to="/ci/queue" className={`btn ${active === 'queue' ? '!border-accent' : ''}`}>Actions queue</Link>
-    </div>
-  );
-}
-
 export default function CI() {
   const session = useSession();
   const now = useNow(1000);
@@ -41,10 +33,10 @@ export default function CI() {
   return (
     <div>
       <TipLayer tip={tip} />
-      <div className="mt-5 flex flex-wrap items-baseline gap-x-3">
+      <div className="mt-5 flex flex-wrap items-baseline gap-x-3 gap-y-2">
         <h1 className="text-[16px] font-semibold">CI runners</h1>
         <span className="text-dim text-[12px]">self-hosted GitHub Actions runners · live from each runner host, queue times from GitHub</span>
-        <CiTabs active="runners" />
+        <CiTabs />
       </div>
       {data.public && <div className="mt-2 text-[12px] text-dim">Public view: hosts are anonymised; branches, links and private repositories are left out. {session.user ? 'Your account has no access to more.' : 'Sign in for details.'}</div>}
       <div className="mt-3 grid gap-2 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">

@@ -537,5 +537,16 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     };
   }
 
-  return { addReporter, removeReporter, authenticate, ingest, summary, publicSummary, poolCapacity, tick, reporters, repos };
+  // Hosts that no longer report and runners that are offline, without adding up any job. Signed out: numbered, not named.
+  function fleet({ full = false } = {}) {
+    const now = clock(), regs = reporters(), hosts = list(dirs.hosts), stale = [], offline = [];
+    for (const [i, h] of hosts.entries()) {
+      const label = full ? regs[h.id]?.label || h.id : `Runner host ${i + 1}`;
+      if (now - Date.parse(h.receivedAt) > STALE_MS) { stale.push({ label, receivedAt: h.receivedAt }); continue; }
+      for (const [n, r] of (h.runners || []).entries()) if (!r.listening && !r.error) offline.push({ name: full ? r.name : `Runner ${n + 1}`, host: label });
+    }
+    return { hosts: hosts.length, stale, offline };
+  }
+
+  return { addReporter, removeReporter, authenticate, ingest, summary, publicSummary, poolCapacity, fleet, tick, reporters, repos };
 }

@@ -59,7 +59,7 @@ for (const name of ['agent-directory', 'platform-release', 'platform-release-job
 // The triage worker's token, as the console holds it: a digest.
 const triageToken = 'fixture-triage-worker-token-0123456789abc', triageWorkersFile = join(temp, 'triage-workers.json');
 writeFileSync(triageWorkersFile, JSON.stringify({ schemaVersion: 1, workers: { infraclaw: createHash('sha256').update(triageToken).digest('hex') } }));
-const app = createWeb({ dataDir, origin, hooksDir, triageWorkersFile, triageSettleMs: 0, auth: { clientId: 'fixture', clientSecret: 'fixture', fetcher }, fetcher });
+const app = createWeb({ dataDir, origin, hooksDir, triageWorkersFile, triageSettleMs: 0, ciQueue: { secret: 'fixture-ci' }, auth: { clientId: 'fixture', clientSecret: 'fixture', fetcher }, fetcher });
 const server = app.listen(4799, '127.0.0.1');
 const browser = await chromium.launch();
 mkdirSync('artifacts', { recursive: true });
@@ -186,6 +186,20 @@ try {
     pools: [{ name: 'light', controller: 'r730', backend: 'proxmox-lxc', labels: ['self-hosted', 'Linux', 'X64', 'dash-x64-light'], size: 12, idle: 9, busy: 2, starting: 1, draining: false, at: hour(0),
       instances: [{ name: 'r730-light-0a1b2c', state: 'busy', since: hour(0.01) }, { name: 'r730-light-3d4e5f', state: 'busy', since: hour(0.02) }] }],
     jobs: [0.5, 1, 2, 4, 6, 20].map((h, i) => ({ runner: `r730-light-00000${i}`, runnerName: `r730-light-00000${i}`, pool: 'light', name: i % 2 ? 'Validate PR title' : 'Lint', start: hour(h), end: hour(h - 0.01), result: i === 2 ? 'Failed' : 'Succeeded', repo: 'dashpay/dash', runId: 40 + i, attempt: 1, workflow: 'CI', visibility: 'public' })) });
+  // The CI history: finished jobs as the org webhook delivers them, one of them in a private repository, and one waiting.
+  const deliver = async (event, payload) => {
+    const body = JSON.stringify({ organization: { login: 'dashpay' }, ...payload });
+    const r = await fetch(`${origin}/api/ci/github-webhook`, { method: 'POST', body, headers: { 'content-type': 'application/json', 'x-github-event': event, 'x-hub-signature-256': `sha256=${createHmac('sha256', 'fixture-ci').update(body).digest('hex')}` } });
+    assert.ok(r.ok, `webhook ${event}`);
+  };
+  for (const [i, [repo, file, job, labels, conclusion, minutes]] of [['platform', 'tests', 'Rust workspace tests', ['self-hosted', 'dash-x64-build'], 'success', 45], ['platform', 'tests', 'Swift SDK build', ['macos-26'], 'failure', 20], ['dash', 'build', 'linux64', ['ubuntu-24.04'], 'success', 90],
+    ['dash', 'build', 'lint', ['dash-x64-light'], 'cancelled', 2], ['private-hotfix', 'build', 'linux64', ['ubuntu-24.04'], 'success', 30]].entries()) {
+    const repository = { full_name: `dashpay/${repo}`, private: repo === 'private-hotfix' }, id = 9000 + i;
+    await deliver('workflow_run', { repository, workflow_run: { id, name: file === 'tests' ? 'Tests' : 'CI', path: `.github/workflows/${file}.yml`, event: 'push', actor: { login: 'fixture-author' }, head_branch: 'v5-dev', status: 'completed', conclusion, created_at: hour(4) } });
+    await deliver('workflow_job', { repository, workflow_job: { id, run_id: id, run_attempt: 1, status: 'completed', conclusion, name: job, workflow_name: file === 'tests' ? 'Tests' : 'CI', labels, head_branch: 'v5-dev', runner_name: 'fixture-runner', runner_group_name: labels[0] === 'ubuntu-24.04' ? 'GitHub Actions' : 'Default',
+      created_at: hour(3.1), started_at: hour(3), completed_at: hour(3 - minutes / 60), steps: [{ name: 'Run the tests', conclusion, started_at: hour(3), completed_at: hour(3 - minutes / 60) }] } });
+  }
+  await deliver('workflow_job', { repository: { full_name: 'dashpay/dash', private: false }, workflow_job: { id: 9100, run_id: 9100, status: 'queued', name: 'waits', workflow_name: 'CI', labels: ['ubuntu-24.04'], created_at: hour(1) } });
   mkdirSync(join(dataDir, 'aws'), { recursive: true });
   writeFileSync(join(dataDir, 'aws', 'inventory.json'), JSON.stringify({ at, tookMs: 4000, regions: ['us-west-2'], errors: [],
     instances: [{ region: 'us-west-2', az: 'us-west-2a', id: 'i-0123456789abcdef0', type: 't4g.small', state: 'running', launchTime: at, publicIp: '192.0.2.9', tags: { Name: 'dn-testnet-masternode-1', DashNetwork: 'testnet' }, volumes: ['vol-1'], vcpus: 2, memoryMiB: 2048, lifecycle: 'on-demand' }],
@@ -209,6 +223,28 @@ try {
     const ciPage = await page.locator('body').innerText();
     assert.ok(ciPage.includes('mac-runner-fixture') && ciPage.includes('light pool') && ciPage.includes('r730-light-000000'), 'runners, pools and pool jobs');
     await page.screenshot({ path: `artifacts/ci-${label}.png`, fullPage: true });
+    const fits = async (what) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), `${label}: ${what} does not scroll sideways`);
+    await page.goto(origin + '/ci/queue');
+    await page.locator('[data-attention="wait-hosted"]').waitFor();
+    // From the overview to a repository, its workflow file, and the job: each a link, each a filter.
+    await page.getByRole('link', { name: 'platform', exact: true }).first().click();
+    await page.getByRole('heading', { name: 'CI usage' }).waitFor();
+    await page.getByRole('link', { name: /^tests\.yml/ }).click();
+    await page.getByRole('link', { name: 'Swift SDK build' }).first().waitFor();
+    await page.getByText('Run the tests').first().waitFor();
+    assert.deepEqual(Object.fromEntries(new URL(page.url()).searchParams), { repo: 'dashpay/platform', file: '.github/workflows/tests.yml', window: '7d', by: 'job' });
+    await fits('the usage page');
+    await page.screenshot({ path: `artifacts/ci-usage-${label}.png`, fullPage: true });
+    await page.getByRole('button', { name: /Remove the filter Repository/ }).click();
+    await page.getByRole('button', { name: 'Started by' }).click();
+    await page.getByRole('link', { name: 'fixture-author' }).waitFor();
+    for (const [path, heading, seen] of [['queue', 'CI overview', 'private-hotfix'], ['workflows', 'Workflow files', 'tests.yml'], ['failures', 'CI failures', 'Swift SDK build'], ['live', 'Live queue', 'waits']]) {
+      await page.goto(`${origin}/ci/${path}`);
+      await page.getByRole('heading', { name: heading, exact: true }).waitFor();
+      await page.getByText(seen).first().waitFor();
+      await fits(`/ci/${path}`);
+      await page.screenshot({ path: `artifacts/ci-${path}-${label}.png`, fullPage: true });
+    }
     await page.goto(origin + '/aws');
     await page.getByText('Worth a look').waitFor();
     const text = await page.locator('body').innerText();
@@ -280,6 +316,12 @@ try {
   const ciText = await anon.locator('body').innerText();
   assert.ok(ciText.includes('macOS host 1') && ciText.includes('Linux host 1 · light pool') && !ciText.includes('mac-runner-fixture') && !ciText.includes('fixture.lan') && !/r730|proxmox3/.test(ciText), 'public CI anonymised');
   await anon.screenshot({ path: 'artifacts/ci-public.png', fullPage: true });
+  for (const path of ['queue', 'usage?by=file', 'workflows', 'failures', 'live']) {
+    await anon.goto(`${origin}/ci/${path}`);
+    await anon.getByText('Public view').waitFor();
+    await anon.waitForFunction(() => !document.body.innerText.includes('Loading…'));
+    assert.ok(!/private-hotfix|fixture-author|v5-dev|fixture-runner/.test(await anon.locator('body').innerText()), `public /ci/${path} names no private repository, person, branch or runner`);
+  }
   await anon.goto(origin + '/aws');
   await anon.getByText('Running instances by network').waitFor();
   await anon.getByText('above baseline').waitFor();
