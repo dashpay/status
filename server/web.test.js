@@ -1015,14 +1015,14 @@ test('data transfer out: figures for everybody; instances and peer addresses for
   const put = (w) => { mkdirSync(join(w.dataDir, 'aws'), { recursive: true }); writeFileSync(join(w.dataDir, 'aws', 'egress.json'), JSON.stringify(report)); };
   const isPublic = async (response, who) => {
     assert.equal(response.status, 200, who);
-    assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['no-store', 'Cookie'], who);
+    assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['no-store', 'Cookie, Accept-Encoding'], who);
     const text = await response.text(), body = JSON.parse(text);
     assert.deepEqual([body.public, body.groups.length, body.groups[0].group, body.groups[0].state, body.groups[0].ratio, body.groups[0].daily.length, body.incomplete], [true, 1, 'testnet', 'above', 3.06, 15, 1], who);
     for (const leak of private_) assert.ok(!text.includes(leak), `${who}: leaked ${leak}`);
   };
   const isFull = async (response, who) => {
     assert.equal(response.status, 200, who);
-    assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie'], who);
+    assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie, Accept-Encoding'], who);
     const body = await response.json();
     assert.deepEqual([body.public, body.groups[0].top[0].id, body.peers[0].address, body.peers[0].client, body.peers[0].candidate, body.errors[0].error], [false, 'i-0123456789abcdef0', '203.0.113.7', 'opentxs:3.2.1', true, 'AccessDenied'], who);
   };
@@ -1231,12 +1231,12 @@ test('block list: an administrator blocks and unblocks; the triage worker blocks
     // ---- who reads what ----
     for (const [who, reader] of [['the worker', asWorker], ['the incident reader', bot(w, readToken)], ['an administrator', w.req], ['an admin API token', adminToken]]) {
       const response = await reader('/api/aws/blocks'), full = await response.json();
-      assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie'], who);
+      assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie, Accept-Encoding'], who);
       assert.deepEqual([full.public, full.count, full.max, full.blocks.map((b) => [b.address, b.by, b.incident, b.inPlace, b.acls]), full.applied], [false, 1, 12, [[taker, { worker: 'infraclaw' }, incident, 0, 0]], null], who);
     }
     for (const [who, reader] of [['a visitor', bot(w)], ['an invented token', bot(w, 'x'.repeat(40))], ['a viewer token', viewerToken], ['a member who is no administrator', member.req]]) {
       const response = await reader('/api/aws/blocks'), text = await response.text();
-      assert.deepEqual([response.status, response.headers.get('cache-control'), response.headers.get('vary')], [200, 'no-store', 'Cookie'], who);
+      assert.deepEqual([response.status, response.headers.get('cache-control'), response.headers.get('vary')], [200, 'no-store', 'Cookie, Accept-Encoding'], who);
       assert.deepEqual(JSON.parse(text), who.startsWith('a member') ? { public: true, count: 0 } : { public: true, count: 1 }, who);
     }
 
@@ -1582,4 +1582,58 @@ test('one address holds a bounded number of live streams, and gets them back whe
     await w.login();
     assert.equal((await stream()).status, 200, 'a signed-in stream is not refused for the visitors\' two');
   } finally { for (const s of open) s.abort(); w.close(); }
+});
+
+test('CI: viewers with the same access share one summary until the next report; reporters are for administrators only', async () => {
+  const w = await start(9920871, [{ id: 777, login: 'other-admin', role: 'admin', networks: ['*'] }]);
+  try {
+    let made = 0;
+    const summary = w.app.ci.summary;
+    w.app.ci.summary = (o) => { made++; return summary(o); };
+    const csrf = await w.login();
+    const read = async () => (await w.req('/api/ci')).json();
+    assert.deepEqual((await read()).reporters, []);
+    await read();
+    assert.equal(made, 1);
+    const created = await w.req('/api/ci/reporters', { method: 'POST', body: JSON.stringify({ label: 'mac' }), headers: { 'content-type': 'application/json', 'x-csrf-token': csrf } });
+    assert.equal(created.status, 201);
+    assert.deepEqual((await read()).reporters.map((r) => r.id), ['mac']);
+    const signedOut = async () => (await (await fetch(w.base + '/api/ci')).json()).hosts.length;
+    assert.deepEqual([(await read()).hosts.length, await signedOut()], [0, 0]);
+    const stream = await fetch(w.base + '/api/stream', { signal: AbortSignal.timeout(10_000) }), reader = stream.body.getReader();
+    const { token } = await created.json();
+    const report = { v: 1, host: { hostname: 'mac', os: 'macOS' }, runners: [], jobs: [] };
+    assert.equal((await w.req('/api/ci/report', { method: 'POST', body: JSON.stringify(report), headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` } })).status, 200);
+    for (let seen = ''; !seen.includes('event: ci\n');) seen += new TextDecoder().decode((await reader.read()).value);
+    await reader.cancel();
+    assert.deepEqual([(await read()).hosts.length, await signedOut()], [1, 1], 'a page that reloads for the event gets the report it announces');
+    // The same account a moment later, no longer an administrator: the answer kept for administrators is not for it.
+    const settingsFile = join(w.dataDir, 'settings.json'), settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
+    const roles = (role) => { for (const o of settings.operators) if (o.id === 9920871) Object.assign(o, { role, networks: ['*'] }); writeFileSync(settingsFile, JSON.stringify(settings)); };
+    roles('viewer');
+    await w.req('/api/overview');
+    const member = await read();
+    assert.deepEqual([member.public, member.hosts.length, member.reporters], [undefined, 1, undefined]);
+    roles('admin');
+    await w.req('/api/overview');
+    assert.equal((await w.req('/api/ci/reporters/mac', { method: 'DELETE', headers: { 'x-csrf-token': csrf } })).status, 200);
+    assert.deepEqual((await read()).reporters, []);
+    const anonymous = await (await fetch(w.base + '/api/ci')).json();
+    assert.deepEqual([anonymous.public, anonymous.reporters], [true, undefined]);
+  } finally { w.close(); }
+});
+
+test('large answers are compressed; a live stream is not and arrives at once', async () => {
+  const w = await start();
+  try {
+    const encoding = async (path, accept) => (await fetch(w.base + path, { headers: { 'accept-encoding': accept } })).headers.get('content-encoding');
+    assert.equal(await encoding('/api/overview', 'gzip'), 'gzip');
+    assert.equal(await encoding('/api/overview', 'identity'), null);
+    assert.equal((await (await fetch(w.base + '/api/overview', { headers: { 'accept-encoding': 'gzip' } })).json()).networks.length, 2);
+    const stream = await fetch(w.base + '/api/stream', { headers: { 'accept-encoding': 'gzip, br' }, signal: AbortSignal.timeout(5000) });
+    assert.equal(stream.headers.get('content-encoding'), null);
+    const reader = stream.body.getReader();
+    assert.match(new TextDecoder().decode((await reader.read()).value), /^retry: 3000/);
+    await reader.cancel();
+  } finally { w.close(); }
 });
