@@ -734,8 +734,7 @@ repository the web process asks GitHub once: for the jobs of the run's attempt
 and for the pull request, and, unless those two already show that the pull
 request still stands for the run, for when the attempt began, for the pushes
 to the pull request's branch (in the fork, for a fork's pull request) and for
-the job's error annotations. That is two to five requests as a rule, out of the
-hourly budget, for failed jobs only.
+the job's error annotations.
 
 The pull request has **moved on** when it was closed, merged or not, or when a
 push took its branch off the run's commit and the branch was still somewhere
@@ -745,10 +744,16 @@ attempt of the run began, and
 - before the job started, whatever the job is and however it failed; or
 - while the job was running and before its failing step began, and the job
   says so itself: an error annotation that reads `This PR run has been
-  superseded` (`SUPERSEDED_SAID` in `server/ci.js`). The selector's check is
-  its third step, some twenty seconds into the job, and a merge can fall into
-  those seconds. Any other job that was already running may have failed for a
-  reason of its own, and is filed.
+  superseded` (`SUPERSEDED_SAID` in `server/ci.js`), followed by nothing but
+  further error lines up to the line on which the process exited. The
+  selector's check is its third step, some twenty seconds into the job, and a
+  merge can fall into those seconds. Any other job that was already running
+  may have failed for a reason of its own, and is filed. (GitHub numbers an
+  annotation's line within one step's log and does not name the step. So the
+  sentence is tied to "the last thing printed before a command failed", which
+  is as near to "the step that failed said it" as GitHub's record goes: the
+  sentence printed among other output, with the job failing later, does not
+  count.)
 
 Everything else stays a fault, and is filed as before:
 
@@ -760,27 +765,59 @@ Everything else stays a fault, and is filed as before:
   second, whatever the job says;
 - an attempt that began when the pull request had already moved on, which runs
   on purpose: a workflow for `pull_request` with `types: [closed]`, a label
-  put on a closed pull request, a re-run somebody asked for afterwards;
+  put on a closed pull request, a re-run somebody asked for afterwards. Where
+  GitHub does not say when the attempt began, the failure is filed;
 - a pull request that was closed and is open again, and a branch that was back
   at the run's commit when the step began;
+- a pull request that is open at another commit in a fork that was deleted:
+  its pushes cannot be asked for;
+- a job whose record at GitHub cannot be told from another's. The runner's
+  report is matched to GitHub's job by name, runner and a start within three
+  minutes (the runner's clock against GitHub's). No such job, GitHub not
+  calling it a failure, or two that fit: filed;
 - runs of any other event (`push`, `pull_request_target`, `merge_group`, a
   schedule), and repositories that are not public: they are not asked about;
-- whatever GitHub does not answer: an error, a request budget that is nearly
-  used up (the questions stop with the others while fewer than 200 are left
-  this hour), a job GitHub does not list as failed, a push that is not among
-  the last hundred on the branch.
+- whatever GitHub does not answer: an error, a request that hangs or is
+  refused, too few requests left this hour, a push that is not among the last
+  hundred on the branch.
 
-The answer takes a minute or so. While it is on its way the failure is not
-filed: for at most five minutes after the job ended, and only when the last
-round of questions went through (GitHub answered what it was asked, and no
-earlier question is waiting for another try) and is no more than ten minutes
-old. So while GitHub cannot be asked, every failure is filed at once. Such a
-question is asked again, after one more minute each time and eight times in
-all (a round that asked nothing for lack of requests is not counted), and if
-the answer comes after all, the case is closed as `superseded_run`. The failed
-jobs of ten runs are asked about in a minute, newest first. The answers are
-kept with the job timings in `data/ci/github.json`; the incident sidecar reads
-them there and asks GitHub nothing.
+**Known and accepted.** Two things follow from the first rule, and both are
+meant:
+
+- Whoever can close a pull request or push to its branch can keep failures of
+  that pull request's own jobs from being filed, by doing so before the job
+  starts. A run that damages a runner on its way then shows as
+  `Failed · superseded` on the CI page, and through what the damage itself
+  trips: the runner, disk and pool faults, which do not depend on any job.
+- A job that starts after its pull request moved on is dismissed however it
+  fails, also when what failed was the runner under it (no disk, no network,
+  a lost runner) and not the job. Those failures are left to the same runner,
+  disk and pool faults, and to the next job that is not superseded.
+
+**Waiting for the answer.** The answer takes a minute or so. While it is on its
+way the failure is not filed: for at most five minutes after the job ended, and
+only when the last round of questions went through and is no more than ten
+minutes old. A question GitHub did not answer stops every failure from waiting
+for the five minutes after it was last asked, and is asked again, after one
+more minute each time and eight times in all (a round that asked nothing for
+lack of requests is not counted). So while GitHub cannot be asked, failures are
+filed at once; if the answer comes after all, the case is closed as
+`superseded_run`. (Such a case opens no incident when it ends within triage's
+three minutes.) A question whose job is more than a day old is over, answered
+or not. The web process logs one line when failures stop waiting and one when
+they wait again, both beginning `ci superseded:`.
+
+**What it costs.** A failed job takes two requests when its pull request still
+stands for the run (shared by the failed jobs of that run), and up to five when
+it does not. A round, once a minute, makes at most twenty, newest job first,
+and ends at the third question GitHub fails to answer; what is left waits for
+the next round. The questions stop while fewer than 1,000 requests are left
+this hour: the job timings and the queue poll go on until 200 are left. The
+jobs of a run are listed once in a minute, for these questions and the timings
+together. The answers are kept with the job timings in `data/ci/github.json`
+(`superseded`, by job; an entry with `error` is a question GitHub did not
+answer) for two days; the incident sidecar reads them there and asks GitHub
+nothing.
 
 On the CI page such a job reads `Failed · superseded` for signed-in members,
 with the pull request and the time in its tooltip. It still counts as a failed

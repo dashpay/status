@@ -35,12 +35,25 @@ const RUN_PAGE = 100;
 // of questions went through and is no older than SUPERSEDED_ALIVE_MS.
 const SUPERSEDED_WAIT_MS = 5 * 60_000;
 const SUPERSEDED_ALIVE_MS = 10 * 60_000;
-// While GitHub fails, or does not list the job as failed yet, it is asked again: this often in all.
+// A question GitHub did not answer keeps every failure from waiting, for this long after it was last asked.
+const SUPERSEDED_ERROR_MS = 5 * 60_000;
+// While GitHub fails, or lists the job as still running, it is asked again: this often in all.
 const SUPERSEDED_TRIES = 8;
-const SUPERSEDED_RUNS_PER_TICK = 10;
+// Requests one round of these questions may make (a round a minute). A failed job costs two when
+// its pull request still stands for the run (the run's jobs and the pull request, shared by the
+// jobs of one run) and up to five when it does not, so a round answers four to ten runs, where some
+// dozens of jobs fail in an ordinary day. At the worst that is 1,200 of the hour's 5,000 requests.
+const SUPERSEDED_REQUESTS_PER_TICK = 20;
+// The questions stop while fewer requests than this are left this hour. The job timings and the
+// queue poll go on down to 200: what waits for a runner matters more than this.
+const SUPERSEDED_FLOOR = 1000;
+// A round ends at the third question GitHub fails to answer: each may have taken a whole timeout.
+const SUPERSEDED_ERRORS_PER_TICK = 3;
 // What a job says, as an error annotation, when it refuses a run its pull request has left
 // behind: the runner image selector of dashpay/platform (.github/scripts/runner-image.py).
 const SUPERSEDED_SAID = ['This PR run has been superseded'];
+// What the runner adds as the last error of a step whose command failed.
+const EXITED = /^Process completed with exit code \d+\.$/;
 const PULL_REF = /^refs\/pull\/([1-9]\d{0,8})\/merge$/;
 const SHA = /^[0-9a-f]{40,64}$/;
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
@@ -111,7 +124,8 @@ function cleanReport(b) {
 }
 
 // runningJobs: runner name -> the job it runs now, from the org Actions queue (ci-queue.js).
-export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = null, runningJobs = () => new Map(), log = () => {} }) {
+// timeoutMs: how long one request to GitHub may take.
+export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = null, runningJobs = () => new Map(), log = () => {}, timeoutMs = 15_000 }) {
   const dir = join(dataDir, 'ci');
   const dirs = { hosts: join(dir, 'hosts'), jobs: join(dir, 'jobs') };
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true });
@@ -214,12 +228,13 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
   let gh = readJSON(githubPath, { runs: {}, queue: null, rate: null });
   // A file written before failed jobs of pull requests were asked about has none.
   if (!gh.superseded || typeof gh.superseded !== 'object') gh.superseded = {};
-  async function api(path) {
-    if (gh.rate && gh.rate.remaining < 200 && gh.rate.reset * 1000 > clock()) throw new Error('GitHub rate limit low; waiting for reset');
+  // `floor`: the requests that must be left this hour for this one to be made.
+  async function api(path, floor = 200) {
+    if (gh.rate && gh.rate.remaining < floor && gh.rate.reset * 1000 > clock()) throw new Error('GitHub rate limit low; waiting for reset');
     const r = await fetcher(`https://api.github.com${path}`, {
       headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'dash-status', 'X-GitHub-Api-Version': '2022-11-28',
         ...(github ? { Authorization: `Basic ${Buffer.from(`${github.id}:${github.secret}`).toString('base64')}` } : {}) },
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const remaining = r.headers.get('x-ratelimit-remaining'), reset = r.headers.get('x-ratelimit-reset');
     if (remaining != null && reset != null) gh.rate = { remaining: Number(remaining), reset: Number(reset) };
@@ -228,15 +243,27 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     return r.json();
   }
   const compactJob = (j) => ({ id: j.id, name: String(j.name || '').slice(0, 300), status: j.status, conclusion: j.conclusion, createdAt: j.created_at, startedAt: j.started_at, completedAt: j.completed_at, runner: j.runner_name || null, labels: (j.labels || []).slice(0, 10), url: j.html_url });
-  async function runJobs(repo, runId, attempt, shape = compactJob) {
-    const out = [];
-    for (let page = 1; page <= 3; page++) {
-      const v = await api(`/repos/${repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
-      if (!v) return null;
-      out.push(...(v.jobs || []).map(shape));
-      if ((v.jobs || []).length < 100) break;
+  // The jobs of a run's attempt as GitHub lists them, or null when it is gone. One listing serves a whole
+  // tick: the questions about failed jobs and the timings want the same one. `get`: who pays for the requests.
+  let listings = new Map();
+  function runJobs(repo, runId, attempt, get = api) {
+    const key = `${repo}#${runId}#${attempt}`;
+    if (!listings.has(key)) {
+      const asked = (async () => {
+        const out = [];
+        for (let page = 1; page <= 3; page++) {
+          const v = await get(`/repos/${repo}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
+          if (!v) return null;
+          out.push(...(v.jobs || []));
+          if ((v.jobs || []).length < 100) break;
+        }
+        return out;
+      })();
+      listings.set(key, asked);
+      // One that failed is asked for again by whoever wants it next.
+      asked.catch(() => { if (listings.get(key) === asked) listings.delete(key); });
     }
-    return out;
+    return listings.get(key);
   }
   // The job of GitHub's list that a ledger job is: on the same runner where both name one, and
   // started within three minutes of it (the runner's clock against GitHub's). The nearest wins.
@@ -274,7 +301,7 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     for (const [k, j] of due) {
       const e = gh.runs[k] || { attempts: 0 };
       try {
-        const all = await runJobs(j.repo, j.runId, j.attempt || 1);
+        const all = (await runJobs(j.repo, j.runId, j.attempt || 1))?.map(compactJob);
         // Only jobs our runners ran are kept: timing and served label sets.
         gh.runs[k] = all ? { fetchedAt: now, attempts: e.attempts + 1, complete: all.every((x) => x.status === 'completed'), jobs: all.filter((x) => isOurs(x.runner)) } : { fetchedAt: now, attempts: e.attempts + 1, missing: true };
       } catch (err) {
@@ -352,44 +379,70 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
   // push took its branch off the run's commit and left it elsewhere,
   //   - after this attempt of the run began and before the job started; or
   //   - while the job was running, before its failing step began, and the job
-  //     says so itself (SUPERSEDED_SAID). A job that was already running may as
-  //     well have failed for a reason of its own.
-  // The job's name is never read, and its word alone never counts: any run can
-  // print that sentence, and only GitHub knows the pull request. Public
+  //     says so itself (saidSo). A job that was already running may as well
+  //     have failed for a reason of its own.
+  // The job's name is never what decides, and its word alone never counts: any
+  // run can print that sentence, and only GitHub knows the pull request. Public
   // repositories only, as everything asked here. A job GitHub cannot be asked
-  // about is not superseded.
+  // about, or whose record cannot be told from another's, is not superseded.
   const pullOf = (j) => (j.result === 'Failed' && j.event === 'pull_request' && j.visibility === 'public' && j.repo && j.runId ? Number(PULL_REF.exec(j.ref || '')?.[1]) || null : null);
   const supersededKey = (j) => `${runKey(j)}|${j.runnerName || j.runner}|${j.start}`;
   const utc = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
   // The first step that failed says when the failure began. A job without one (its runner was lost) failed when it started.
   const failedJob = (j) => ({ ...compactJob(j), headSha: j.head_sha, failedAt: (Array.isArray(j.steps) ? j.steps : []).find((s) => s?.conclusion === 'failure')?.started_at || j.started_at });
-  // `asked`: the answers of this round, so that two failed jobs of one run ask once.
-  // Null: GitHub does not list the job as failed yet.
-  async function supersededBy(j, pull, asked) {
+  // The records of GitHub's list that can be a ledger job: the same name, the same runner, started within
+  // three minutes of it (the runner's clock against GitHub's). On a runner that is kept, two jobs of one run
+  // can be a minute apart: without the name, one would be taken for the other, and its answer with it.
+  function recordsOf(j, listed) {
+    const start = Date.parse(j.start);
+    return listed.filter((g) => g.name === j.name && g.startedAt && (!j.runnerName || g.runner === j.runnerName) && Math.abs(Date.parse(g.startedAt) - start) < 180_000);
+  }
+  // Whether a job's error annotations say that it refused the run, and that this is what it ended on: the
+  // sentence, and after it nothing but further error lines up to the line on which the process exited.
+  // GitHub numbers these lines within one step's log and does not name the step, so this is as near to
+  // "the step that failed said so" as its record goes: an error printed among other output is not followed
+  // by the exit, and does not count. (Twenty lines at most are looked through: the selector has one or two.)
+  function saidSo(notes) {
+    const errors = (Array.isArray(notes) ? notes : []).filter((a) => a?.annotation_level === 'failure' && typeof a.message === 'string' && Number.isSafeInteger(a.start_line));
+    const at = (path, line) => errors.some((a) => a.path === path && a.start_line === line);
+    return errors.some((said) => SUPERSEDED_SAID.includes(said.message.trim()) && errors.some((exit) => EXITED.test(exit.message.trim()) && exit.path === said.path
+      && exit.start_line > said.start_line && exit.start_line - said.start_line <= 20
+      && Array.from({ length: exit.start_line - said.start_line - 1 }, (_, n) => said.start_line + 1 + n).every((line) => at(said.path, line))));
+  }
+  // `asked`: the answers of this round, so that two failed jobs of one run ask once. `get`: this round's requests.
+  // Null: GitHub has the job, and not as finished yet.
+  async function supersededBy(j, pull, asked, get) {
     const once = (what, ask) => { if (!asked.has(what)) asked.set(what, ask()); return asked.get(what); };
     const attempt = j.attempt || 1;
-    const listed = await once(`jobs ${runKey(j)}`, () => runJobs(j.repo, j.runId, attempt, failedJob));
+    const listed = await once(`jobs ${runKey(j)}`, async () => (await runJobs(j.repo, j.runId, attempt, get))?.map(failedJob));
     if (!listed) return { done: true }; // the run is gone
-    const g = sameJob(j, listed.filter((x) => x.status === 'completed' && x.conclusion === 'failure'));
-    const startedAt = Date.parse(g?.startedAt), failedAt = Date.parse(g?.failedAt);
-    if (!g || !SHA.test(g.headSha || '') || !Number.isFinite(startedAt) || !Number.isFinite(failedAt)) return null;
-    const pr = await once(`pull ${j.repo}#${pull}`, () => api(`/repos/${j.repo}/pulls/${pull}`));
+    // Not in the list, or more than one record that could be this job's: nothing says which answer is its own.
+    const records = recordsOf(j, listed);
+    if (records.length !== 1) return { done: true };
+    const g = records[0];
+    if (g.status !== 'completed') return null;
+    const startedAt = Date.parse(g.startedAt), failedAt = Date.parse(g.failedAt);
+    // What GitHub does not call a failure (cancelled, say) it has no failing step for.
+    if (g.conclusion !== 'failure' || !SHA.test(g.headSha || '') || !Number.isFinite(failedAt)) return { done: true };
+    const pr = await once(`pull ${j.repo}#${pull}`, () => get(`/repos/${j.repo}/pulls/${pull}`));
     if (!pr) return { done: true };
     const closedAt = Date.parse(pr.closed_at), closed = closedAt < failedAt;
+    // A fork that was deleted leaves no repository: where its branch went cannot be asked.
     const head = pr.head || {}, headRepo = repoOf(head.repo?.full_name);
     // Not closed by then, and at the run's commit now (or nothing says where its branch is): the pull request still stands for the run.
     if (!closed && (!SHA.test(head.sha || '') || head.sha === g.headSha || !headRepo || typeof head.ref !== 'string' || !head.ref)) return { done: true };
     // Left behind means the run was there first. What began when the pull request had already moved on runs on
     // purpose: a workflow for `types: [closed]`, a label put on a closed pull request, a re-run somebody asked for.
-    const run = await once(`attempt ${runKey(j)}`, () => api(`/repos/${j.repo}/actions/runs/${j.runId}/attempts/${attempt}`));
-    const beganAt = Date.parse(run?.run_started_at || run?.created_at);
+    // Only the attempt's own start says so (a re-run keeps the run's creation time): without it, a fault.
+    const run = await once(`attempt ${runKey(j)}`, () => get(`/repos/${j.repo}/actions/runs/${j.runId}/attempts/${attempt}`));
+    const beganAt = Date.parse(run?.run_started_at);
     if (!Number.isFinite(beganAt)) return { done: true };
     let moved = null;
     if (closed) moved = beganAt < closedAt ? { how: pr.merged_at ? 'merged' : 'closed', at: closedAt } : null;
     else {
       // Open at that moment. Its branch (in the fork, for a fork's pull request) had moved on when, between the
       // attempt's beginning and the failure, a push took it off the run's commit and the last push left it elsewhere.
-      const activity = await once(`pushes ${headRepo} ${head.ref}`, () => api(`/repos/${headRepo}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`));
+      const activity = await once(`pushes ${headRepo} ${head.ref}`, () => get(`/repos/${headRepo}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`));
       const pushes = (Array.isArray(activity) ? activity : []).map((a) => ({ at: Date.parse(a?.timestamp), from: a?.before, to: a?.after }))
         .filter((a) => a.at > beganAt && a.at < failedAt).sort((a, b) => b.at - a.at);
       const left = pushes.find((a) => a.from === g.headSha);
@@ -399,41 +452,61 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     const superseded = { done: true, how: moved.how, pull, since: utc(moved.at) };
     // The job had not started yet: it ran for a pull request that had moved on, whatever it is.
     if (moved.at < startedAt) return superseded;
-    // It was running. Its own word decides, beside GitHub's: an error annotation with the sentence.
-    const notes = Number.isSafeInteger(g.id) ? await once(`notes ${j.repo}#${g.id}`, () => api(`/repos/${j.repo}/check-runs/${g.id}/annotations?per_page=100`)) : null;
-    const said = (Array.isArray(notes) ? notes : []).some((a) => a?.annotation_level === 'failure' && typeof a.message === 'string' && SUPERSEDED_SAID.includes(a.message.trim()));
-    return said ? superseded : { done: true };
+    // It was running. Its own word decides, beside GitHub's.
+    const notes = Number.isSafeInteger(g.id) ? await once(`notes ${j.repo}#${g.id}`, () => get(`/repos/${j.repo}/check-runs/${g.id}/annotations?per_page=100`)) : null;
+    return saidSo(notes) ? superseded : { done: true };
   }
-  // Newest first, the failed jobs of SUPERSEDED_RUNS_PER_TICK runs a round (the jobs of one run
-  // share its questions). An answer is kept, whichever it is. True when one was added.
+  // Whether failed jobs of pull requests are kept back for their answer, in the log when it changes.
+  let holding = null;
+  function hold(on, why) {
+    if (on === holding) return;
+    holding = on;
+    log(on ? 'ci superseded: GitHub answers; a failed job of a pull request waits for its answer, five minutes at most'
+      : `ci superseded: GitHub was not asked or did not answer (${why}); failed jobs of pull requests are filed without waiting`);
+  }
+  // One round of questions, newest job first, SUPERSEDED_REQUESTS_PER_TICK requests at most. An answer
+  // is kept, whichever it is. True when the file has something new.
   async function checkSuperseded(jobs) {
-    const now = clock(), asked = new Map(), runs = new Set();
-    let changed = false, failed = false;
+    const now = clock(), asked = new Map(), current = new Set();
+    let changed = false, left = SUPERSEDED_REQUESTS_PER_TICK, errors = 0, stopped = false;
+    const get = (path) => {
+      if (left <= 0) throw Object.assign(new Error('enough questions for this round'), { full: true });
+      left--;
+      return api(path, SUPERSEDED_FLOOR);
+    };
     for (const j of jobs) {
       const pull = pullOf(j);
       // The producer looks at failures of the last day.
       if (!pull || !(now - Date.parse(j.end) < DAY)) continue;
       const k = supersededKey(j), e = gh.superseded[k];
+      current.add(k);
       // Asked again after one more minute each time (the rounds are a minute apart, give or take).
-      if (e?.done || (e && now - e.at < (e.tries - 1) * 60_000 - 10_000)) continue;
-      if (!runs.has(runKey(j)) && runs.size >= SUPERSEDED_RUNS_PER_TICK) continue;
-      runs.add(runKey(j));
+      if (stopped || e?.done || (e && now - e.at < (e.tries - 1) * 60_000 - 10_000)) continue;
       const tries = (e?.tries || 0) + 1;
       try {
-        gh.superseded[k] = { ...((await supersededBy(j, pull, asked)) || { tries, done: tries >= SUPERSEDED_TRIES }), at: now };
+        gh.superseded[k] = { ...((await supersededBy(j, pull, asked, get)) || { tries, done: tries >= SUPERSEDED_TRIES }), at: now };
       } catch (err) {
-        failed = true;
+        // The round's requests are used up: the rest is asked in the next one, and nothing is held against this job.
+        if (err.full) { stopped = true; continue; }
         // Out of requests for this hour: nothing was asked, so it does not count as a try.
         const limited = /rate limit/.test(err.message);
         gh.superseded[k] = { at: now, tries: limited ? tries - 1 : tries, done: !limited && tries >= SUPERSEDED_TRIES, error: String(err.message).slice(0, 200) };
-        if (limited) { changed = true; break; }
+        // GitHub is out of requests or does not answer (a request that hangs takes its whole timeout): no use asking on.
+        if (limited || ++errors >= SUPERSEDED_ERRORS_PER_TICK) stopped = true;
       }
       changed = true;
     }
-    for (const [k, e] of Object.entries(gh.superseded)) if (!(now - e?.at <= 2 * DAY)) delete gh.superseded[k];
-    // When the last round went through: GitHub answered what it was asked, and no earlier question is
-    // still waiting for a second try. Otherwise nothing says so, and no failure is kept back.
-    if (failed || Object.values(gh.superseded).some((e) => !e.done && e.error)) delete gh.supersededAt; else gh.supersededAt = now;
+    for (const [k, e] of Object.entries(gh.superseded)) {
+      // An answer goes with its job: two days after it was last asked for, it is dropped.
+      if (!(now - e?.at <= 2 * DAY)) { delete gh.superseded[k]; changed = true; }
+      // A question whose job has left the day, or the ledger, is not asked again: it is over, answered or not.
+      else if (!e.done && !current.has(k)) { e.done = true; changed = true; }
+    }
+    // Failures are kept back only when this round went through and no question failed in the last minutes: then
+    // GitHub answers, and an answer is on its way. An error that is older says nothing of GitHub now.
+    const unanswered = Object.values(gh.superseded).find((e) => e.error && now - e.at < SUPERSEDED_ERROR_MS);
+    if (unanswered) delete gh.supersededAt; else gh.supersededAt = now;
+    hold(!unanswered, unanswered?.error);
     return changed;
   }
   // What the producer and the page are told of a failed job: `superseded` once GitHub said so, and
@@ -454,12 +527,14 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     try {
       const jobs = allJobs().sort((a, b) => b.start.localeCompare(a.start));
       // First, and saved at once: the producer keeps a failed job of a pull request back for this answer.
-      // Whatever goes wrong in it, the timings and the queue below are still read.
-      try { if (await checkSuperseded(jobs)) writeAtomic(githubPath, JSON.stringify(gh)); } catch (e) { delete gh.supersededAt; log('ci superseded:', e.message); }
+      // Whatever goes wrong in it, no failure waits, and the timings and the queue below are still read.
+      let asked = true;
+      try { asked = await checkSuperseded(jobs); } catch (e) { delete gh.supersededAt; hold(false, e.message); }
+      if (asked) writeAtomic(githubPath, JSON.stringify(gh));
       let changed = await enrich(jobs);
       if (clock() - lastQueue >= 2 * 60_000) { lastQueue = clock(); await pollQueue(jobs); changed = true; }
       if (changed) writeAtomic(githubPath, JSON.stringify(gh));
-    } catch (e) { log('ci github:', e.message); } finally { ticking = false; }
+    } catch (e) { log('ci github:', e.message); } finally { ticking = false; listings = new Map(); } // a listing is a minute's truth
   }
 
   // ---- summary -------------------------------------------------------------
