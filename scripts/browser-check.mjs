@@ -404,6 +404,69 @@ try {
       writeBoard();
       await heldFaults.waitFor({ state: 'detached', timeout: 20_000 });
       assert.match(await network.innerText(), /private-insight[\s\S]*private core is not running/);
+      // One node of the network set apart, with the network itself on Repair:
+      // an administrator gives the node a row of its own under its network,
+      // with no Repair to choose. Its fault stays in the incident, marked, and
+      // "Inherit" clears the row again.
+      board.issues.push(fault('soak', 'network', 'testnet', 'hp-masternode-2', 'host_health', 'warning', { reasons: ['private drive is behind'] }));
+      writeBoard();
+      const soakFault = network.locator('li', { hasText: 'private drive is behind' });
+      await soakFault.waitFor({ timeout: 20_000 });
+      await page.locator('[data-scopes-toggle]').click();
+      const networkRow = page.locator('[data-policy-row="network:testnet"]');
+      await networkRow.getByRole('button', { name: 'Repair', exact: true }).click();
+      await networkRow.locator('button[aria-pressed="true"]', { hasText: 'Repair' }).waitFor({ timeout: 10_000 });
+      const adder = page.locator('[data-node-add="testnet"]');
+      await adder.getByLabel('Node of testnet', { exact: true }).selectOption('hp-masternode-2');
+      // The console refuses (an end time that is past): what was chosen stays in the form, to be corrected.
+      const endTime = adder.getByLabel('End time for the node of testnet', { exact: true });
+      await endTime.fill('2020-01-01T00:00');
+      await adder.getByRole('button', { name: 'Set' }).click();
+      await page.locator('[data-policy-controls]').getByText('must be a time within the next year').waitFor({ timeout: 10_000 });
+      assert.deepEqual([await adder.getByLabel('Node of testnet', { exact: true }).inputValue(), await endTime.inputValue()], ['hp-masternode-2', '2020-01-01T00:00'], 'a refusal does not empty the form');
+      assert.equal(await page.locator('[data-policy-row="network:testnet:node:hp-masternode-2"]').count(), 0);
+      await endTime.fill('');
+      await adder.getByRole('button', { name: 'Set' }).click();
+      const nodeRow = page.locator('[data-policy-row="network:testnet:node:hp-masternode-2"]');
+      await nodeRow.waitFor({ timeout: 10_000 });
+      assert.equal(await adder.getByLabel('Node of testnet', { exact: true }).inputValue(), '', 'taken: the form is empty again');
+      assert.deepEqual(await nodeRow.getByRole('button').allInnerTexts(), ['Inherit (Repair)', 'Mute', 'Observe'], 'a node is never set to Repair by itself');
+      assert.equal(await nodeRow.getByRole('button', { name: 'Observe', exact: true }).getAttribute('aria-pressed'), 'true');
+      assert.equal(await adder.locator('option[value="hp-masternode-2"]').count(), 0, 'a node that has a row is not offered a second one');
+      // What the page says of repair has to hold whichever worker reads the answer, and the page cannot know which:
+      // it says what each of the two is told. With the switch off both are told the same, and one word does.
+      const told = network.locator('[data-incident-apart]');
+      await told.waitFor({ timeout: 10_000 });
+      assert.match(await told.innerText(), /hp-masternode-2 \(observe\)[\s\S]*apart\.fixing, which is off: it looks and repairs nothing[\s\S]*goes by fixing, which is off: it repairs nothing on this network\./);
+      assert.deepEqual([await network.locator('[data-fixing-rest]').count(), await network.locator('summary .tag', { hasText: /^observe$/ }).count()], [0, 1]);
+      // The switch on: the rest may be repaired by a worker that leaves the node out, and by no other.
+      page.once('dialog', (dialog) => dialog.accept());
+      await page.locator('[data-repair-switch]').click();
+      await network.locator('[data-fixing-rest]').waitFor({ timeout: 10_000 });
+      assert.deepEqual([await network.locator('[data-fixing-rest]').innerText(), await network.locator('[data-fixing-plain]').innerText()],
+        ['repair on for the rest, for a worker that leaves the nodes set apart out', 'observe for a worker that does not']);
+      assert.ok(!/repair on(?! for the rest, for a worker)/.test(await network.locator('summary').innerText()), 'nowhere a bare "repair on" for this incident');
+      assert.match(await page.locator('[data-policy-held]').innerText(), /With a node set apart, testnet is repaired only by a triage worker that leaves such nodes out; one that knows nothing of them repairs nothing there\./);
+      assert.match(await told.innerText(), /apart\.fixing, which is on: it repairs the rest and changes nothing on these nodes[\s\S]*goes by fixing, which is off: it repairs nothing on this network, the rest included/);
+      await page.screenshot({ path: 'artifacts/remediation-node-row-switch-on.png', fullPage: true });
+      page.once('dialog', (dialog) => dialog.accept());
+      await page.locator('[data-repair-switch]').click();
+      await network.locator('[data-fixing-rest]').waitFor({ state: 'detached', timeout: 10_000 });
+      assert.match(await soakFault.innerText(), /hp-masternode-2[\s\S]*private drive is behind[\s\S]*set apart: looked at, never repaired/);
+      assert.equal(await network.locator('li', { hasText: 'set apart' }).count(), 1, 'only that node\'s fault is marked');
+      assert.deepEqual(JSON.parse(readFileSync(join(dataDir, 'remediation-control.json'), 'utf8')).policy.targets, { 'network:testnet': 'repair', 'network:testnet:node:hp-masternode-2': 'observe' });
+      await page.screenshot({ path: 'artifacts/remediation-node-row.png', fullPage: true });
+      await nodeRow.getByRole('button', { name: /^Inherit/ }).click();
+      await nodeRow.waitFor({ state: 'detached', timeout: 10_000 });
+      await network.locator('[data-incident-apart]').waitFor({ state: 'detached', timeout: 10_000 });
+      assert.equal(await adder.locator('option[value="hp-masternode-2"]').count(), 1);
+      assert.equal(await network.locator('li', { hasText: 'set apart' }).count(), 0);
+      await networkRow.getByRole('button', { name: /^Inherit/ }).click();
+      await networkRow.locator('button[aria-pressed="true"]', { hasText: 'Inherit' }).waitFor({ timeout: 10_000 });
+      await page.locator('[data-scopes-toggle]').click();
+      board.issues.splice(board.issues.findIndex((i) => i.id === 'soak'), 1);
+      writeBoard();
+      await soakFault.waitFor({ state: 'detached', timeout: 20_000 });
       // The worker reports on the job through its own token; the page follows without a reload.
       const jobId = await job.getAttribute('data-incident');
       assert.equal((await workerSays(jobId, { state: 'needs_you', summary: 'Private worker report: the build needs a maintainer', slack: { channel: 'C0C5QSM5FFG', ts: '1764237600.000100' } })).status, 200);

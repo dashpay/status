@@ -24,7 +24,7 @@ import { join } from 'node:path';
 import { readJSON, writeAtomic } from '../shared/settings.js';
 import { TITLES, wildcard } from './incidents.js';
 import { describe } from './remediation.js';
-import { defaultPolicy, resolveIssuePolicy } from './remediation-control.js';
+import { defaultPolicy, nodeRows, resolveIssuePolicy } from './remediation-control.js';
 
 const RANK = { info: 0, warning: 1, critical: 2 };
 const rank = (severity) => RANK[severity] ?? 1;
@@ -228,7 +228,9 @@ export function advance(previous, sorted, now, settleMs = 0) {
   // is unmuted, and for a visitor without an account it settles as any other.
   // `mutedKeys`: the incidents (by key) that have such a fault now. `mutedIds`:
   // such faults of a family of alarms, each of which is muted by itself: a
-  // muted sibling says nothing of an incident it was never part of.
+  // muted sibling says nothing of an incident it was never part of. The same
+  // for the fault of a node that is muted by its own row while its network is
+  // not (`mode.node`): the rest of the network's incident goes on without it.
   const pending = {}, groups = new Map(), mutedKeys = new Set(), mutedIds = new Set();
   for (const s of sorted) {
     if (s.pile !== 'new' && s.pile !== 'muted') continue;
@@ -241,7 +243,7 @@ export function advance(previous, sorted, now, settleMs = 0) {
     pending[id] = p;
     if (now - Date.parse(p.since) < settleMs) continue;
     const group = groupOf(s.issue), key = JSON.stringify(group.key);
-    if (s.pile === 'muted') { if (group.separate) mutedIds.add(id); else mutedKeys.add(key); continue; }
+    if (s.pile === 'muted') { if (group.separate || s.mode?.node) mutedIds.add(id); else mutedKeys.add(key); continue; }
     if (!groups.has(key)) groups.set(key, { group, items: [], modes: [] });
     // The severity that has held, not the one of this moment.
     groups.get(key).items.push({ ...s.issue, severity: p.level });
@@ -328,6 +330,11 @@ export function advance(previous, sorted, now, settleMs = 0) {
 // What an incident consists of, for telling "more of the same" from "something
 // else": the pattern an issue would be filed under, without its severity.
 const thingOf = (issue) => JSON.stringify({ ...groupOf(issue).exact, severity: undefined });
+
+// The network an incident is the incident of, or null for any other kind.
+const networkOf = (episode) => {
+  try { const key = JSON.parse(episode.key); return Array.isArray(key) && key.length === 2 && key[0] === 'network' && typeof key[1] === 'string' ? key[1] : null; } catch { return null; }
+};
 
 // What the worker has not been shown: an incident it has not reported on, or
 // one that has got worse or gained a different fault since the revision it
@@ -432,9 +439,11 @@ function project(issue, full) {
 // The store. `hooks` is the wake-hook module of the same process; `hook` is
 // the name of a hook with source "console" that the worker's listener waits
 // on. Without one configured nothing is woken and the worker's own timer finds
-// the incident a little later.
+// the incident a little later. `nodes` gives the names of a network's nodes as
+// the console has them, or null when it cannot say: what the row of a single
+// node is held against (`unknown` in view).
 export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = process.env.TRIAGE_HOOK || 'remediation', workersFile = process.env.TRIAGE_WORKERS_FILE,
-  control = () => ({ dispatch: 'off', policy: defaultPolicy() }), devnets = () => [], mainnets = () => [],
+  control = () => ({ dispatch: 'off', policy: defaultPolicy() }), devnets = () => [], mainnets = () => [], nodes = () => null,
   settleMs = Number(process.env.TRIAGE_SETTLE_SECONDS ?? SETTLE_SECONDS) * 1000, log = (entry) => console.info(JSON.stringify(entry)), onChange = () => {} } = {}) {
   if (!Number.isFinite(settleMs) || settleMs < 0 || settleMs > 3600_000) settleMs = SETTLE_SECONDS * 1000;
   const knownPath = join(dataDir, 'remediation-known.json'), triagePath = join(dataDir, 'remediation-triage.json');
@@ -464,7 +473,7 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
   // a request sorts nothing and writes nothing. The file watch and the timer in
   // the web process keep it current.
   let snapshot = null;
-  const memo = new Map();
+  const memo = new Map(), ended = new Set();
   const changed = () => { memo.clear(); onChange(); };
   const keep = (state, entries, triage, ctx) => {
     memo.clear();
@@ -473,6 +482,11 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
   };
   function refresh() {
     const now = clock(), state = incidentState(), ctx = policyCtx();
+    // The row of a node that has reached its end time is not in force any
+    // more (server/remediation-control.js). On record once, when a look first finds it so.
+    const expired = Array.isArray(ctx.control?.expired) ? ctx.control.expired : [];
+    for (const key of ended) if (!expired.includes(key)) ended.delete(key);
+    for (const key of expired) if (!ended.has(key)) { ended.add(key); log({ event: 'remediation-row-ended', key: str(key).slice(0, 220), at: iso(now) }); }
     let entries = loadKnown();
     const before = loadTriage();
     if (!fresh(state, now)) return keep(state, entries, before, ctx);
@@ -528,6 +542,24 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
     const settling = seen.filter((s) => pileSeen(s) === 'new' && waiting.has(s.issue.id)).length;
     const byId = new Map(sorted.map((s) => [s.issue.id, s]));
     const stateOf = (e) => (e.ledger && e.ledger.revision >= e.revision ? e.ledger.state : e.ledger ? 'worse' : 'new');
+    // The row of a node that names no node (`known: false`): the console has
+    // the nodes of that network (`nodes`), the name is not among them, and no
+    // open fault is that node's. Such a row sets nothing apart, so it must not
+    // hold its whole network back either; it is still listed, for the page to
+    // say so. When the console cannot say what nodes the network has (no
+    // state, or none in it) every row counts: a node that cannot be seen for
+    // a moment is not one that is not there.
+    const faulted = new Set(sorted.filter((s) => s.issue.domain === 'network' && s.issue.code === 'host_health').map((s) => `network:${str(s.issue.scope)}:node:${str(s.issue.target)}`));
+    const lists = new Map();
+    const namesOf = (network) => {
+      if (!lists.has(network)) {
+        let names = null;
+        try { names = nodes(network); } catch { /* as if it could not say */ }
+        lists.set(network, Array.isArray(names) && names.length ? names : null);
+      }
+      return lists.get(network);
+    };
+    const unknown = (row) => { const names = namesOf(row.network); return !!names && !names.includes(row.node) && !faulted.has(row.key); };
     const incident = (e) => {
       const mine = e.issues.map((id) => byId.get(id)).filter(Boolean);
       const current = mine.filter((s) => s.pile === 'new');
@@ -537,18 +569,39 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
       // and it reads worse while it is held. It is not filed again.
       const held = mine.filter((s) => s.pile === 'held').map((s) => ({ ...s, filed: filedAsCounted(e, s.issue, entries) }));
       const first = current[0] || held.find((s) => !s.filed), group = first ? groupOf(first.issue) : null;
-      const listed = (s) => ({ ...project(s.issue, true), ...(s.outgrown ? { outgrown: s.outgrown } : {}), ...(s.filed ? { filed: true } : {}) });
+      const answers = new Map();
+      const said = (issue) => answers.get(issue) || answers.set(issue, resolveIssuePolicy(activeControl, issue, ctx)).get(issue);
+      // `apart`: the fault of a node whose own row is stricter than its
+      // network's. It is looked at with the rest and is never repaired.
+      const listed = (s) => ({ ...project(s.issue, true), ...(s.outgrown ? { outgrown: s.outgrown } : {}), ...(s.filed ? { filed: true } : {}), ...(said(s.issue).node ? { apart: true } : {}) });
       // What the policy says of it: by the faults it has now (open, else held,
       // else muted and waiting for its thread), every one of them. With none
       // left, by what its last faults asked (`asked`), answered by the policy
       // and the switch as they are now: the worker closes a repaired incident
       // after its fault has cleared.
       const activeFaults = current.length ? current : held.length ? held : mine.filter((s) => s.pile === 'muted');
-      const resolutions = (activeFaults.length ? activeFaults.map((s) => s.issue) : e.asked || []).map((i) => resolveIssuePolicy(activeControl, i, ctx));
-      const incFixing = resolutions.length > 0 && resolutions.every((r) => r.fixing === 'on') ? 'on' : 'off';
-      const policy = resolutions[0] ? { key: resolutions[0].key, configured: resolutions[0].configured, effective: resolutions[0].effective, source: resolutions[0].source } : null;
+      const resolutions = (activeFaults.length ? activeFaults.map((s) => s.issue) : e.asked || []).map(said);
+      const repairable = (list) => (list.length > 0 && list.every((r) => r.fixing === 'on') ? 'on' : 'off');
+      // A network with rows for single nodes (`network:<name>:node:<node>`):
+      // those nodes are set apart, and so are their faults. `apart.fixing` is
+      // what the policy says of the rest of the incident, for a worker that
+      // leaves `apart.nodes` out of whatever it does there, sweeps of sibling
+      // hosts included. `fixing` itself is for a worker that does not know of
+      // such rows, and is "off" for as long as the network has one: told
+      // "on", that worker would repair the network and the node with it.
+      // A row that names no node (`unknown`, above) does none of this.
+      const network = networkOf(e), rows = network ? nodeRows(activeControl.policy, network) : [], rest = resolutions.filter((r) => !r.node);
+      // `faults`: how many of the faults listed with the incident are that node's.
+      const theirs = new Map();
+      for (const s of current) { const node = said(s.issue).node; if (node) theirs.set(node, (theirs.get(node) || 0) + 1); }
+      const apart = rows.some((r) => !unknown(r)) ? { fixing: repairable(rest), nodes: rows.map((r) => ({ key: r.key, node: r.node, mode: r.mode, ...(r.until ? { until: r.until } : {}),
+        faults: theirs.get(r.node) || 0, ...(unknown(r) ? { known: false } : {}) })) } : null;
+      const incFixing = apart ? 'off' : repairable(resolutions);
+      // Shown for the incident: what was said of the rest, when there is a rest.
+      const shown = rest[0] || resolutions[0];
+      const policy = shown ? { key: shown.key, configured: shown.configured, effective: shown.effective, source: shown.source } : null;
       return { id: e.id, title: e.title, kind: e.kind, severity: e.severity, revision: e.revision, openedAt: e.openedAt, clearSince: e.clearSince, endedAt: e.endedAt || null, outcome: e.outcome || null,
-        state: e.endedAt ? 'ended' : stateOf(e), fixing: incFixing, policy, ledger: e.ledger, issues: current.map(listed), held: held.map(listed), seen: e.issues.length, canWiden: !!group?.wide };
+        state: e.endedAt ? 'ended' : stateOf(e), fixing: incFixing, policy, ...(apart ? { apart } : {}), ledger: e.ledger, issues: current.map(listed), held: held.map(listed), seen: e.issues.length, canWiden: !!group?.wide };
     };
     const incidents = full ? triage.episodes.map(incident).sort((a, b) => rank(b.severity) - rank(a.severity) || a.openedAt.localeCompare(b.openedAt)) : [];
     const known = full ? entries.map((entry) => ({ ...entry, issues: seen.filter((s) => s.entry === entry.id && s.pile === 'known').map((s) => project(s.issue, true)),
@@ -561,8 +614,16 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
     // each incident's own `fixing`, and the page by `master`. Without an
     // account it is the switch, as it always was.
     const fixing = full ? (master === 'on' && incidents.every((i) => i.fixing === 'on') ? 'on' : 'off') : master;
+    // `apart`: every node that has a row of its own, whichever network it is
+    // of and whether or not it has a fault now. Whatever the worker repairs,
+    // it changes nothing on these: a repair that goes over sibling hosts (the
+    // disks of every evonode, say) leaves them out. This list is all the
+    // console gives for an incident that is not the network's own: an alarm
+    // or an instance check of that node is an AWS incident, with a `fixing`
+    // of its own and no `apart`, because the policy does not know which node
+    // an AWS resource is. There the worker alone keeps a repair off the node.
     const answer = { schemaVersion: 1, public: !full, at: iso(now), generatedAt: state.generatedAt, stale, fixing,
-      ...(full ? { master, control: activeControl, ...(catalog ? { catalog: typeof catalog === 'function' ? catalog(sorted) : catalog } : {}) } : {}),
+      ...(full ? { master, control: activeControl, apart: nodeRows(activeControl.policy).map((r) => (unknown(r) ? { ...r, known: false } : r)), ...(catalog ? { catalog: typeof catalog === 'function' ? catalog(sorted) : catalog } : {}) } : {}),
       worker: full ? { hook, seenAt: workerSeenAt === null ? null : iso(workerSeenAt) } : undefined,
       // Incidents that could not be opened because too many are open already.
       unopened: full ? triage.unopened || 0 : undefined,

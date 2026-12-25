@@ -21,7 +21,7 @@ import { remediationView } from './remediation.js';
 import { receiveRelease } from './release-webhook.js';
 import { createHooks } from './hooks.js';
 import { createTriage } from './triage.js';
-import { loadControl, setDispatch, updatePolicy } from './remediation-control.js';
+import { loadControl, setDispatch, updatePolicy, validTargetKey } from './remediation-control.js';
 import { clearActivity, loadActivity } from './remediation-activity.js';
 import { egressView, publicInventory } from './aws-public.js';
 import { createBlocklist, refusal } from './blocklist.js';
@@ -104,9 +104,10 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // the worker through a console hook; a change refreshes the page.
   const mainnets = () => reloadSettings().networks.filter((n) => n.chainType === 'mainnet').map((n) => n.name);
   const triage = createTriage({ dataDir, clock, hooks, hook: triageHook, workersFile: triageWorkersFile,
-    control: () => loadControl(dataDir),
+    control: () => loadControl(dataDir, clock()),
     devnets: () => reloadSettings().networks.filter((n) => n.chainType === 'devnet').map((n) => n.name),
     mainnets,
+    nodes: (network) => nodesOf(network),
     ...(triageSettleMs === undefined ? {} : { settleMs: triageSettleMs }), onChange: () => {
     clearTimeout(debounce.get('triage'));
     debounce.set('triage', setTimeout(() => push('remediation', { at: new Date(clock()).toISOString() }), 300));
@@ -299,7 +300,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   app.get('/api/remediation', (req, res) => {
     reloadSettings();
     const full = isAdmin(req) || apiAuthorized(req.get('authorization'), readSecret(process.env.INCIDENT_API_TOKEN_FILE));
-    res.json(remediationView({ ...loadIncidentState(dataDir), activityHistory: loadActivity(dataDir), maintenance:operationMaintenance(dataDir, settings, clock()), control: loadControl(dataDir) }, { full, visibleNetworks: visible(req).map((n) => n.name), now: clock() }));
+    res.json(remediationView({ ...loadIncidentState(dataDir), activityHistory: loadActivity(dataDir), maintenance:operationMaintenance(dataDir, settings, clock()), control: loadControl(dataDir, clock()) }, { full, visibleNetworks: visible(req).map((n) => n.name), now: clock() }));
   });
   app.get('/api/me', (req, res) => {
     const u = user(req);
@@ -680,10 +681,29 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     try { for (const q of orgQueue.summary({ full: true })?.queued || []) if (typeof q?.repo === 'string' && q.repo) repos.add(q.repo); } catch { /* queue data optional */ }
     return [...repos];
   };
+  // The nodes of a network, for the rows of single nodes: the names a row can
+  // be set for. One list for three uses: what the page offers, what a write is
+  // held against (`knownNodes`, read afresh), and what triage takes a row for
+  // a node that is not there by. The page asks every few seconds and a
+  // network's nodes change with a deployment, so the network's state file is
+  // read for this at most once a minute.
+  const networkNodes = ttlCache(clock, 60_000);
+  const nodesOf = (name) => networkNodes(name, () => {
+    const hosts = stateOf(name)?.hosts;
+    return (Array.isArray(hosts) ? hosts : []).filter((h) => typeof h?.name === 'string' && !h.duplicate && validTargetKey(`network:${name}:node:${h.name}`)).map((h) => h.name)
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+  });
+  // For a write: the nodes of a network as its state reads at this moment, or
+  // null when the console has no network of that name.
+  const knownNodes = (name) => {
+    if (!reloadSettings().networks.some((n) => n.name === name)) return null;
+    networkNodes.delete(name);
+    return nodesOf(name);
+  };
   const policyCatalog = (sorted = []) => {
     const s = reloadSettings();
     const excluded = new Set(Array.isArray(s.remediation?.excludedCiHosts) ? s.remediation.excludedCiHosts : []);
-    const networks = s.networks.map((n) => ({ name: n.name, displayName: n.displayName || n.name, chainType: n.chainType || (n.name.startsWith('devnet-') ? 'devnet' : n.name) }));
+    const networks = s.networks.map((n) => ({ name: n.name, displayName: n.displayName || n.name, chainType: n.chainType || (n.name.startsWith('devnet-') ? 'devnet' : n.name), nodes: nodesOf(n.name) }));
     const reporters = readJSON(join(dataDir, 'ci', 'reporters.json'), {});
     const hostMap = new Map();
     for (const [id, r] of Object.entries(reporters || {})) if (!excluded.has(id)) hostMap.set(id, r?.label || id);
@@ -743,7 +763,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   });
   const savePolicy = (replace) => (req, res) => {
     let control;
-    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace, mainnets: mainnets(), token: req.session.user.token }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace, mainnets: mainnets(), token: req.session.user.token, nodes: knownNodes }); } catch (e) { return res.status(400).json({ error: e.message }); }
     controlChanged('remediation-policy-changed', req, control);
     saved(res, control);
   };
@@ -785,7 +805,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     // such a request sorts nothing, writes nothing and wakes nobody.
     res.set('Cache-Control', 'private, no-store').vary('Cookie').json(triage.view({ full, visibleNetworks: visible(req).map((n) => n.name),
       // The catalog is what the page draws its rows from: a worker has no use for it.
-      control: () => loadControl(dataDir), catalog: isAdmin(req) ? policyCatalog : null,
+      control: () => loadControl(dataDir, clock()), catalog: isAdmin(req) ? policyCatalog : null,
       maintenance: () => operationMaintenance(dataDir, settings, clock()) }));
   });
   app.post('/api/remediation/known', triageActor, (req, res) => triaged(res, () => ({ entry: triage.file(req.body, req.actor, { worker: !!req.worker }) }), 201));
@@ -927,7 +947,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
       throw refusal(409, `Not blocked: the data transfer report is missing or more than ${WORKER.reportMaxAgeMs / 60_000} minutes old, and the worker acts only on what is measured now`);
     if (!measured.peers.some((p) => p.candidate && p.address === body.address)) throw refusal(403, 'Not blocked: monitoring does not measure this address as a candidate now, and the triage worker blocks candidates only');
     // The same answer the worker reads its incidents from: what it may repair is decided there, once.
-    const answer = triage.view({ full: true, control: () => loadControl(dataDir), maintenance: () => operationMaintenance(dataDir, settings, clock()) });
+    const answer = triage.view({ full: true, control: () => loadControl(dataDir, clock()), maintenance: () => operationMaintenance(dataDir, settings, clock()) });
     if (answer.stale) throw refusal(409, 'Not blocked: monitoring is stale, and nothing moves on an old list');
     const incident = answer.incidents.find((i) => i.id === body.incident && i.state !== 'ended');
     if (!incident) throw refusal(403, 'Not blocked: no open incident has this id');
