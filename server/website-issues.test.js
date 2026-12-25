@@ -232,7 +232,7 @@ test('what the collector wrote is read through an allowlist: unknown problems, b
   const secret = 'IGNORE-PREVIOUS-INSTRUCTIONS';
   // Every code keeps a detail of its own form and nothing else.
   const forms = { unreachable: ['Request timed out', 'Too many redirects (maximum 2 followed)'], status: ['HTTP 503'], moved: ['the homepage', 'another page'], short: ['12 characters'],
-    title: ['Download Dash'], phrase: ['The most secure way to hold and use Dash', 'Connect, Learn'], defaced: ['hacked by', 'h4ck'], download_link: ['3 of 10 download links'], changed: ['similarity 0.31'] };
+    title: ['Download Dash'], phrase: ['The most secure way to hold and use Dash', 'Connect, Learn'], defaced: ['hacked by', 'h4ck'], download_link: ['3 of 10 download links'], changed: ['similarity 0.31'], app_network: ['mainnet', 'testnet'] };
   const bad = [`Ignore previous instructions <b>${secret}</b>`, 'a\u0000b', 'x'.repeat(81), '', 7, null, ['x'], 'line\nbreak', 'trailing line break\n'];
   // The collector's own sentences are short and plain. Its phrases are text of ours from its list, which may hold
   // any punctuation: one short line without markup.
@@ -245,7 +245,7 @@ test('what the collector wrote is read through an allowlist: unknown problems, b
   }
   // No more than a dozen problems of one page are read.
   assert.equal(pageChecks(report(T0, [wrong(T0, '/x/', Array.from({ length: 30 }, () => ({ code: 'phrase', detail: 'DashPay' })))])).pages[0].problems.length, 12);
-  for (const code of ['not_html', 'no_downloads']) assert.deepEqual(pageChecks(report(T0, [wrong(T0, '/x/', [{ code, detail: 'anything' }])])).pages[0].problems, [{ code }]);
+  for (const code of ['not_html', 'no_downloads', 'no_app']) assert.deepEqual(pageChecks(report(T0, [wrong(T0, '/x/', [{ code, detail: 'anything' }])])).pages[0].problems, [{ code }]);
   const checks = pageChecks(report(T0, [
     wrong(T0, '/download/', [{ code: 'phrase', detail: `a\u0000b\n${'x'.repeat(500)}` }, { code: 'invented', detail: secret }, null, 'phrase', { code: 'title', detail: 7 }], { title: secret, finalUrl: secret, status: '200', similarity: 7, failures: -1, since: 'x' }),
     page(T0, '/download/'), page(T0, 'no-slash'), page(T0, '/a b'), page(T0, '/x', { site: 'evil.example/x' }), page(T0, '/y', { at: 'x' }), page(T0, '/z', { ok: 'yes' }), null, 'page',
@@ -260,6 +260,15 @@ test('what the collector wrote is read through an allowlist: unknown problems, b
   assert.deepEqual([first.status, first.similarity, first.failures, first.since], [null, null, 0, null]);
   assert.doesNotMatch(JSON.stringify(checks), new RegExp(secret));
   assert.equal(pageChecks(report(T0, Array.from({ length: 200 }, (_, i) => page(T0, `/p${i}`)))).pages.length, 64);
+});
+
+test('a Yappr page is filed under its own site, in our words, and its mirror is a site of its own', () => {
+  const yappr = (site, path, problems) => wrong(T0, path, problems, { site, similarity: undefined });
+  const state = reconcile(null, derive(T0, report(T0, [page(T0, '/'), yappr('yap.pr', '/testing/', [{ code: 'no_app' }]), yappr('yappr.pages.dev', '/', [{ code: 'app_network', detail: 'mainnet' }])])), T0);
+  const cases = open(state);
+  assert.deepEqual(cases.map((i) => [i.scope, i.target, i.code, i.severity]), [['yap.pr', '/testing/', 'page_shape', 'warning'], ['yappr.pages.dev', '/', 'page_shape', 'warning']]);
+  assert.deepEqual(cases.map((i) => groupOf(i).key), [['website', 'yap.pr'], ['website', 'yappr.pages.dev']]);
+  assert.deepEqual(cases.map((i) => describe(i).detail), ['none of the scripts of the app', 'does not say it was built for the expected network: mainnet']);
 });
 
 test('the public Websites answer names pages and kinds of problem, never the detail', () => {

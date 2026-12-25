@@ -3,8 +3,8 @@
 The public `/websites` tab and `/api/websites` expose synthetic HTTPS homepage
 checks of **dash.dev** and **dash.org**, collected on the existing AWS status host
 (us-west-2). No browser visitor, AI job, or API request triggers a probe.
-The same collector checks that the pages of dash.org are still what they should
-be ("Page checks" below); a page that is not becomes a fault in monitoring.
+The same collector checks that the pages of dash.org and of Yappr are still what
+they should be ("Page checks" below); a page that is not becomes a fault in monitoring.
 
 ## Measurements and history
 
@@ -32,10 +32,10 @@ be ("Page checks" below); a page that is not becomes a fault in monitoring.
 
 The same run then reads a list of pages of **dash.org** (`SHAPE_PAGES` in
 `probe.py`: the homepage, downloads, DashPay, buy, masternodes, developers,
-Evolution, community, blog and the forum) and says for each whether it still is
-the page it should be. dash.dev is not checked. One request per page and run,
-and up to two more where the site redirects, after the timing probes so that
-they are not in the measurements.
+Evolution, community, blog and the forum) and four of **Yappr** (below) and says
+for each whether it still is the page it should be. dash.dev is not checked. One
+request per page and run, and up to two more where the site redirects (one for
+Yappr), after the timing probes so that they are not in the measurements.
 
 A page is in order when all of this holds:
 
@@ -49,6 +49,46 @@ A page is in order when all of this holds:
 | No defacement marker (`hacked by`, `defaced`, `pwned`, `h4ck…`). Not searched on the forum and the blog, whose pages are headlines: a post about an exchange "hacked by" someone is news | `defaced` |
 | Downloads page only: every link to an installer or archive is a release file of ours on GitHub (plain HTTPS, `github.com/dashpay/<repository>/releases/download/…`, no step back up the path), and there is at least one | `download_link`, `no_downloads` |
 | Its words are alike enough to those of its last good reading: the words both have, over the words either has, at least 0.6. Two different pages of the site score up to 0.5 | `changed` |
+
+### Yappr
+
+| Page | Network it must name |
+|---|---|
+| `https://yap.pr/` | mainnet |
+| `https://yap.pr/testing/` | testnet |
+| `https://yap.pr/staging/` | testnet |
+| `https://yappr.pages.dev/` (the Cloudflare mirror of `https://yap.pr/`) | mainnet |
+
+Yappr is an app the browser draws. The only text in its HTML is the word
+"Yappr", so a least length, phrases and a comparison with the last good reading
+have nothing to work on and are left out. Reachability, HTML, address, title and
+defacement markers are checked as on any page, and two things more:
+
+| Check | Reported as |
+|---|---|
+| The page's `yappr-contract-config` meta tag, which the build writes from its effective settings, names the network above | `app_network` |
+| At least one script is the app's own, on the same site below the page's own path (`/testing/_next/static/…`). This tells `/testing/` from `/staging/` | `no_app` |
+
+A rollback of Yappr to a build from before mainnet, or from before that meta tag,
+reports `app_network` on the pages built from it for as long as it lasts: file it
+as known on the Remediation page.
+
+These pages are timed nowhere: the response time graphs are of dash.dev and
+dash.org only.
+
+Left to Yappr's own monitoring workflow (`scripts/monitoring` in dashpay/yappr),
+because each needs more than one page of HTML:
+
+- whether the deployed `buildId`, contract ids, topologies and version pins are
+  the expected ones, and whether the mirror follows production: these are
+  compared with a deployment artifact and the commit history on GitHub, and the
+  collector has no GitHub token;
+- whether every script bundle loads and contains the configured contract ids: a
+  page whose HTML is right and whose bundles are gone is in order here;
+- everything on chain (`chain.mjs`: contracts, App Connect group, nodes, maker
+  balances, moderation, activity): it needs the Platform SDK and proved reads.
+
+### How it is judged
 
 - **The baseline moves by itself.** Every reading that is in order becomes what
   the next one is compared with, so edits never add up to a change. Below 0.6
@@ -96,7 +136,7 @@ A page is in order when all of this holds:
   pages; nothing serves it). Deleting that file starts every baseline again
   from the next good reading.
 - **A Cloudflare challenge is a page not checked, not a page that is down.**
-  Cloudflare is in front of dash.org. Where it answers the collector with a
+  Cloudflare is in front of dash.org and of Yappr. Where it answers the collector with a
   challenge instead of the page (`cf-mitigated: challenge`: a rule for
   addresses like the status host's, as on the forum in November 2026, or
   "Under Attack" mode for the whole site), visitors may see the page as ever
@@ -108,7 +148,8 @@ A page is in order when all of this holds:
   closes the page's open faults as "cannot be checked" (not as recovered) and
   keeps one entry of information for the page, which wakes nobody. When most
   pages of the site are in that state at once, monitoring has gone blind
-  there, and that is one warning for the site. To have a page checked, let the
+  there, and that is one warning for the site (for the mirror, a site of one
+  page, that page is enough). To have a page checked, let the
   status host's address through at Cloudflare for its path.
 - **Not noticed:** a page that is not in order on every other reading and in
   order in between (never two in a row); a download offered through a link that does not

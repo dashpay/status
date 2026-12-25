@@ -70,7 +70,8 @@ function Site({ site, stale, now }) {
 }
 
 const PROBLEM = { unreachable: 'no answer', status: 'error answer', not_html: 'not a page', moved: 'leads elsewhere', short: 'almost no text', title: 'other title',
-  phrase: 'expected text missing', defaced: 'defacement marker', download_link: 'download link elsewhere', no_downloads: 'no download links', changed: 'text changed at once' };
+  phrase: 'expected text missing', defaced: 'defacement marker', download_link: 'download link elsewhere', no_downloads: 'no download links', changed: 'text changed at once',
+  app_network: 'network not confirmed', no_app: 'app scripts missing' };
 
 // Whether each page still is the page it should be. One failed reading is shown as it is and is not a fault yet.
 function Pages({ pages, now }) {
@@ -81,9 +82,9 @@ function Pages({ pages, now }) {
   const good = list.length - wrong.length - unchecked.length, rest = unchecked.length ? ` · ${unchecked.length} not checked` : '';
   return <Section title="Page checks" right={<span className={`text-[12px] ${stale || (!wrong.length && unchecked.length) ? 'lv-warn' : wrong.length ? 'lv-down' : 'lv-ok'}`}>{stale ? 'Stale' : wrong.length ? `${wrong.length} of ${list.length} not in order${rest}` : `${good} page${good === 1 ? '' : 's'} in order${rest}`} · {ago(pages.at, now)}</span>}>
     <div className="panel p-4 min-w-0" data-page-checks>
-      <p className="text-[12px] text-dim mb-3">Each page is read every five minutes and must be the page it should be: its own address, title and text, no defacement marker, download links that point where they should, and no sudden change of most of its text. A page that fails twice in a row is filed as a fault. A page that Cloudflare answers with a challenge was not checked from here; visitors may see it as ever.</p>
+      <p className="text-[12px] text-dim mb-3">Each page is read every five minutes and must be the page it should be: its own address, title and text, no defacement marker, download links that point where they should, and no sudden change of most of its text. Yappr (yap.pr and its mirror) is an app with next to no text in its HTML: there the title, the network it was built for and its own scripts are checked. A page that fails twice in a row is filed as a fault. A page that Cloudflare answers with a challenge was not checked from here; visitors may see it as ever.</p>
       <ul className="grid sm:grid-cols-2 gap-x-8 gap-y-1 text-[12px]">{list.map((p) => <li key={p.site + p.path} className="flex justify-between gap-3 min-w-0">
-        <a href={`https://www.${p.site}${p.path}`} target="_blank" rel="noreferrer" className="mono truncate hover:underline">{p.site}{p.path}</a>
+        <a href={`https://${p.site}${p.path}`} target="_blank" rel="noreferrer" className="mono truncate hover:underline">{p.site}{p.path}</a>
         <span className={`text-right ${p.ok ? 'lv-ok' : p.challenged ? 'lv-warn' : p.failures > 1 ? 'lv-down' : 'lv-warn'}`}>{p.ok ? 'OK' : p.challenged ? 'not checked · Cloudflare challenge' : `${p.problems.map((c) => PROBLEM[c] || c).join(', ') || 'not in order'}${p.failures > 1 ? '' : ' · first reading'}`}</span>
       </li>)}</ul>
     </div>
