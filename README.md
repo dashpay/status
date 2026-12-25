@@ -202,7 +202,9 @@ restrict,from="127.0.0.1,::1",command="/usr/bin/python3 /path/dash-ci-gate.py --
 The web adds queue times (GitHub job `created_at` → `started_at`) and the jobs
 currently waiting for a self-hosted runner. It gets these from the GitHub API for
 public repositories, authenticated with the OAuth app's client credentials (5000
-requests/h). Data is kept in `data/ci/` for 30 days.
+requests/h). Data is kept in `data/ci/` for 30 days. It also asks GitHub, once
+for each failed job of a pull request's run, whether the pull request had moved
+on by then ("Failed jobs of a run its pull request has left behind", below).
 
 **CI history** (`/ci/queue`, `/ci/usage`, `/ci/workflows`, `/ci/failures`) covers every
 GitHub Actions job in the org, whichever runner it used:
@@ -713,6 +715,76 @@ of characters and case is ignored. `note` is for the reader. The failures still
 appear on the CI page and in its counts: only the remediation cases go. The
 console refuses to save a malformed list; a list damaged on disk ignores
 nothing. How cases end in general is in `deploy/INCIDENTS.md`.
+
+### Failed jobs of a run its pull request has left behind
+
+A pull request's run can wait in the queue while the pull request is merged,
+closed or pushed to. A job that only starts after that runs for a commit the
+pull request no longer stands for, and its failure says nothing about the pull
+request as it is now (what was merged is on the base branch, whose own runs
+test it). `dashpay/platform` fails such a run on purpose: its job "Select
+compatible runner image" stops with `This PR run has been superseded`. No case
+is filed for such a failure, so it opens no incident and wakes nobody. There is
+nothing to configure.
+
+GitHub's record decides, not the job's name (a rule by name would also hide a
+selector that is really broken) and never what a job prints alone (any run can
+print that sentence). For each failed job of a `pull_request` run in a public
+repository the web process asks GitHub once: for the jobs of the run's attempt
+and for the pull request, and, unless those two already show that the pull
+request still stands for the run, for when the attempt began, for the pushes
+to the pull request's branch (in the fork, for a fork's pull request) and for
+the job's error annotations. That is two to five requests as a rule, out of the
+hourly budget, for failed jobs only.
+
+The pull request has **moved on** when it was closed, merged or not, or when a
+push took its branch off the run's commit and the branch was still somewhere
+else. A failed job is **superseded** when the pull request moved on after this
+attempt of the run began, and
+
+- before the job started, whatever the job is and however it failed; or
+- while the job was running and before its failing step began, and the job
+  says so itself: an error annotation that reads `This PR run has been
+  superseded` (`SUPERSEDED_SAID` in `server/ci.js`). The selector's check is
+  its third step, some twenty seconds into the job, and a merge can fall into
+  those seconds. Any other job that was already running may have failed for a
+  reason of its own, and is filed.
+
+Everything else stays a fault, and is filed as before:
+
+- the same job failing in a run its pull request still stands for (a broken
+  selector script or a missing image fails those too);
+- a job that was running when the pull request moved on and does not say that
+  this is why it failed;
+- a failure whose step began before the pull request moved on, or in the same
+  second, whatever the job says;
+- an attempt that began when the pull request had already moved on, which runs
+  on purpose: a workflow for `pull_request` with `types: [closed]`, a label
+  put on a closed pull request, a re-run somebody asked for afterwards;
+- a pull request that was closed and is open again, and a branch that was back
+  at the run's commit when the step began;
+- runs of any other event (`push`, `pull_request_target`, `merge_group`, a
+  schedule), and repositories that are not public: they are not asked about;
+- whatever GitHub does not answer: an error, a request budget that is nearly
+  used up (the questions stop with the others while fewer than 200 are left
+  this hour), a job GitHub does not list as failed, a push that is not among
+  the last hundred on the branch.
+
+The answer takes a minute or so. While it is on its way the failure is not
+filed: for at most five minutes after the job ended, and only when the last
+round of questions went through (GitHub answered what it was asked, and no
+earlier question is waiting for another try) and is no more than ten minutes
+old. So while GitHub cannot be asked, every failure is filed at once. Such a
+question is asked again, after one more minute each time and eight times in
+all (a round that asked nothing for lack of requests is not counted), and if
+the answer comes after all, the case is closed as `superseded_run`. The failed
+jobs of ten runs are asked about in a minute, newest first. The answers are
+kept with the job timings in `data/ci/github.json`; the incident sidecar reads
+them there and asks GitHub nothing.
+
+On the CI page such a job reads `Failed · superseded` for signed-in members,
+with the pull request and the time in its tooltip. It still counts as a failed
+job there.
 
 Console GitHub login sessions last seven days from sign-in (both the server session and browser cookie). Existing sessions keep their original expiry; sign in again to receive the new lifetime.
 

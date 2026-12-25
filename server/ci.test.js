@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCi } from './ci.js';
@@ -150,6 +150,237 @@ test('a queue listing that was cut short or failed does not claim to cover its r
   // Only jobs that finished within the last day reach the producer.
   now += 23 * 3600_000; ci.ingest(id, report());
   assert.equal(ci.summary({ whole: true }).recent.length, 0);
+});
+
+// ---- failed jobs of a run its pull request has left behind -----------------
+// dashpay/platform's "Select compatible runner image" as a pool runner reports it when it refuses a
+// run ("This PR run has been superseded"), and as GitHub lists it: GitHub's clock is two seconds
+// behind the runner's here, and the step that fails begins 25 seconds into the job, three before its end.
+const SHA_A = 'a'.repeat(40), SHA_B = 'b'.repeat(40), SHA_C = 'c'.repeat(40);
+const selector = (runId, pull, end, extra = {}) => ({ runner: `/runner/${runId}`, runnerName: `r730vm-light-${String(runId).padStart(6, '0')}`, name: 'Rust workspace tests / Select compatible runner image',
+  start: iso(end - 30_000), end: iso(end), result: 'Failed', repo: 'dashpay/platform', runId, attempt: 1, workflow: 'Tests', event: 'pull_request', headRef: `feat/${pull}`, ref: `refs/pull/${pull}/merge`, visibility: 'public', pool: 'light', ...extra });
+const refusedAt = (j) => Date.parse(j.end) - 3000, startedAt = (j) => Date.parse(j.start) + 2000;
+const listedJob = (j, { steps = true, ...extra } = {}) => {
+  const started = startedAt(j), step = (name, from, to, conclusion = 'success') => ({ name, status: 'completed', conclusion, started_at: iso(started + from * 1000), completed_at: iso(started + to * 1000) });
+  return { id: j.runId * 10 + (j.name.includes('wallet') ? 1 : 0), name: j.name, status: 'completed', conclusion: 'failure', head_sha: SHA_A, created_at: iso(started - 60_000), started_at: iso(started), completed_at: j.end,
+    runner_name: j.runnerName, labels: ['dash-x64-light'], html_url: `https://github.com/${j.repo}/actions/runs/${j.runId}/job/${j.runId * 10}`,
+    steps: steps ? [step('Set up job', 1, 2), step('Run actions/checkout@v4', 2, 25), step('Select provisioned pool or exact PR candidate', 25, 26, 'failure'), step('Complete job', 26, 26)] : [], ...extra };
+};
+const pullRequest = (number, { closed = null, merged = false, sha = SHA_A, ref = `feat/${number}`, repo = 'dashpay/platform' } = {}) => ({ number, state: closed ? 'closed' : 'open', closed_at: closed ? iso(closed) : null, merged_at: closed && merged ? iso(closed) : null,
+  head: { sha, ref, repo: { full_name: repo } } });
+const push = (at, before, after) => ({ before, after, timestamp: iso(at), activity_type: 'push' });
+// The error annotations of a failed job: what every failed step leaves, and what the selector says when it refuses.
+const EXIT = { annotation_level: 'failure', message: 'Process completed with exit code 1.' }, SAID = { annotation_level: 'failure', message: 'This PR run has been superseded' };
+// GitHub as the console asks it: the jobs of a run's attempt, the attempt itself (it began twenty minutes before its
+// first listed job ended, unless `began` says when), a pull request, the pushes to a branch, a job's annotations
+// (the exit code alone, unless `notes` has more). `down`: every answer is that status.
+function githubOf(world) {
+  const calls = [];
+  const fetcher = async (url) => {
+    const path = url.replace('https://api.github.com', '');
+    calls.push(path);
+    const headers = { 'x-ratelimit-remaining': String(world.remaining ?? 4999), 'x-ratelimit-reset': String(world.reset ?? T0 / 1000 + 3600) };
+    if (world.down) return new Response('{}', { status: world.down, headers });
+    const run = /^\/repos\/dashpay\/platform\/actions\/runs\/(\d+)\/attempts\/\d+\/jobs\?/.exec(path), attempt = /^\/repos\/dashpay\/platform\/actions\/runs\/(\d+)\/attempts\/\d+$/.exec(path), pull = /^\/repos\/dashpay\/platform\/pulls\/(\d+)$/.exec(path);
+    const pushes = /^\/repos\/([^/]+\/[^/]+)\/activity\?ref=([^&]+)&per_page=100$/.exec(path), notes = /^\/repos\/dashpay\/platform\/check-runs\/(\d+)\/annotations\?per_page=100$/.exec(path);
+    if (run && world.runs?.[run[1]]) return Response.json({ jobs: world.runs[run[1]] }, { headers });
+    if (attempt && world.runs?.[attempt[1]]) {
+      const began = world.began?.[attempt[1]] ?? Date.parse(world.runs[attempt[1]][0].completed_at) - 20 * 60_000;
+      return Response.json({ id: Number(attempt[1]), event: 'pull_request', head_sha: SHA_A, created_at: iso(world.first?.[attempt[1]] ?? began), run_started_at: iso(began) }, { headers });
+    }
+    if (pull && world.pulls?.[pull[1]]) return Response.json(world.pulls[pull[1]], { headers });
+    const branch = pushes && `${pushes[1]} ${decodeURIComponent(pushes[2]).replace(/^refs\/heads\//, '')}`;
+    if (branch && world.pushes?.[branch]) return Response.json(world.pushes[branch], { headers });
+    if (notes) return Response.json(world.notes?.[notes[1]] ?? [EXIT], { headers });
+    if (path.includes('/actions/runs?status=')) return Response.json({ workflow_runs: [] }, { headers });
+    return new Response('{}', { status: 404, headers });
+  };
+  return { calls, fetcher };
+}
+const told = (ci, j) => { const r = ci.summary({ whole: true }).recent.find((x) => x.runId === j.runId && x.name === j.name); return r.superseded ? r.superseded.how : r.supersededCheck || 'fault'; };
+
+test('a failed job is superseded when its pull request was closed or pushed to before the job started, or, by the job\'s own word, before its failing step', async () => {
+  let now = T0;
+  const dataDir = mkdtempSync(join(tmpdir(), 'ci-'));
+  const end = (n) => T0 - 60_000 - n * 5000, at = (n) => refusedAt(selector(n, 0, end(n)));
+  const wallet = { name: 'Rust wallet tests / Select compatible runner image', runnerName: 'r730vm-light-00001w' };
+  const jobs = {
+    // The pull request had moved on before the job started: superseded, whatever the job says.
+    1: selector(1, 11, end(1)), '1w': selector(1, 11, end(1), wallet), // merged five minutes before, both legs of the run
+    4: selector(4, 14, end(4)), // closed without a merge
+    6: selector(6, 16, end(6)), // open, pushed to a quarter of an hour before
+    8: selector(8, 18, end(8)), // from a fork, pushed to twice: before and after
+    // It moved on while the job was running, before the step that failed: superseded when the job says so itself.
+    2: selector(2, 12, end(2)), // merged while the job was checking out, ten seconds before the step: the job says so
+    24: selector(24, 34, end(24)), // pushed to in those ten seconds: the job says so
+    23: selector(23, 33, end(23)), // merged in those ten seconds, and the job failed over something else
+    // Not superseded, although the job says so: the pull request had not moved on when the step began.
+    3: selector(3, 13, end(3)), // merged a second after the step began
+    7: selector(7, 17, end(7)), // pushed to half a minute after
+    11: selector(11, 21, end(11)), // closed in the very second the step began
+    // Not superseded: the pull request still stands for the run, or nothing shows that it left it behind.
+    5: selector(5, 15, end(5)), // open, and still at the run's commit
+    9: selector(9, 19, end(9)), // pushed away from the commit and back to it before, and on after
+    10: selector(10, 20, end(10)), // no step failed (the runner was lost), and the merge came after the job had started
+    18: selector(18, 28, end(18)), // at another commit now, and no push GitHub lists took it off the run's
+    22: selector(22, 32, end(22)), // pushed off the commit before the run began, and not since
+    // Not superseded: what began when the pull request had already moved on runs on purpose.
+    20: selector(20, 30, end(20)), // a run that the closing itself started (`types: [closed]`), twenty seconds after it
+    21: selector(21, 31, end(21)), // begun in the very second the pull request was merged
+    25: selector(25, 35, end(25), { attempt: 2 }), // a second attempt somebody started after the merge, of a run made two hours before
+    // Never asked about: not a pull request's run (whatever its ref), not a public repository (or not said to be), not failed, too old.
+    12: selector(12, 22, end(12), { event: 'push', headRef: null, ref: 'refs/heads/v5.2-dev' }), 13: selector(13, 23, end(13), { visibility: 'private' }), 14: selector(14, 24, end(14), { result: 'Succeeded' }),
+    15: selector(15, 25, end(15), { event: 'pull_request_target', ref: 'refs/heads/v5.2-dev' }), 16: selector(16, 26, end(16), { visibility: undefined }), 17: selector(17, 27, T0 - 25 * 3600_000),
+    19: selector(19, 29, end(19), { event: 'pull_request_review' }),
+  };
+  const world = {
+    runs: Object.fromEntries([...new Set(Object.values(jobs).map((j) => j.runId))].map((id) => [id, Object.values(jobs).filter((j) => j.runId === id).map((j) => listedJob(j, id === 10 ? { steps: false } : {}))])),
+    pulls: { 11: pullRequest(11, { closed: at(1) - 5 * 60_000, merged: true }), 12: pullRequest(12, { closed: at(2) - 10_000, merged: true }), 13: pullRequest(13, { closed: at(3) + 1000, merged: true }),
+      14: pullRequest(14, { closed: at(4) - 60_000 }), 15: pullRequest(15), 16: pullRequest(16, { sha: SHA_B }), 17: pullRequest(17, { sha: SHA_B }),
+      18: pullRequest(18, { sha: SHA_C, ref: 'fix/a+b#1', repo: 'someone/platform' }), 19: pullRequest(19, { sha: SHA_B }), 20: pullRequest(20, { closed: at(10) - 10_000, merged: true }), 21: pullRequest(21, { closed: at(11) }),
+      28: pullRequest(28, { sha: SHA_B }), 30: pullRequest(30, { closed: at(20) - 60_000, merged: true }), 31: pullRequest(31, { closed: at(21) - 60_000, merged: true }), 32: pullRequest(32, { sha: SHA_B }),
+      33: pullRequest(33, { closed: at(23) - 10_000, merged: true }), 34: pullRequest(34, { sha: SHA_B }), 35: pullRequest(35, { closed: at(25) - 60_000, merged: true }),
+      ...Object.fromEntries([22, 23, 24, 25, 26, 27, 29].map((n) => [n, pullRequest(n, { closed: T0 - 30 * 3600_000, merged: true })])) },
+    pushes: { 'dashpay/platform feat/16': [push(at(6) - 15 * 60_000, SHA_A, SHA_B)], 'dashpay/platform feat/17': [push(at(7) + 30_000, SHA_A, SHA_B)],
+      'someone/platform fix/a+b#1': [push(at(8) + 60_000, SHA_B, SHA_C), push(at(8) - 60_000, SHA_A, SHA_B)],
+      'dashpay/platform feat/19': [push(at(9) + 60_000, SHA_A, SHA_B), push(at(9) - 60_000, SHA_B, SHA_A), push(at(9) - 120_000, SHA_A, SHA_B)],
+      'dashpay/platform feat/28': [push(at(18) - 60_000, SHA_C, SHA_B)], 'dashpay/platform feat/32': [push(at(22) - 10 * 60_000, SHA_A, SHA_B)], 'dashpay/platform feat/34': [push(at(24) - 10_000, SHA_A, SHA_B)] },
+    began: { 20: at(20) - 40_000, 21: at(21) - 60_000, 22: at(22) - 5 * 60_000, 25: at(25) - 40_000 }, first: { 25: at(25) - 2 * 3600_000 },
+    // By the job's id (ten times its run's). 230: the sentence as a warning, and one that only begins like it.
+    notes: { 20: [EXIT, SAID], 240: [SAID, EXIT], 30: [EXIT, SAID], 70: [EXIT, SAID], 110: [EXIT, SAID],
+      230: [EXIT, { ...SAID, annotation_level: 'warning' }, { ...SAID, message: 'This PR run has been superseded by a newer one' }] },
+  };
+  const { calls, fetcher } = githubOf(world);
+  const ci = createCi({ dataDir, clock: () => now, fetcher, github: { id: 'cid', secret: 'sec' } });
+  const { id } = ci.addReporter('pool');
+  ci.ingest(id, report(Object.values(jobs)));
+  const answers = (from = ci) => Object.fromEntries(Object.entries(jobs).filter(([k]) => k !== '17').map(([k, j]) => { const r = from.summary({ whole: true }).recent.find((x) => x.runId === j.runId && x.name === j.name); return [k, r.superseded || r.supersededCheck || null]; }));
+  const asked = (what) => calls.filter((p) => p.includes(what)).sort();
+  const kept = () => JSON.parse(readFileSync(join(dataDir, 'ci', 'github.json'), 'utf8')).superseded;
+
+  // The failed jobs of ten runs a round, newest first: the eight oldest of the eighteen runs wait for the next one.
+  await ci.tick();
+  assert.equal(Object.keys(kept()).length, 11);
+  assert.deepEqual([10, 11, 18, 20, 21, 22, 23, 24, 25].map((k) => answers()[k]), [null, ...Array(8).fill('pending')]);
+  now += 60_000;
+  await ci.tick();
+  const merged = (n, ms) => ({ how: 'merged', pull: n, since: iso(ms) });
+  assert.deepEqual(answers(), { 1: merged(11, at(1) - 5 * 60_000), '1w': merged(11, at(1) - 5 * 60_000), 4: { how: 'closed', pull: 14, since: iso(at(4) - 60_000) },
+    6: { how: 'pushed', pull: 16, since: iso(at(6) - 15 * 60_000) }, 8: { how: 'pushed', pull: 18, since: iso(at(8) - 60_000) },
+    2: merged(12, at(2) - 10_000), 24: { how: 'pushed', pull: 34, since: iso(at(24) - 10_000) }, 23: null,
+    3: null, 7: null, 11: null, 5: null, 9: null, 10: null, 18: null, 22: null, 20: null, 21: null, 25: null, 12: null, 13: null, 14: null, 15: null, 16: null, 19: null });
+  // One question per pull request, however many of its jobs failed, and none for a job that is not a candidate.
+  assert.deepEqual(asked('/pulls/'), [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 28, 30, 31, 32, 33, 34, 35].map((n) => `/repos/dashpay/platform/pulls/${n}`));
+  // When the attempt began is asked only where the pull request was closed by then or has another head now,
+  const numbers = (pattern) => calls.map((p) => pattern.exec(p)?.[1]).filter(Boolean).map(Number).sort((a, b) => a - b);
+  assert.deepEqual(numbers(/\/actions\/runs\/(\d+)\/attempts\/\d+$/), [1, 2, 4, 6, 7, 8, 9, 18, 20, 21, 22, 23, 24, 25]);
+  assert.ok(calls.includes('/repos/dashpay/platform/actions/runs/25/attempts/2'), 'of the attempt the job belongs to');
+  // the pushes only where it has another head now, and of the repository the branch is in,
+  assert.deepEqual(asked('/activity?'), ['/repos/dashpay/platform/activity?ref=refs%2Fheads%2Ffeat%2F16&per_page=100', '/repos/dashpay/platform/activity?ref=refs%2Fheads%2Ffeat%2F17&per_page=100',
+    '/repos/dashpay/platform/activity?ref=refs%2Fheads%2Ffeat%2F19&per_page=100', '/repos/dashpay/platform/activity?ref=refs%2Fheads%2Ffeat%2F28&per_page=100',
+    '/repos/dashpay/platform/activity?ref=refs%2Fheads%2Ffeat%2F32&per_page=100', '/repos/dashpay/platform/activity?ref=refs%2Fheads%2Ffeat%2F34&per_page=100',
+    '/repos/someone/platform/activity?ref=refs%2Fheads%2Ffix%2Fa%2Bb%231&per_page=100']);
+  // and what the job says only of a job that was running when the pull request moved on.
+  assert.deepEqual(numbers(/\/check-runs\/(\d+)\/annotations/), [20, 230, 240]);
+  // Every answer is kept, whichever it was: nothing is asked a second time.
+  const questions = () => calls.filter((p) => /\/pulls\/|\/activity\?|\/check-runs\/|\/attempts\/\d+$/.test(p)).length, before = questions();
+  for (let n = 0; n < 3; n++) { now += 60_000; await ci.tick(); }
+  assert.equal(questions(), before);
+  assert.equal(Object.keys(kept()).length, 19);
+  // The sidecar is another process: it reads the answers from the file.
+  assert.deepEqual(answers(createCi({ dataDir, clock: () => now })), answers());
+  // A member sees it on the CI page; signed out, the list says nothing of it.
+  assert.equal(ci.summary().recent.find((j) => j.runId === 2).superseded.how, 'merged');
+  assert.ok(ci.publicSummary().recent.every((j) => !('superseded' in j) && !('supersededCheck' in j)));
+  // A superseded failure is still a failure in the page's counts: only the case goes.
+  assert.equal(ci.summary().workflows.find((w) => w.workflow === 'Tests').failed, 25);
+  // Answers go with their jobs: two days on, the file holds none.
+  now += 49 * 3600_000;
+  await ci.tick();
+  assert.deepEqual(kept(), {});
+  // An answer damaged in the file is dropped. It stops neither the round nor the queue poll that follows it.
+  writeFileSync(join(dataDir, 'ci', 'github.json'), JSON.stringify({ runs: {}, queue: null, rate: null, superseded: { damaged: null, text: 'merged' } }));
+  const restarted = createCi({ dataDir, clock: () => now, fetcher, github: { id: 'cid', secret: 'sec' } });
+  await restarted.tick();
+  assert.deepEqual([kept(), restarted.summary().queue.at], [{}, new Date(now).toISOString()]);
+});
+
+test('a failed job of a pull request waits for GitHub\'s answer for a few minutes, and no failure waits while GitHub cannot be asked', async () => {
+  let now = T0;
+  const dataDir = mkdtempSync(join(tmpdir(), 'ci-'));
+  const world = { runs: {}, pulls: {} };
+  const { calls, fetcher } = githubOf(world);
+  const ci = createCi({ dataDir, clock: () => now, fetcher, github: { id: 'cid', secret: 'sec' } });
+  const sidecar = () => createCi({ dataDir, clock: () => now });
+  const { id } = ci.addReporter('pool');
+  // A selector job that ended ten seconds ago; its pull request was merged a minute before it refused. GitHub lists it as failed.
+  const fails = (n, listed = {}) => { const j = selector(n, 10 + n, now - 10_000); world.pulls[10 + n] = pullRequest(10 + n, { closed: refusedAt(j) - 60_000, merged: true }); world.runs[n] = [listedJob(j, listed)]; ci.ingest(id, report([j])); return j; };
+  const minute = async () => { now += 60_000; await ci.tick(); };
+  const kept = (j) => Object.entries(JSON.parse(readFileSync(join(dataDir, 'ci', 'github.json'), 'utf8')).superseded).find(([k]) => k.startsWith(`dashpay/platform#${j.runId}#`))?.[1];
+
+  // Before this process has asked GitHub anything (it has just started), nothing waits.
+  const first = fails(1, { status: 'in_progress', conclusion: null });
+  assert.equal(told(ci, first), 'fault');
+  // GitHub still lists the job as running: asked again, and until then it is neither a fault nor superseded.
+  await ci.tick();
+  assert.deepEqual([told(ci, first), told(sidecar(), first)], ['pending', 'pending']);
+  world.runs[1] = [listedJob(first)];
+  await minute();
+  assert.deepEqual([told(ci, first), told(sidecar(), first)], ['merged', 'merged']);
+
+  // A job GitHub never lists as failed (it calls it cancelled) waits five minutes from its end, and is a
+  // fault from then on. It is asked about eight times in all, after one more minute each time.
+  const lost = fails(2, { conclusion: 'cancelled' });
+  assert.equal(told(sidecar(), lost), 'pending', 'the last round of questions went through a moment ago');
+  for (let n = 0; n < 4; n++) { await minute(); assert.equal(told(sidecar(), lost), 'pending', `minute ${n + 1}`); }
+  await minute();
+  assert.equal(told(sidecar(), lost), 'fault');
+  for (let n = 0; n < 40; n++) await minute();
+  assert.deepEqual([kept(lost).tries, kept(lost).done, told(ci, lost)], [8, true, 'fault']);
+  const tries = calls.length;
+  for (let n = 0; n < 10; n++) await minute();
+  assert.equal(calls.slice(tries).filter((p) => p.includes('/runs/2/')).length, 0);
+
+  // GitHub answers 502: a fault at once, in this process and in the sidecar, and asked again.
+  const outage = fails(3);
+  assert.equal(told(sidecar(), outage), 'pending');
+  world.down = 502;
+  await ci.tick();
+  assert.deepEqual([told(ci, outage), told(sidecar(), outage), kept(outage).tries], ['fault', 'fault', 1]);
+  assert.match(kept(outage).error, /GitHub 502/);
+  await minute(); await minute();
+  assert.equal(kept(outage).tries, 3);
+  // GitHub is back, and the question waits two minutes for its fourth try. While it is unanswered no
+  // other failure waits either: one that comes in is a fault until its own answer is there.
+  world.down = null;
+  await minute();
+  assert.deepEqual([kept(outage).tries, told(sidecar(), outage)], [3, 'fault']);
+  const meanwhile = fails(6);
+  assert.deepEqual([told(ci, meanwhile), told(sidecar(), meanwhile)], ['fault', 'fault']);
+  await minute();
+  assert.deepEqual([told(sidecar(), outage), told(sidecar(), meanwhile)], ['merged', 'merged']);
+
+  // The hour's requests are nearly used up: the pull request is not asked for, the job is a fault, and that
+  // round is not counted as a try. Nor does the next failure wait, whose turn does not even come.
+  const limited = fails(4);
+  Object.assign(world, { remaining: 150, reset: now / 1000 + 3600 });
+  await ci.tick();
+  assert.deepEqual([told(sidecar(), limited), kept(limited).tries, calls.some((p) => p.endsWith('/pulls/14'))], ['fault', 0, false]);
+  assert.match(kept(limited).error, /rate limit/);
+  const behind = fails(5);
+  assert.equal(told(sidecar(), behind), 'fault');
+  await minute();
+  assert.deepEqual([told(sidecar(), behind), told(sidecar(), limited), kept(limited).tries], ['fault', 'fault', 0]);
+  // When the hour is over, both are asked.
+  world.remaining = 4999; now += 3600_000;
+  await ci.tick();
+  assert.deepEqual([told(sidecar(), limited), told(sidecar(), behind)], ['merged', 'merged']);
+  // Eleven minutes without a round (this process is busy, or gone): a new failure does not wait for one.
+  now += 11 * 60_000;
+  const unasked = fails(7);
+  assert.equal(told(sidecar(), unasked), 'fault');
+  await ci.tick();
+  assert.equal(told(sidecar(), unasked), 'merged');
 });
 
 test('before sign-in: statistics without names, hosts, branches, links or private repositories', () => {
