@@ -51,6 +51,8 @@ export const PAGE_PROBLEMS = {
   unreachable: 'no answer', status: 'answered with an error', not_html: 'did not answer with a page', moved: 'leads to another address',
   short: 'almost no text', title: 'another title', phrase: 'expected text is missing', defaced: 'carries a defacement marker',
   download_link: 'a download link points somewhere else', no_downloads: 'no download links', changed: 'most of the text changed at once',
+  // Yappr, an app the browser draws: which network its build is for, and whether its own scripts are there.
+  app_network: 'does not say it was built for the expected network', no_app: 'none of the scripts of the app',
   // Not a fault of the page: Cloudflare, in front of it, would not show it to the collector.
   challenged: 'Cloudflare answered the collector with a challenge; the page was not checked',
 };
@@ -61,7 +63,7 @@ const pagePath = (v) => typeof v === 'string' && /^\/[A-Za-z0-9/_.~%-]{0,200}$/.
 // from its list. A code not named here has no detail.
 const PHRASE = /^[^\p{C}<>]{1,80}$/u; // a phrase from the collector's list: one short line, no markup
 const DETAIL = { unreachable: /^[A-Za-z0-9 ().,-]{1,80}$/, status: /^HTTP \d{3}$/, moved: /^(?:the homepage|another page)$/, short: /^\d{1,7} characters$/,
-  title: PHRASE, phrase: PHRASE, defaced: /^[a-z0-9 ]{1,20}$/, download_link: /^\d{1,4} of \d{1,4} download links$/, changed: /^similarity [01]\.\d\d$/ };
+  title: PHRASE, phrase: PHRASE, defaced: /^[a-z0-9 ]{1,20}$/, download_link: /^\d{1,4} of \d{1,4} download links$/, changed: /^similarity [01]\.\d\d$/, app_network: /^(?:mainnet|testnet)$/ };
 function pageCheck(p) {
   const name = hostname(p?.site), path = pagePath(p?.path), at = timestamp(p?.at);
   if (!name || !path || !at || typeof p.ok !== 'boolean') return null;

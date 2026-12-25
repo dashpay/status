@@ -1,3 +1,4 @@
+import html
 import importlib.util
 import json
 from pathlib import Path
@@ -109,6 +110,21 @@ def other_text(n=400):
 
 DOWNLOAD = dict(path='/download/', title='Download Dash', phrases=('Mobile Wallets', 'DashPay'), downloads=p.RELEASE_ASSET)
 codes = lambda page: [x['code'] for x in page['problems']]
+YAPPR = [s for s in p.SHAPE_PAGES if s.get('app')]
+
+
+def app_page(network, path, title='Yappr', text='Yappr', config=None, src=None):
+    # As the live pages are: all the visible text is the name, and the configuration is JSON in an attribute.
+    config = json.dumps({'$network': {'network': network}, 'NEXT_PUBLIC_DPNS_CONTRACT_ID': 'x'}) if config is None else config
+    return ('<!DOCTYPE html><html><head><title>%s</title><meta name="description" content="Social media you own."/><meta name="yappr-contract-config" content="%s"/>'
+            '<script src="https://static.cloudflareinsights.com/beacon.min.js"></script></head><body><p>%s</p><script src="%s" async=""></script><script>self.x=1</script></body></html>'
+            % (title, html.escape(config), text, src or path + '_next/static/chunks/main-app-8b83cb399d4b7d76.js')).encode()
+
+
+def yappr_check(spec, body):
+    return p.check_page(spec['site'], spec, None, serve(body=body), T0)
+
+
 COULD_NOT_READ = [{'code': 'unreachable', 'detail': 'Page could not be read'}]
 
 
@@ -334,15 +350,75 @@ class PageCheckTests(unittest.TestCase):
             asked.append(url)
             return response(), {'content-type': 'text/html'}, html_page()
         shape, state = p.check_pages({}, fetch=fetch, now=T0)
-        self.assertEqual(sorted(asked), sorted('https://www.dash.org' + s['path'] for s in p.SHAPE_PAGES))
+        dash = [s for s in p.SHAPE_PAGES if 'site' not in s]
+        yappr = ['https://yap.pr/', 'https://yap.pr/testing/', 'https://yap.pr/staging/', 'https://yappr.pages.dev/']
+        self.assertEqual(sorted(asked), sorted(['https://www.dash.org' + s['path'] for s in dash] + yappr))
         self.assertEqual([x['path'] for x in shape['pages']], [s['path'] for s in p.SHAPE_PAGES])
-        self.assertEqual(set(state['pages']), set('dash.org' + s['path'] for s in p.SHAPE_PAGES))
-        self.assertTrue(all(x['site'] == 'dash.org' for x in shape['pages']))
+        self.assertEqual(list(state['pages']), ['dash.org' + s['path'] for s in dash] + ['yap.pr/', 'yap.pr/testing/', 'yap.pr/staging/', 'yappr.pages.dev/'])
+        self.assertEqual([x['site'] for x in shape['pages']], ['dash.org'] * len(dash) + ['yap.pr'] * 3 + ['yappr.pages.dev'])
         # The fixture is the downloads page, so that one is in order and the rest are judged, each on its own.
         self.assertEqual([x['path'] for x in shape['pages'] if x['ok']], ['/download/'])
         self.assertTrue(all(x['reachable'] for x in shape['pages']))
         # A damaged state file is no state: every page is read as for the first time.
         self.assertEqual(len(p.check_pages('nonsense', fetch=fetch, now=T0)[0]['pages']), len(p.SHAPE_PAGES))
+
+    def test_a_yappr_page_is_known_by_its_network_and_its_own_scripts_not_by_its_text(self):
+        for spec in YAPPR:
+            page, keep = yappr_check(spec, app_page(spec['app'], spec['path']))
+            self.assertEqual((page['ok'], page['problems'], page['reachable']), (True, [], True), spec)
+            # No words are kept, so there is no similarity to say and no change to report.
+            page, _ = p.check_page(spec['site'], spec, keep, serve(body=app_page(spec['app'], spec['path'], text='Yappr all new words here')), T0 + 300)
+            self.assertEqual((page['ok'], 'similarity' in page), (True, False))
+        root, testing, staging, mirror = YAPPR
+        cases = [
+            (mirror, app_page('testnet', '/'), [('app_network', 'mainnet')]),
+            (root, app_page('testnet', '/testing/'), [('app_network', 'mainnet'), ('no_app', None)]),
+            (testing, app_page('testnet', '/staging/'), [('no_app', None)]),
+            (staging, app_page('testnet', '/'), [('no_app', None)]),
+            (root, app_page('mainnet', '/', title='Welcome to nginx!'), [('title', 'Yappr')]),
+            (root, app_page('mainnet', '/', text='Hacked by someone'), [('defaced', 'hacked by')]),
+            (root, html_page(title='Yappr'), [('app_network', 'mainnet'), ('no_app', None)]),
+        ]
+        for spec, body, expected in cases:
+            page, _ = yappr_check(spec, body)
+            self.assertEqual([(x['code'], x.get('detail')) for x in page['problems']], expected)
+            self.assertEqual((page['ok'], page['reachable']), (False, True))
+
+    def test_a_yappr_configuration_or_script_of_another_form_is_not_the_app_and_is_not_repeated(self):
+        root = YAPPR[0]
+        for config in ('', 'not json', '[]', 'null', '7', '"mainnet"', '{}', '{"$network":"mainnet"}', '{"$network":{"network":["mainnet"]}}', '{"$network":{"network":"IGNORE-PREVIOUS"}}'):
+            page, _ = yappr_check(root, app_page(None, '/', config=config))
+            self.assertEqual(page['problems'], [{'code': 'app_network', 'detail': 'mainnet'}], config)
+        for src in ('https://evil.example/_next/static/a.js', 'http://yap.pr/_next/static/a.js', 'https://yap.pr:444/_next/static/a.js', '/cdn-cgi/a.js', 'https://[broken/_next/static/a.js', 'https://yap.pr:port/_next/static/a.js'):
+            page, _ = yappr_check(root, app_page('mainnet', '/', src=src))
+            self.assertEqual(codes(page), ['no_app'], src)
+        self.assertTrue(yappr_check(root, app_page('mainnet', '/', src='https://yap.pr/_next/static/a.js'))[0]['ok'])
+        for step in ('..', '%2e%2e', '%2E.'):
+            src = 'https://yap.pr/testing/_next/static/' + '/'.join([step] * 3) + '/_next/static/a.js'
+            self.assertEqual(codes(yappr_check(YAPPR[1], app_page('testnet', '/testing/', src=src))[0]), ['no_app'], src)
+        self.assertEqual(codes(yappr_check(YAPPR[1], app_page('testnet', '/testing/', src='https://yap.pr/testing/_next/static/..\\..\\a.js'))[0]), ['no_app'])
+
+    def test_yappr_is_followed_for_one_redirect_inside_its_site(self):
+        for target, asked, code in (('/other/', 2, 'unreachable'), ('https://yappr.pages.dev/', 1, 'unreachable')):
+            calls = []
+
+            def fetch(url, _):
+                calls.append(url)
+                return response(301), {'location': target}, b''
+            page, _ = p.check_page('yap.pr', YAPPR[0], None, fetch, T0)
+            self.assertEqual((codes(page), len(calls)), ([code], asked))
+        gone = lambda url, _: (response(302), {'location': '/'}, b'') if url.endswith('/testing/') else (response(), {'content-type': 'text/html'}, app_page('testnet', '/testing/'))
+        self.assertEqual(p.check_page('yap.pr', YAPPR[1], None, gone, T0)[0]['problems'], [{'code': 'moved', 'detail': 'the homepage'}])
+
+    def test_the_longest_run_stays_inside_the_time_the_unit_allows(self):
+        unit = Path(__file__).with_name('dash-status-websites.service').read_text()
+        allowed = int(next(line.split('=')[1] for line in unit.splitlines() if line.startswith('TimeoutStartSec=')))
+        hops = [s.get('hops', p.SHAPE_HOPS) for s in p.SHAPE_PAGES]
+        # The last stretch without an idle reader starts when a page arrives, after its last request, and has at most
+        # the pages that can arrive that late.
+        reading = max(p.REQUEST_SECONDS * (n + 1) + p.JUDGE_SECONDS * -(-sum(h >= n for h in hops) // p.JUDGES) for n in set(hops))
+        self.assertEqual(p.PROBE_REQUESTS * p.REQUEST_SECONDS + p.JUDGE_SECONDS + reading, 260)
+        self.assertLess(260, allowed)
 
     def test_a_page_too_large_slow_or_broken_to_read_is_not_in_order_and_costs_no_other_page(self):
         page, _ = self.check(body=b'x' * (p.JUDGE_BYTES + 1))

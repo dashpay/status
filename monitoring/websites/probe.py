@@ -28,9 +28,11 @@ SITES = ('dash.dev', 'dash.org')
 INTERVAL = 300
 RETENTION = 7 * 86400
 MAX_BYTES = 4 * 1024 * 1024
+REQUEST_SECONDS = 25
+PROBE_REQUESTS = 5
 
-# Page checks. Each page is asked for at https://www.<site><path> and must be
-# that page: the address it ends at, its title, and a phrase or two of its own
+# Page checks. Each page is asked for at https://www.<site><path> (or at the
+# `host` it names) and must be that page: the address it ends at, its title, and a phrase or two of its own
 # text. The phrases are the page's content, not the menu every page carries.
 # `markers` off: the page shows headlines (forum thread titles, blog posts),
 # where a word such as "hacked" is news or conversation. `downloads`: every link
@@ -49,7 +51,15 @@ SHAPE_PAGES = (
     dict(path='/community/', title='Connect, Learn', phrases=('Engage with the community',)),
     dict(path='/blog/', title='Blog', phrases=('Read Article',), markers=False),
     dict(path='/forum/', title='Dash Forum', phrases=('Forum statistics', 'XenForo'), markers=False),
+    # Yappr is an app the browser draws: "Yappr" is all the text its HTML has, so there is nothing to measure or
+    # compare. `app` is the network the page must name in its own configuration, and its scripts must be those of its
+    # own path, which is what tells /testing/ from /staging/. `hops`: see the longest run, below.
+    dict(site='yap.pr', host='yap.pr', path='/', title='Yappr', app='mainnet', hops=1),
+    dict(site='yap.pr', host='yap.pr', path='/testing/', title='Yappr', app='testnet', hops=1),
+    dict(site='yap.pr', host='yap.pr', path='/staging/', title='Yappr', app='testnet', hops=1),
+    dict(site='yappr.pages.dev', host='yappr.pages.dev', path='/', title='Yappr', app='mainnet', hops=1),
 )
+APP_CONFIG = 'yappr-contract-config'  # the <meta> a Yappr build writes its effective settings into
 MIN_TEXT = 1000  # characters of visible text; an error page or an empty shell has fewer
 # Words a defaced page carries and these pages do not. The name is what is reported, never the page's text.
 MARKERS = (('hacked by', re.compile(r'\bhacked\s+by\b', re.I)), ('defaced', re.compile(r'\bdefaced\b', re.I)),
@@ -82,14 +92,16 @@ JUDGE_SECONDS = 10  # wall clock; a child that had the processor is stopped by t
 JUDGE_CPU_SECONDS = 6
 JUDGE_MEMORY = 128 * 1024 * 1024
 JUDGE = [sys.executable, '-I', '-B', os.path.abspath(__file__), '--judge']
-JUDGING = threading.BoundedSemaphore(2)
-# Memory: two children of 128 MiB, the collector itself, and up to ten curl
+JUDGES = 2
+JUDGING = threading.BoundedSemaphore(JUDGES)
+# Memory: two children of 128 MiB, the collector itself, and up to fourteen curl
 # processes stay under the unit's 512 MiB; the unit also has OOMPolicy=continue,
 # so that a child the kernel kills is one page not read and not the end of the run.
 # The longest a run can take: the two timing probes side by side (5 requests of
 # 25 s, then their homepages read: 10 s), then every page at once (3 requests
 # of 25 s), then the reading, two pages at a time (5 rounds of 10 s): 260 s.
-# The unit allows 280.
+# The unit allows 280. The four pages with `hops=1` add nothing to that: they
+# are fetched after 2 requests, and read (2 rounds) before the third is over.
 
 
 class CollectorTrouble(Exception):
@@ -132,7 +144,7 @@ def fetch_hop(url, directory):
                         '--connect-timeout', '8', '--max-filesize', str(MAX_BYTES),
                         '--user-agent', 'DashStatusWebsiteProbe/1.0', '--dump-header', str(headers),
                         '--output', str(body), '--write-out', '%{json}', url],
-                       capture_output=True, text=True, timeout=25)
+                       capture_output=True, text=True, timeout=REQUEST_SECONDS)
     if p.returncode:
         # Do not publish raw curl diagnostics, headers, addresses, or cookies.
         codes = {6: 'DNS lookup failed', 7: 'Connection failed', 28: 'Request timed out',
@@ -156,7 +168,7 @@ def probe(site, fetch=fetch_hop):
     hops = []
     try:
         with tempfile.TemporaryDirectory() as directory:
-            for _ in range(5):
+            for _ in range(PROBE_REQUESTS):
                 if not allowed(url, site):
                     raise ValueError('Redirect outside the approved HTTPS website')
                 m, h, body = fetch(url, directory)
@@ -205,13 +217,20 @@ class PageText(HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.parts, self.title_parts, self.links = [], [], []
+        self.parts, self.title_parts, self.links, self.scripts, self.metas = [], [], [], [], {}
         self._hidden = self._titles = 0
         self._in_title = False
 
     def handle_starttag(self, tag, attrs):
         if tag in ('script', 'style'):
             self._hidden += 1
+            src = dict(attrs).get('src')
+            if tag == 'script' and src:
+                self.scripts.append(src)
+        elif tag == 'meta':
+            a = dict(attrs)
+            if a.get('name'):
+                self.metas.setdefault(a['name'], a.get('content') or '')
         elif tag == 'title':
             # The document's title is the first one; an inline SVG has titles of its own.
             self._titles += 1
@@ -259,10 +278,10 @@ def seconds_since(at, now):
         return None
 
 
-def fetch_page(url, site, fetch):
+def fetch_page(url, site, fetch, hops=SHAPE_HOPS):
     """Follow redirects inside the site. Returns (status, final URL, content type, Cloudflare's `cf-mitigated`, body)."""
     with tempfile.TemporaryDirectory() as directory:
-        for _ in range(SHAPE_HOPS + 1):
+        for _ in range(hops + 1):
             if not allowed(url, site):
                 raise ValueError('Redirect outside the approved HTTPS website')
             m, h, body = fetch(url, directory)
@@ -273,11 +292,30 @@ def fetch_page(url, site, fetch):
                 url = urljoin(url, h['location'])
                 continue
             return code, url, h.get('content-type', '').lower(), h.get('cf-mitigated', '').strip().lower(), body
-    raise ValueError('Too many redirects (maximum %d followed)' % SHAPE_HOPS)
+    raise ValueError('Too many redirects (maximum %d followed)' % hops)
 
 
 def same_page(final_url, path):
     return (urlsplit(final_url).path.rstrip('/') or '/') == (path.rstrip('/') or '/')
+
+
+def app_network(page):
+    """The network a Yappr page says it was built for, or None."""
+    try:
+        return json.loads(page.metas[APP_CONFIG])['$network']['network']
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def own_script(src, final_url, spec, site):
+    try:
+        url = urljoin(final_url, src.strip())
+        path = urlsplit(url).path
+        # Plain characters and no step back up the path, written out or encoded: a browser would leave the page's own path by it.
+        return (allowed(url, site) and re.fullmatch(re.escape(spec['path']) + r'_next/static/[A-Za-z0-9._/-]+', path) is not None
+                and '..' not in path.split('/'))
+    except ValueError:
+        return False
 
 
 def content_problems(spec, site, final_url, body):
@@ -298,7 +336,7 @@ def content_problems(spec, site, final_url, body):
     page.feed(body.decode('utf-8', errors='replace'))
     page.close()
     text, lowered = page.text, page.text.casefold()
-    if len(text) < spec.get('minText', MIN_TEXT):
+    if not spec.get('app') and len(text) < spec.get('minText', MIN_TEXT):
         add('short', '%d characters' % len(text))
     if spec['title'].casefold() not in page.title.casefold():
         add('title', spec['title'])
@@ -329,6 +367,12 @@ def content_problems(spec, site, final_url, body):
             add('download_link', '%d of %d download links' % (foreign, files))
         if not files:
             add('no_downloads')
+    if spec.get('app'):
+        if app_network(page) != spec['app']:
+            add('app_network', spec['app'])
+        if not any(own_script(src, final_url, spec, site) for src in page.scripts):
+            add('no_app')
+        return problems, []  # no words: nothing to compare the next reading with
     return problems, words(text)
 
 
@@ -437,7 +481,7 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
     if 'baseline' in keep and (age is None or age > BASELINE_MAX_AGE):
         keep = {}
     try:
-        status, final_url, content_type, mitigated, body = fetch_page('https://www.%s%s' % (site, spec['path']), site, fetch)
+        status, final_url, content_type, mitigated, body = fetch_page('https://%s%s' % (spec.get('host', 'www.' + site), spec['path']), site, fetch, spec.get('hops', SHAPE_HOPS))
     except (ValueError, OSError, subprocess.TimeoutExpired) as e:
         # Our own sentences only: an error text that carries anything else is not passed on.
         said = str(e) if isinstance(e, ValueError) and PLAIN_ERROR.match(str(e)) else 'Probe could not complete'
@@ -500,12 +544,13 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
     return page, keep
 
 
-def check_pages(state, site=SHAPE_SITE, pages=SHAPE_PAGES, fetch=fetch_hop, now=None):
+def check_pages(state, pages=SHAPE_PAGES, fetch=fetch_hop, now=None):
     """All page checks. Returns (the report's `shape` section, the state to keep)."""
     old = state.get('pages', {}) if isinstance(state, dict) and isinstance(state.get('pages'), dict) else {}
-    key = lambda spec: '%s%s' % (site, spec['path'])
+    site = lambda spec: spec.get('site', SHAPE_SITE)
+    key = lambda spec: site(spec) + spec['path']
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(pages))) as pool:
-        results = list(pool.map(lambda spec: check_page(site, spec, old.get(key(spec)), fetch, now), pages))
+        results = list(pool.map(lambda spec: check_page(site(spec), spec, old.get(key(spec)), fetch, now), pages))
     return ({'at': stamp(), 'pages': [page for page, _ in results]},
             {'schemaVersion': 1, 'pages': {key(spec): keep for spec, (_, keep) in zip(pages, results)}})
 
@@ -581,7 +626,7 @@ def collect(output):
         except Exception as e:
             failed = e
         print(json.dumps({'generatedAt': report['generatedAt'], 'sites': [{'site': s['site'], 'ok': s['latest']['ok'], 'ttfbMs': s['latest'].get('ttfbMs'), 'error': s['latest'].get('error')} for s in sites],
-                          'pages': {'failed': type(failed).__name__} if failed else {'checked': len(shape['pages']), 'wrong': {p['path']: [x['code'] for x in p['problems']] for p in shape['pages'] if not p['ok']}}}))
+                          'pages': {'failed': type(failed).__name__} if failed else {'checked': len(shape['pages']), 'wrong': {p['site'] + p['path']: [x['code'] for x in p['problems']] for p in shape['pages'] if not p['ok']}}}))
         if failed:
             raise failed  # the unit fails and the journal has the trace
 

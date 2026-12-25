@@ -688,7 +688,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     const hostMap = new Map();
     for (const [id, r] of Object.entries(reporters || {})) if (!excluded.has(id)) hostMap.set(id, r?.label || id);
     const repoSet = new Set();
-    const siteSet = new Set(['www.dash.org']);
+    const siteSet = new Set(['www.dash.org', 'yap.pr', 'yappr.pages.dev']);
     const alarmSet = new Set();
     for (const { issue } of sorted) {
       if (issue.domain === 'ci') {
