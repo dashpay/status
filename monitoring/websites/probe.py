@@ -28,6 +28,8 @@ SITES = ('dash.dev', 'dash.org')
 INTERVAL = 300
 RETENTION = 7 * 86400
 MAX_BYTES = 4 * 1024 * 1024
+REQUEST_SECONDS = 25
+PROBE_REQUESTS = 5
 
 # Page checks. Each page is asked for at https://www.<site><path> (or at the
 # `host` it names) and must be that page: the address it ends at, its title, and a phrase or two of its own
@@ -90,7 +92,8 @@ JUDGE_SECONDS = 10  # wall clock; a child that had the processor is stopped by t
 JUDGE_CPU_SECONDS = 6
 JUDGE_MEMORY = 128 * 1024 * 1024
 JUDGE = [sys.executable, '-I', '-B', os.path.abspath(__file__), '--judge']
-JUDGING = threading.BoundedSemaphore(2)
+JUDGES = 2
+JUDGING = threading.BoundedSemaphore(JUDGES)
 # Memory: two children of 128 MiB, the collector itself, and up to fourteen curl
 # processes stay under the unit's 512 MiB; the unit also has OOMPolicy=continue,
 # so that a child the kernel kills is one page not read and not the end of the run.
@@ -141,7 +144,7 @@ def fetch_hop(url, directory):
                         '--connect-timeout', '8', '--max-filesize', str(MAX_BYTES),
                         '--user-agent', 'DashStatusWebsiteProbe/1.0', '--dump-header', str(headers),
                         '--output', str(body), '--write-out', '%{json}', url],
-                       capture_output=True, text=True, timeout=25)
+                       capture_output=True, text=True, timeout=REQUEST_SECONDS)
     if p.returncode:
         # Do not publish raw curl diagnostics, headers, addresses, or cookies.
         codes = {6: 'DNS lookup failed', 7: 'Connection failed', 28: 'Request timed out',
@@ -165,7 +168,7 @@ def probe(site, fetch=fetch_hop):
     hops = []
     try:
         with tempfile.TemporaryDirectory() as directory:
-            for _ in range(5):
+            for _ in range(PROBE_REQUESTS):
                 if not allowed(url, site):
                     raise ValueError('Redirect outside the approved HTTPS website')
                 m, h, body = fetch(url, directory)
@@ -307,7 +310,10 @@ def app_network(page):
 def own_script(src, final_url, spec, site):
     try:
         url = urljoin(final_url, src.strip())
-        return allowed(url, site) and urlsplit(url).path.startswith(spec['path'] + '_next/static/')
+        path = urlsplit(url).path
+        # Plain characters and no step back up the path, written out or encoded: a browser would leave the page's own path by it.
+        return (allowed(url, site) and re.fullmatch(re.escape(spec['path']) + r'_next/static/[A-Za-z0-9._/-]+', path) is not None
+                and '..' not in path.split('/'))
     except ValueError:
         return False
 

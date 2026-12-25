@@ -393,6 +393,10 @@ class PageCheckTests(unittest.TestCase):
             page, _ = yappr_check(root, app_page('mainnet', '/', src=src))
             self.assertEqual(codes(page), ['no_app'], src)
         self.assertTrue(yappr_check(root, app_page('mainnet', '/', src='https://yap.pr/_next/static/a.js'))[0]['ok'])
+        for step in ('..', '%2e%2e', '%2E.'):
+            src = 'https://yap.pr/testing/_next/static/' + '/'.join([step] * 3) + '/_next/static/a.js'
+            self.assertEqual(codes(yappr_check(YAPPR[1], app_page('testnet', '/testing/', src=src))[0]), ['no_app'], src)
+        self.assertEqual(codes(yappr_check(YAPPR[1], app_page('testnet', '/testing/', src='https://yap.pr/testing/_next/static/..\\..\\a.js'))[0]), ['no_app'])
 
     def test_yappr_is_followed_for_one_redirect_inside_its_site(self):
         for target, asked, code in (('/other/', 2, 'unreachable'), ('https://yappr.pages.dev/', 1, 'unreachable')):
@@ -409,12 +413,11 @@ class PageCheckTests(unittest.TestCase):
     def test_the_longest_run_stays_inside_the_time_the_unit_allows(self):
         unit = Path(__file__).with_name('dash-status-websites.service').read_text()
         allowed = int(next(line.split('=')[1] for line in unit.splitlines() if line.startswith('TimeoutStartSec=')))
-        request, readers = 25, 2
         hops = [s.get('hops', p.SHAPE_HOPS) for s in p.SHAPE_PAGES]
         # The last stretch without an idle reader starts when a page arrives, after its last request, and has at most
         # the pages that can arrive that late.
-        reading = max(request * (n + 1) + p.JUDGE_SECONDS * -(-sum(h >= n for h in hops) // readers) for n in set(hops))
-        self.assertEqual(5 * request + p.JUDGE_SECONDS + reading, 260)
+        reading = max(p.REQUEST_SECONDS * (n + 1) + p.JUDGE_SECONDS * -(-sum(h >= n for h in hops) // p.JUDGES) for n in set(hops))
+        self.assertEqual(p.PROBE_REQUESTS * p.REQUEST_SECONDS + p.JUDGE_SECONDS + reading, 260)
         self.assertLess(260, allowed)
 
     def test_a_page_too_large_slow_or_broken_to_read_is_not_in_order_and_costs_no_other_page(self):
