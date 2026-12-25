@@ -725,6 +725,59 @@ test('API tokens: an admin issues one; a bot queues and confirms operations with
   } finally { w.close(); }
 });
 
+test('private devnet keys: only a token issued for them, only on its devnets, only what it asks for', async () => {
+  const seen = [];
+  const w = await start(9920871, [], { keyReader: async (socket, network, user, want) => {
+    seen.push({ network, want });
+    if (want.nodes?.includes('validators-099')) throw Object.assign(Error('x'), { code: 'key-nodes' });
+    if (want.nodes?.includes('validators-098')) throw Object.assign(Error('x'), { code: 'key-service-busy' });
+    return { fixturePrivateKey: 'fixture-only' };
+  } });
+  try {
+    const csrf = await w.login();
+    writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' }, 'devnet-other': { status: 'ready' } }));
+    const post = (call, network, body) => call(`/api/networks/${network}/keys`, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
+    assert.equal((await issueToken(w, csrf, { label: 'x', role: 'viewer', networks: ['*'], devnetKeys: 'yes' })).status, 400);
+    const plain = await issueToken(w, csrf, { label: 'plain admin', role: 'admin' });
+    const qa = await issueToken(w, csrf, { label: 'qa', role: 'viewer', networks: ['devnet-sakura', 'testnet'], devnetKeys: true });
+    assert.deepEqual([plain.devnetKeys, qa.devnetKeys], [false, true]);
+
+    // An admin token without the grant, as every token issued before it existed, reads nothing.
+    const refused = await post(bot(w, plain.token), 'devnet-sakura');
+    assert.equal(refused.status, 403); assert.match((await refused.json()).error, /not issued with access/);
+    const call = bot(w, qa.token);
+    assert.equal((await post(call, 'devnet-other')).status, 403, 'a devnet it was not issued for');
+    assert.equal((await post(call, 'testnet')).status, 404, 'never testnet, even when its networks name it');
+    assert.equal((await post(call, 'devnet-sakura', { keys: ['voting', 'rpc'] })).status, 400);
+    assert.equal((await post(call, 'devnet-sakura', { nodes: ['../x'] })).status, 400);
+    assert.deepEqual(seen, [], 'nothing refused reached the key service');
+
+    const ok = await post(call, 'devnet-sakura', { keys: ['voting'], nodes: ['validators-001'] });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('cache-control'), 'private, no-store');
+    assert.equal((await ok.json()).fixturePrivateKey, 'fixture-only');
+    assert.deepEqual(seen, [{ network: 'devnet-sakura', want: { keys: ['voting'], nodes: ['validators-001'] } }]);
+    assert.equal((await post(call, 'devnet-sakura', { nodes: ['validators-099'] })).status, 400);
+    const busy = await post(call, 'devnet-sakura', { nodes: ['validators-098'] });
+    assert.deepEqual([busy.status, busy.headers.get('retry-after')], [429, '15']);
+    // The viewer role stays a viewer: keys, and no operation.
+    assert.equal((await call('/api/networks/devnet-sakura/ops', { method: 'POST', body: JSON.stringify({ action: 'doctor', nodes: [] }) })).status, 403);
+  } finally { w.close(); }
+});
+
+test('private devnet keys: a token revoked while the keys are read gets none', async () => {
+  let revoke;
+  const w = await start(9920871, [], { keyReader: async () => { await revoke(); return { fixturePrivateKey: 'fixture-only' }; } });
+  try {
+    const csrf = await w.login();
+    writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' } }));
+    const { id, token } = await issueToken(w, csrf, { label: 'qa', role: 'operator', networks: ['devnet-sakura'], devnetKeys: true });
+    revoke = () => w.req(`/api/tokens/${id}`, { method: 'DELETE', headers: { 'x-csrf-token': csrf } });
+    const r = await bot(w, token)('/api/networks/devnet-sakura/keys', { method: 'POST' });
+    assert.equal(r.status, 403); assert.ok(!(await r.text()).includes('fixture-only'));
+  } finally { w.close(); }
+});
+
 test('API tokens operate networks only: no settings, access, tokens, remediation or private keys', async () => {
   const w = await start();
   try {

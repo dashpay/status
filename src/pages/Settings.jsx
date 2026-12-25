@@ -245,6 +245,7 @@ function ApiTokens({ names }) {
   const [role, setRole] = useState('operator');
   const [networks, setNetworks] = useState([]);
   const [days, setDays] = useState('');
+  const [devnetKeys, setDevnetKeys] = useState(false);
   const [issued, setIssued] = useState(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState(null);
@@ -256,8 +257,8 @@ function ApiTokens({ names }) {
     if (busy) return;
     setBusy(true); setErr(null); setIssued(null);
     try {
-      const t = await api('/api/tokens', { method: 'POST', body: { label, role, networks: role === 'admin' ? ['*'] : networks, ...(days ? { expiresDays: Number(days) } : {}) } });
-      setIssued(t); setLabel(''); setNetworks([]); setDays('');
+      const t = await api('/api/tokens', { method: 'POST', body: { label, role, networks: role === 'admin' ? ['*'] : networks, ...(days ? { expiresDays: Number(days) } : {}), ...(devnetKeys ? { devnetKeys: true } : {}) } });
+      setIssued(t); setLabel(''); setNetworks([]); setDays(''); setDevnetKeys(false);
       setTokens((await api('/api/tokens')).tokens);
     } catch (x) { setErr(x); } finally { setBusy(false); }
   };
@@ -276,8 +277,9 @@ function ApiTokens({ names }) {
         </select>
         {role !== 'admin' && <div className="flex flex-wrap gap-1" role="group" aria-label="Token networks">{['*', ...names].map((n) => <button type="button" key={n} aria-pressed={networks.includes(n)} className={`chip ${networks.includes(n) ? 'on' : ''}`} onClick={() => toggle(n)}>{n === '*' ? 'all networks' : n}</button>)}</div>}
         <input className="input w-36" aria-label="Token expiry in days" inputMode="numeric" placeholder="expires in days" value={days} onChange={(e) => setDays(e.target.value.replace(/\D/g, ''))} />
+        <label className="flex items-center gap-1.5 text-[12px]"><input type="checkbox" checked={devnetKeys} onChange={(e) => setDevnetKeys(e.target.checked)} />reads private devnet keys</label>
         <button className="btn btn-primary" disabled={busy || !label.trim() || (role !== 'admin' && !networks.length)}>{busy ? 'Issuing…' : 'Issue token'}</button>
-        <span className="text-dim text-[11.5px] w-full">{TOKEN_ROLE_TEXT[role]}. Sent as <span className="mono">Authorization: Bearer …</span>. Tokens never change settings, access or tokens and never read private keys.</span>
+        <span className="text-dim text-[11.5px] w-full">{TOKEN_ROLE_TEXT[role]}. Sent as <span className="mono">Authorization: Bearer …</span>. Tokens never change settings, access or tokens. {devnetKeys ? 'This one reads the private keys of every devnet it covers, never of testnet or mainnet; a viewer token can do that and change nothing.' : 'This one reads no private keys.'}</span>
         {issued && (
           <div className="w-full border-t border-line pt-3">
             <div className="lv-warn text-[12px] mb-1">Copy this token now. It is not shown again.</div>
@@ -294,7 +296,7 @@ function ApiTokens({ names }) {
                 <tr key={t.id}>
                   <td>{t.label} <span className="text-faint mono text-[11px]">{t.id}</span></td>
                   <td className="mono">@{t.owner.login}</td>
-                  <td>{t.role}</td>
+                  <td>{t.role}{t.devnetKeys && <span className="text-dim"> + devnet keys</span>}</td>
                   <td className="!whitespace-normal">{t.networks.includes('*') ? <span className="text-dim">all networks</span> : t.networks.join(', ')}</td>
                   <td className="mono text-dim">{t.createdAt.slice(0, 10)}</td>
                   <td className="mono text-dim">{t.expiresAt ? t.expiresAt.slice(0, 10) : 'never'}</td>

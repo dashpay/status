@@ -559,8 +559,13 @@ api -X POST https://status.testnet.networks.dash.org/api/ops/$id/confirm -d "{\"
 - Tokens operate networks: read granted networks, operations and logs; create,
   confirm, cancel and resume operations their role allows (an `admin` token
   includes devnet lifecycle and Platform resets). They never change settings,
-  access, tokens, remediation controls or CI reporters and never read private
-  devnet keys; those answer `403` and need a signed-in account.
+  access, tokens, remediation controls or CI reporters; those answer `403` and
+  need a signed-in account.
+- A token reads **private devnet keys** only when it was issued with that box
+  ticked (`devnetKeys`), whatever its role, and only for devnets among its
+  networks. A `viewer` token on all networks with it reads the keys of every
+  devnet and changes nothing. Tokens issued before the box existed do not have it.
+  See [Devnet operator keys](#devnet-operator-keys).
 - One exception in the settings: an `admin` token may change **the versions a new
   devnet starts with**, because it already picks each of them per devnet.
 - One exception in remediation: an `admin` token may **remove a known entry**
@@ -607,6 +612,25 @@ POST `/api/networks/:name/keys` with the existing session, same-origin and CSRF
 checks. Grants reload before and after retrieval. Mainnet/Testnet are excluded.
 The ordinary connection files and event stream never contain keys.
 
+A bot calls the same route with an API token issued for it (`devnetKeys`, above).
+Ask for the keys the job needs; an empty body is every key of the devnet, its
+spork key included. Write the answer to a file only the job reads, not to a log
+or an agent's conversation:
+
+```sh
+umask 077
+# the voting keys of all validators
+api -X POST https://status.testnet.networks.dash.org/api/networks/devnet-x/keys -d '{"keys":["voting"]}' > voting.json
+# the owner key of one validator, and the devnet's shared payout key
+api -X POST https://status.testnet.networks.dash.org/api/networks/devnet-x/keys -d '{"keys":["owner","payout"],"nodes":["validators-001"]}' > withdrawal.json
+```
+
+`keys` takes `voting`, `owner`, `collateral`, `operator`, `platformNode` (per
+validator) and `spork`, `payout`, `faucet` (one per devnet). The answer has
+`validators[]` with `<kind>PrivateKey` beside the addresses, and `networkKeys`.
+One read runs at a time: `429` means another is running, try again. `503` means the
+devnet is not idle or a node's identity did not verify.
+
 Deploy `deploy/devnet-keys-compose.yml` with the same source image as web.
 Create `/srv/dash-status/key-access` owned by uid1000, mode0700; `deploy/deploy.sh`
 adds that compose file, and rolls `keys` together with web, on every host where
@@ -632,8 +656,8 @@ spork key may instead be held in the managed node's secret store; its address is
 verified in the same way. Unsupported scripts or ambiguous/mismatched identities
 fail closed. These paths do not convert wallets or change registrations.
 
-Responses are `private, no-store`; audit output contains only actor ID, network
-and time. UI data clears on hiding, unmount, background tab or five minutes.
+Responses are `private, no-store`; audit output contains only actor ID, token ID,
+network, the kinds and nodes asked for, and time. UI data clears on hiding, unmount, background tab or five minutes.
 Downloads are explicit private JSON files. Failures return a generic error;
 never log raw SSH/RPC responses while troubleshooting key access.
 For a wallet-side RPC -18, compare `listwallets` with `listwalletdir`: a wallet on

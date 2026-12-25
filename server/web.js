@@ -31,6 +31,7 @@ import { COMPONENTS, COMPONENT_REPOS, CORE_ONLY_REFUSAL, accessFor, coreOnlyHeld
 import { expectations } from '../shared/monitoring.js';
 import { evaluateNetwork, projectNetwork } from '../shared/evaluate.js';
 import { requestDevnetKeys } from './devnet-keys.js';
+import { devnetKeysFor, keySelection } from '../shared/devnet-keys.js';
 import { createApiTokens, presentsApiToken } from './api-tokens.js';
 import { devnetFiles } from '../shared/devnet-files.js';
 import { validateRequest } from '../agent/ops.js';
@@ -198,7 +199,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     // settingsValid has just read them: no second read that could fail between.
     if (!settingsValid()) return { status: 503, error: 'Access settings unavailable' };
     const t = tokens.authenticate(header);
-    const bot = t && { token: t.id, user: { id: t.owner.id, login: t.owner.login, token: t.id, grant: { role: t.role, networks: t.networks } } };
+    const bot = t && { token: t.id, user: { id: t.owner.id, login: t.owner.login, token: t.id, grant: { role: t.role, networks: t.networks, devnetKeys: t.devnetKeys } } };
     // A demoted or removed account takes its tokens with it at once.
     return bot && accessFor(settings, bot.user) ? { bot } : { status: 401, error: 'API token unknown, revoked or expired' };
   };
@@ -453,21 +454,31 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     res.json({ facts, files: devnetFiles(facts) });
   });
   // Explicit, network-scoped operator action; never part of config or stream data.
+  // An API token needs the `devnetKeys` grant it was issued with, whatever its role.
+  const requireKeys = requireAccess(devnetKeysFor, 'Operator access required');
   app.post('/api/networks/:name/keys', (req, res, next) => {
     if (!settingsValid()) return res.status(503).json({ error: 'Key access settings unavailable' });
     next();
-  }, signedIn, requireOperator, auth.csrf,
+  }, (req, res, next) => {
+    if (req.bot && !req.bot.user.grant.devnetKeys) return res.status(403).json({ error: 'This API token was not issued with access to private devnet keys; that needs a signed-in account or a token that has it' });
+    next();
+  }, requireKeys, csrf,
     rateLimit({ windowMs: 60_000, limit: 6, standardHeaders: true, legacyHeaders: false }), async (req, res) => {
       const n = settings.networks.find(x => x.name === req.params.name);
       if (!n || n.kind !== 'dashnet' || n.chainType !== 'devnet' || !/^devnet-[a-z0-9-]+$/.test(n.name)) return res.status(404).json({ error: 'Keys are available for managed devnets only' });
-      res.set({ 'Cache-Control': 'private, no-store', 'Pragma': 'no-cache' }); res.vary('Cookie');
+      res.set({ 'Cache-Control': 'private, no-store', 'Pragma': 'no-cache' }); res.vary('Cookie'); res.vary('Authorization');
+      let want;
+      try { want = keySelection(req.body); } catch (e) { return res.status(400).json({ error: e.message }); }
       try {
-        const result = await keyReader(keySocket, n.name, req.session.user);
+        const result = await keyReader(keySocket, n.name, req.session.user, want);
+        // The read takes a while: a token revoked or an account removed meanwhile gets nothing.
         reloadSettings();
-        if (!operatorFor(settings, user(req), n.name)) return res.status(403).json({ error: 'Operator access required' });
-        console.info(JSON.stringify({ event: 'devnet-key-access', network: n.name, actorId: req.session.user.id, at: new Date(clock()).toISOString() }));
+        if (botGone(req) || !devnetKeysFor(settings, user(req), n.name)) return res.status(403).json({ error: 'Operator access required' });
+        console.info(JSON.stringify({ event: 'devnet-key-access', network: n.name, actorId: req.session.user.id, ...(req.bot ? { token: req.bot.token } : {}), keys: want.keys || 'all', nodes: want.nodes || 'all', at: new Date(clock()).toISOString() }));
         return res.json(result);
       } catch (e) {
+        if (e?.code === 'key-nodes') return res.status(400).json({ error: 'nodes: this devnet has no validator of that name' });
+        if (e?.code === 'key-service-busy') return res.status(429).set('Retry-After', '15').json({ error: 'Another key read is running; try again in a few seconds' });
         // A missing key service is a deployment fault; do not blame the devnet for it.
         if (e?.code === 'key-service-down') {
           console.warn(JSON.stringify({ event: 'devnet-key-service-down', network: n.name, at: new Date(clock()).toISOString() }));
@@ -634,7 +645,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   app.post('/api/tokens', ...adminWrite, (req, res) => {
     try {
       const issued = tokens.issue(req.session.user, req.body || {});
-      console.info(JSON.stringify({ event: 'api-token-issued', token: issued.id, role: issued.role, networks: issued.networks, actorId: req.session.user.id, at: new Date(clock()).toISOString() }));
+      console.info(JSON.stringify({ event: 'api-token-issued', token: issued.id, role: issued.role, networks: issued.networks, devnetKeys: issued.devnetKeys, actorId: req.session.user.id, at: new Date(clock()).toISOString() }));
       res.status(201).set('Cache-Control', 'private, no-store').json(issued);
     } catch (e) { res.status(400).json({ error: e.message }); }
   });

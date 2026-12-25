@@ -1,14 +1,15 @@
 // API tokens: network operations for bots, without a browser session.
 //
 //   data/api-tokens.json   token id -> { label, hash (sha256 of the token), owner { id, login },
-//                                        role, networks, createdAt, expiresAt, lastUsedAt }
+//                                        role, networks, devnetKeys, createdAt, expiresAt, lastUsedAt }
 //
 // A token acts for the admin account that issued it and can only narrow that
 // account's access (shared/settings.js accessFor): removing or demoting the
 // account takes its tokens with it. Only the hash is stored; the token itself is
 // shown once, when issued. Tokens operate networks. They never manage access
-// or other tokens and never read private keys, and of the settings an admin
-// token changes only the versions a new devnet starts with (server/web.js).
+// or other tokens, and of the settings an admin token changes only the versions
+// a new devnet starts with (server/web.js). A token reads a devnet's private
+// keys only when it was issued with `devnetKeys` (shared/devnet-keys.js).
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import { ROLES, readJSON, writeAtomic } from '../shared/settings.js';
@@ -27,22 +28,23 @@ export function createApiTokens({ dataDir, clock = Date.now }) {
   const path = join(dataDir, 'api-tokens.json');
   const all = () => readJSON(path, {});
   const save = (tokens) => writeAtomic(path, JSON.stringify(tokens, null, 1), 0o600);
-  const view = ([id, t]) => ({ id, label: t.label, owner: t.owner, role: t.role, networks: t.networks, createdAt: t.createdAt, expiresAt: t.expiresAt || null, lastUsedAt: t.lastUsedAt || null });
+  const view = ([id, t]) => ({ id, label: t.label, owner: t.owner, role: t.role, networks: t.networks, devnetKeys: t.devnetKeys === true, createdAt: t.createdAt, expiresAt: t.expiresAt || null, lastUsedAt: t.lastUsedAt || null });
 
-  function issue(owner, { label, role, networks, expiresDays } = {}) {
+  function issue(owner, { label, role, networks, expiresDays, devnetKeys } = {}) {
     if (!Number.isInteger(owner?.id) || typeof owner.login !== 'string') throw new Error('a token needs the account that issues it');
     if (typeof label !== 'string' || !LABEL.test(label.trim())) throw new Error('label: 1-40 letters, digits, spaces and . _ -');
     if (!ROLES.includes(role)) throw new Error(`role must be ${ROLES.join(', ')}`);
     const nets = role === 'admin' ? ['*'] : networks;
     if (!Array.isArray(nets) || !nets.length || nets.length > 40 || !nets.every((n) => n === '*' || (typeof n === 'string' && NETWORK.test(n)))) throw new Error('grant at least one network');
     if (expiresDays != null && (!Number.isInteger(expiresDays) || expiresDays < 1 || expiresDays > 365)) throw new Error('expiry must be 1 to 365 days, or empty for none');
+    if (devnetKeys !== undefined && typeof devnetKeys !== 'boolean') throw new Error('devnetKeys must be true or false');
     const tokens = all();
     if (Object.keys(tokens).length >= MAX_TOKENS) throw new Error(`at most ${MAX_TOKENS} tokens; revoke one first`);
     let id;
     do id = randomBytes(4).toString('hex'); while (Object.hasOwn(tokens, id));
     const token = `dst_${id}_${randomBytes(32).toString('base64url')}`;
     const now = clock();
-    tokens[id] = { label: label.trim(), hash: sha256(token), owner: { id: owner.id, login: owner.login }, role, networks: [...new Set(nets)], createdAt: new Date(now).toISOString(),
+    tokens[id] = { label: label.trim(), hash: sha256(token), owner: { id: owner.id, login: owner.login }, role, networks: [...new Set(nets)], ...(devnetKeys ? { devnetKeys: true } : {}), createdAt: new Date(now).toISOString(),
       ...(expiresDays ? { expiresAt: new Date(now + expiresDays * 86400_000).toISOString() } : {}) };
     save(tokens);
     return { ...view([id, tokens[id]]), token };
