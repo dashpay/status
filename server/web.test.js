@@ -1067,10 +1067,21 @@ test('API tokens: an admin token sets the repair switch and the policy, on recor
     assert.deepEqual([browser.status, 'updatedVia' in (await browser.json()).control, 'updatedVia' in stored(), stored().updatedBy], [200, false, false, 'someone']);
     assert.equal('token' in logged.find((e) => e.event === 'remediation-policy-changed'), false);
 
+    // Entries that could not be read and went with a token's save: that line names the token too.
+    writeFileSync(join(w.dataDir, 'remediation-control.json'), JSON.stringify({ ...stored(), policy: { ...stored().policy, targets: { 'network:devnet-x': 'mute', 'network:Bad Name': 'repair' } } }));
+    logged.length = 0;
+    console.info = (line) => { try { logged.push(JSON.parse(line)); } catch { /* not ours */ } };
+    assert.equal((await send(admin, ['PATCH', '/api/remediation/policy', {}])).status, 200);
+    console.info = info;
+    const droppedLine = logged.find((e) => e.event === 'remediation-policy-entries-dropped');
+    assert.deepEqual([droppedLine.dropped, droppedLine.by, droppedLine.token], [['targets.network:Bad Name'], 'someone', issued.id]);
+
     // The account behind the token is demoted: the token changes nothing any more.
     const before = readFileSync(join(w.dataDir, 'remediation-control.json'), 'utf8');
     const good = JSON.parse(readFileSync(join(w.dataDir, 'settings.json'), 'utf8'));
     writeFileSync(join(w.dataDir, 'settings.json'), JSON.stringify({ ...good, operators: [{ id: 77, login: 'op', role: 'admin', networks: ['*'] }, { id: 9920871, login: 'someone', role: 'operator', networks: ['*'] }] }));
+    // The session first, before any request has made this process read the file again: the guard reads it itself.
+    for (const [method, path, body] of writes) assert.equal((await w.req(path, { method, ...json(body, { 'x-csrf-token': csrf }) })).status, 403, `${method} ${path}: the demoted account's session`);
     for (const write of writes) assert.equal((await send(admin, write)).status, 403, `${write[0]} ${write[1]}: demoted`);
     // A settings file that cannot be read authorizes no token.
     writeFileSync(join(w.dataDir, 'settings.json'), '{ not json');

@@ -712,7 +712,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // answer is what was saved, not an error for a change that took effect.
   const saved = (res, control) => {
     // Entries of a hand-edited policy that could not be read went with this write: on record.
-    if (control.dropped) console.info(JSON.stringify({ event: 'remediation-policy-entries-dropped', dropped: control.dropped, seq: control.seq, by: control.updatedBy, at: control.updatedAt }));
+    if (control.dropped) console.info(JSON.stringify({ event: 'remediation-policy-entries-dropped', dropped: control.dropped, seq: control.seq, by: control.updatedBy,
+      ...(control.updatedVia ? { token: control.updatedVia } : {}), at: control.updatedAt }));
     try { triage.refresh(); } catch (e) { console.info(JSON.stringify({ event: 'remediation-refresh-failed', error: String(e.message).slice(0, 200), at: new Date(clock()).toISOString() })); }
     push('remediation', { at: new Date(clock()).toISOString() });
     res.json({ control });
@@ -721,7 +722,12 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     const s = principal(req);
     if (!s) return res.status(401).json({ error: 'Sign in required' });
     req.session = s;
-    // Read afresh: somebody who was demoted a moment ago changes nothing here.
+    // Read afresh: a session whose account was demoted a moment ago changes
+    // nothing here, whatever this process last read. (A token's account was
+    // read by the token check above.) While settings.json cannot be read, a
+    // token is refused there with 503 and a session goes by the built-in
+    // defaults, as on every other route: the administrator they name can
+    // still put repair off from the browser.
     csrf(req, res, () => { reloadSettings(); return isAdmin(req) ? next() : res.status(403).json({ error: 'Only admins change the repair switch and the remediation policy' }); });
   };
   // On record: who, through which token if any, and what the switch says now.
