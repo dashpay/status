@@ -32,6 +32,26 @@ test('the switch is off until an administrator turns it on; every change advance
   assert.deepEqual([setDispatch(root, true, 'someone', now).seq, loadControl(root).dispatch], [1, 'on']);
 });
 
+test('a change through an API token keeps the token id, and the next change without one takes it away', (t) => {
+  const root = fixture(t);
+  const viaToken = setDispatch(root, true, 'someone', now, { token: '49f52a89' });
+  assert.deepEqual([viaToken.updatedBy, viaToken.updatedVia, stored(root).updatedVia], ['someone', '49f52a89', '49f52a89']);
+  const policy = updatePolicy(root, { targets: { 'network:devnet-x': 'observe' } }, 'someone', now + 1000, { token: 'a1b2c3d4' });
+  assert.deepEqual([policy.updatedVia, stored(root).updatedVia, loadControl(root).updatedVia], ['a1b2c3d4', 'a1b2c3d4', 'a1b2c3d4']);
+  // Nothing that is not a token id is kept: not from a caller, not from a file somebody edited.
+  for (const never of ['49F52A89', '49f52a8', '49f52a890', 'dst_49f52a89_secret', 12345678, { id: '49f52a89' }, '']) {
+    assert.equal('updatedVia' in updatePolicy(root, {}, 'someone', now + 2000, { token: never }), false, JSON.stringify(never));
+    assert.equal('updatedVia' in stored(root), false, JSON.stringify(never));
+    writeFileSync(join(root, 'remediation-control.json'), JSON.stringify({ ...stored(root), updatedVia: never }));
+    assert.equal('updatedVia' in loadControl(root), false, JSON.stringify(never));
+  }
+  setDispatch(root, false, 'someone', now + 3000, { token: '49f52a89' });
+  const browser = setDispatch(root, true, 'other', now + 4000);
+  assert.deepEqual([browser.updatedBy, 'updatedVia' in browser, 'updatedVia' in stored(root)], ['other', false, false]);
+  const again = updatePolicy(root, { targets: { 'network:devnet-x': null } }, 'other', now + 5000);
+  assert.deepEqual(['updatedVia' in again, 'updatedVia' in stored(root)], [false, false]);
+});
+
 test('the file keeps the form the release before this one wrote and reads', (t) => {
   const root = fixture(t), file = join(root, 'remediation-control.json');
   // As that release left it, a queue clear included.

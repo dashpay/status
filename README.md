@@ -559,19 +559,26 @@ api -X POST https://status.testnet.networks.dash.org/api/ops/$id/confirm -d "{\"
 - Tokens operate networks: read granted networks, operations and logs; create,
   confirm, cancel and resume operations their role allows (an `admin` token
   includes devnet lifecycle and Platform resets). They never change settings,
-  access, tokens, remediation controls or CI reporters; those answer `403` and
-  need a signed-in account.
+  access, tokens or CI reporters; those answer `403` and need a signed-in
+  account.
 - An `admin` token reads the **private keys of every devnet**. An `operator` or
   `viewer` token reads them only when it was issued with that box ticked
   (`devnetKeys`), and only for devnets among its networks. A `viewer` token on
   all networks with it reads the keys of every devnet and changes nothing.
   See [Devnet operator keys](#devnet-operator-keys).
+- In triage an `admin` token may **remove a known entry**
+  (`DELETE /api/remediation/known/<id>`), which puts the faults it covered back
+  in front of triage. It files and changes none.
+- An `admin` token may set **the repair switch and the remediation policy**
+  (`POST /api/remediation/dispatch`, `PATCH` and `PUT /api/remediation/policy`),
+  like the account it acts for: a bot that runs a devnet sets it to observe for
+  somebody's fault tests without waiting for a browser session. The web process
+  logs each change with the account and the token id, and the Remediation page
+  shows the token beside the account. An `operator` or `viewer` token is
+  refused, and so is the triage worker's own token, which is no account.
+  Clearing the activity list stays with the signed-in account.
 - One exception in the settings: an `admin` token may change **the versions a new
   devnet starts with**, because it already picks each of them per devnet.
-- One exception in remediation: an `admin` token may **remove a known entry**
-  (`DELETE /api/remediation/known/<id>`), which puts the faults it covered back
-  in front of triage. It files and changes none, and the switch and the policy
-  stay with the signed-in account.
   `PATCH /api/settings/devnet-versions` takes only the keys to change, under
   `images` (`core`, `drive`, `tenderdash`, `dapi`, `gateway`, `helper`, `acme`)
   and `services` (`quorumServer`, `insightImage`, `explorerVersion`); anything

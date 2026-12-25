@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
-import fs, { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -821,7 +821,7 @@ test('private devnet keys: a token revoked while the keys are read gets none', a
   } finally { w.close(); }
 });
 
-test('API tokens operate networks only: no settings, access, tokens or remediation', async () => {
+test('API tokens operate networks only: no settings, access, tokens, CI reporters or activity clear', async () => {
   const w = await start();
   try {
     const csrf = await w.login();
@@ -833,7 +833,7 @@ test('API tokens operate networks only: no settings, access, tokens or remediati
     const refused = [
       ['PUT', '/api/settings', { settings }], ['PUT', '/api/access/583231', { login: 'octocat', role: 'admin' }], ['DELETE', '/api/access/9920871'],
       ['GET', '/api/tokens'], ['POST', '/api/tokens', { label: 'more', role: 'admin' }], ['DELETE', '/api/tokens/00000000'],
-      ['POST', '/api/remediation/dispatch', { enabled: true }], ['POST', '/api/ci/reporters', { label: 'h' }],
+      ['POST', '/api/remediation/activity/clear', {}], ['POST', '/api/ci/reporters', { label: 'h' }],
     ];
     for (const [method, path, body] of refused) {
       // Even with the admin's own cookie and CSRF value attached, a token request stays a token request.
@@ -978,11 +978,11 @@ test('API tokens: an admin token removes a known entry, and makes no other triag
     assert.deepEqual([line.entry, line.by, line.token], [A, 'someone', issued.id]);
     assert.equal((await remove(admin, A)).status, 404, 'gone is gone');
 
-    // Everything else in triage and remediation still needs the signed-in account, or the worker's own token.
+    // Filing and changing entries and reports still need the signed-in account, or the worker's own token.
     const pattern = { domain: 'aws', scope: 'us-west-2', target: 'host-c-diskspace', code: 'aws_alarm', severity: 'warning' };
     const refused = [
       ['POST', '/api/remediation/known', { reason: 'filed by a token', match: [pattern] }], ['PATCH', `/api/remediation/known/${B}`, { reason: 'reworded by a token' }],
-      ['PUT', '/api/remediation/incidents/ffffffffffffffff', { state: 'noted' }], ['POST', '/api/remediation/dispatch', { enabled: false }],
+      ['PUT', '/api/remediation/incidents/ffffffffffffffff', { state: 'noted' }], ['POST', '/api/remediation/activity/clear', {}],
     ];
     for (const [method, path, body] of refused) {
       const r = await admin(path, { method, body: JSON.stringify(body) });
@@ -999,6 +999,95 @@ test('API tokens: an admin token removes a known entry, and makes no other triag
     assert.deepEqual(ids(), []);
     assert.equal('token' in logged.find((e) => e.entry === B), false);
   } finally { console.info = info; w.close(); }
+});
+
+test('API tokens: an admin token sets the repair switch and the policy, on record with its id; no other token does', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'control-tokens-'));
+  const workerToken = 'w'.repeat(40);
+  writeFileSync(join(dir, 'workers.json'), JSON.stringify({ schemaVersion: 1, workers: { infraclaw: createHash('sha256').update(workerToken).digest('hex') } }));
+  const w = await start(9920871, [{ id: 77, login: 'op', role: 'operator', networks: ['*'] }], { triageWorkersFile: join(dir, 'workers.json') });
+  const info = console.info, logged = [];
+  try {
+    const stored = () => JSON.parse(readFileSync(join(w.dataDir, 'remediation-control.json'), 'utf8'));
+    const untouched = () => assert.equal(existsSync(join(w.dataDir, 'remediation-control.json')), false);
+    const observe = { targets: { 'network:devnet-sotol': 'observe' } };
+    const writes = [['POST', '/api/remediation/dispatch', { enabled: true }], ['PATCH', '/api/remediation/policy', observe], ['PUT', '/api/remediation/policy', observe]];
+    const send = (call, [method, path, body], headers = {}) => call(path, { method, body: JSON.stringify(body), headers });
+    const csrf = await w.login();
+    const issued = await issueToken(w, csrf, { label: 'admin bot', role: 'admin' });
+    const admin = bot(w, issued.token);
+    const operator = bot(w, (await issueToken(w, csrf, { label: 'operator bot', role: 'operator', networks: ['*'] })).token);
+    const viewer = bot(w, (await issueToken(w, csrf, { label: 'viewer bot', role: 'viewer', networks: ['*'] })).token);
+    for (const write of writes) {
+      assert.equal((await send(bot(w), write)).status, 401, `${write[0]} ${write[1]}: signed out, no token`);
+      assert.equal((await send(bot(w, 'dst_nope'), write)).status, 401, `${write[0]} ${write[1]}: an unknown token is nobody`);
+      // The triage worker's token is no account: what decides whether it may repair is not its to change.
+      assert.equal((await send(bot(w), write, { authorization: `Bearer ${workerToken}` })).status, 401, `${write[0]} ${write[1]}: the triage worker`);
+      for (const call of [operator, viewer]) {
+        const r = await send(call, write);
+        assert.equal(r.status, 403, `${write[0]} ${write[1]}`);
+        assert.match((await r.json()).error, /Only admins/);
+      }
+    }
+    untouched();
+
+    // The admin token: no cookie, origin or CSRF value. The file, the answer and the log name the account and the token.
+    console.info = (line) => { try { logged.push(JSON.parse(line)); } catch { /* not ours */ } };
+    const set = await send(admin, writes[1]);
+    assert.equal(set.status, 200);
+    const control = (await set.json()).control;
+    assert.deepEqual([control.policy.targets, control.updatedBy, control.updatedVia, control.dispatch], [{ 'network:devnet-sotol': 'observe' }, 'someone', issued.id, 'off']);
+    assert.deepEqual([stored().policy.targets, stored().updatedBy, stored().updatedVia], [{ 'network:devnet-sotol': 'observe' }, 'someone', issued.id]);
+    assert.equal((await send(admin, ['PATCH', '/api/remediation/policy', { targets: { 'bad:key': 'repair' } }])).status, 400, 'what the policy refuses, it refuses a token too');
+    const on = await send(admin, writes[0]);
+    assert.deepEqual([on.status, (await on.json()).control.dispatch, stored().master, stored().updatedVia], [200, 'on', 'on', issued.id]);
+    const replaced = await send(admin, ['PUT', '/api/remediation/policy', { targets: { 'network:devnet-x': 'mute' } }]);
+    assert.deepEqual([replaced.status, (await replaced.json()).control.policy.targets], [200, { 'network:devnet-x': 'mute' }]);
+    console.info = info;
+    assert.deepEqual(logged.filter((e) => /^remediation-(switch|policy)-changed$/.test(e.event)).map((e) => [e.event, e.by, e.token, e.dispatch]),
+      [['remediation-policy-changed', 'someone', issued.id, 'off'], ['remediation-switch-changed', 'someone', issued.id, 'on'], ['remediation-policy-changed', 'someone', issued.id, 'on']]);
+    // The page's own read shows it to an administrator.
+    assert.equal((await (await w.req('/api/remediation/triage')).json()).control.updatedVia, issued.id);
+    // Even with the admin's own cookie attached and no CSRF value, a token request is the token's.
+    assert.equal((await w.req('/api/remediation/dispatch', { method: 'POST', body: JSON.stringify({ enabled: false }), headers: { 'content-type': 'application/json', authorization: `Bearer ${issued.token}` } })).status, 200);
+    assert.equal(stored().updatedVia, issued.id);
+
+    // Clearing the activity list stays with the signed-in account.
+    const clear = await admin('/api/remediation/activity/clear', { method: 'POST', body: '{}' });
+    assert.equal(clear.status, 403);
+    assert.match((await clear.json()).error, /signed-in account/);
+
+    // The signed-in administrator changes it as before: with the CSRF value, and the token is gone from the record.
+    const json = (body, headers = {}) => ({ body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...headers } });
+    assert.equal((await w.req('/api/remediation/policy', { method: 'PATCH', ...json(observe) })).status, 403, 'no CSRF token');
+    logged.length = 0;
+    console.info = (line) => { try { logged.push(JSON.parse(line)); } catch { /* not ours */ } };
+    const browser = await w.req('/api/remediation/policy', { method: 'PATCH', ...json(observe, { 'x-csrf-token': csrf }) });
+    console.info = info;
+    assert.deepEqual([browser.status, 'updatedVia' in (await browser.json()).control, 'updatedVia' in stored(), stored().updatedBy], [200, false, false, 'someone']);
+    assert.equal('token' in logged.find((e) => e.event === 'remediation-policy-changed'), false);
+
+    // Entries that could not be read and went with a token's save: that line names the token too.
+    writeFileSync(join(w.dataDir, 'remediation-control.json'), JSON.stringify({ ...stored(), policy: { ...stored().policy, targets: { 'network:devnet-x': 'mute', 'network:Bad Name': 'repair' } } }));
+    logged.length = 0;
+    console.info = (line) => { try { logged.push(JSON.parse(line)); } catch { /* not ours */ } };
+    assert.equal((await send(admin, ['PATCH', '/api/remediation/policy', {}])).status, 200);
+    console.info = info;
+    const droppedLine = logged.find((e) => e.event === 'remediation-policy-entries-dropped');
+    assert.deepEqual([droppedLine.dropped, droppedLine.by, droppedLine.token], [['targets.network:Bad Name'], 'someone', issued.id]);
+
+    // The account behind the token is demoted: the token changes nothing any more.
+    const before = readFileSync(join(w.dataDir, 'remediation-control.json'), 'utf8');
+    const good = JSON.parse(readFileSync(join(w.dataDir, 'settings.json'), 'utf8'));
+    writeFileSync(join(w.dataDir, 'settings.json'), JSON.stringify({ ...good, operators: [{ id: 77, login: 'op', role: 'admin', networks: ['*'] }, { id: 9920871, login: 'someone', role: 'operator', networks: ['*'] }] }));
+    // The session first, before any request has made this process read the file again: the guard reads it itself.
+    for (const [method, path, body] of writes) assert.equal((await w.req(path, { method, ...json(body, { 'x-csrf-token': csrf }) })).status, 403, `${method} ${path}: the demoted account's session`);
+    for (const write of writes) assert.equal((await send(admin, write)).status, 403, `${write[0]} ${write[1]}: demoted`);
+    // A settings file that cannot be read authorizes no token.
+    writeFileSync(join(w.dataDir, 'settings.json'), '{ not json');
+    for (const write of writes) assert.equal((await send(admin, write)).status, 503, `${write[0]} ${write[1]}: settings unreadable`);
+    assert.equal(readFileSync(join(w.dataDir, 'remediation-control.json'), 'utf8'), before);
+  } finally { console.info = info; w.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('API tokens narrow their account: role, networks, expiry, and the account losing access', async () => {

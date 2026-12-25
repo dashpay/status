@@ -387,7 +387,7 @@ export default function Remediation() {
         <span title={clock(data.generatedAt)}>{c.faults} open fault{c.faults === 1 ? '' : 's'} · monitoring updated {ago(data.generatedAt, now)} ago</span>
         {c.settling > 0 && <span title={`A fault counts once it has lasted ${Math.round(data.settleSeconds / 60)} minutes without a break: one failed sample of a probe is not an incident`} data-settling> · {c.settling} seen for under {Math.round(data.settleSeconds / 60)} min, not counted yet</span>}
         {!data.public && <span title={worker ? clock(worker) : undefined}> · triage worker {worker ? `last asked ${ago(worker, now)} ago` : 'has not asked since the console started'}</span>}
-        {admin && data.control?.updatedAt && <span title={clock(data.control.updatedAt)}> · switch changed {ago(data.control.updatedAt, now)} ago{data.control.updatedBy ? ` by ${data.control.updatedBy}` : ''}</span>}
+        {admin && data.control?.updatedAt && <span title={clock(data.control.updatedAt)}> · switch changed {ago(data.control.updatedAt, now)} ago{data.control.updatedBy ? ` by ${data.control.updatedBy}` : ''}{data.control.updatedVia ? ` via API token ${data.control.updatedVia}` : ''}</span>}
       </p>
       {data.stale && <p className="mt-2 lv-warn">Monitoring is stale or unavailable: this is the last list it produced, and nothing is opened, closed or announced until it reports again.</p>}
       {data.public && <p className="mt-2 text-dim">Public view: counts by network and area. Hosts, reasons and reports are for signed-in administrators.</p>}
