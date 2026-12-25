@@ -11,6 +11,10 @@ import ResetPlatform from './pages/ResetPlatform.jsx';
 import CI from './pages/CI.jsx';
 import Websites from './pages/Websites.jsx';
 import Queue from './pages/Queue.jsx';
+import CiOverview from './pages/CiOverview.jsx';
+import CiUsage from './pages/CiUsage.jsx';
+import CiWorkflows from './pages/CiWorkflows.jsx';
+import CiFailures from './pages/CiFailures.jsx';
 import Aws from './pages/Aws.jsx';
 import Remediation from './pages/Remediation.jsx';
 import Webhooks from './pages/Webhooks.jsx';
@@ -28,7 +32,11 @@ export default function App() {
   else if (parts[0] === 'n' && parts[1] && parts[2] === 'ops' && parts[3]) page = <Operation name={parts[1]} id={parts[3]} />;
   else if (parts[0] === 'n' && parts[1]) page = <Network name={parts[1]} tab={parts[2] || 'hosts'} />;
   else if (parts[0] === 'settings') page = <Settings />;
-  else if (parts[0] === 'ci' && parts[1] === 'queue') page = <Queue />;
+  else if (parts[0] === 'ci' && parts[1] === 'queue') page = <CiOverview />;
+  else if (parts[0] === 'ci' && parts[1] === 'usage') page = <CiUsage />;
+  else if (parts[0] === 'ci' && parts[1] === 'workflows') page = <CiWorkflows />;
+  else if (parts[0] === 'ci' && parts[1] === 'failures') page = <CiFailures />;
+  else if (parts[0] === 'ci' && parts[1] === 'live') page = <Queue />;
   else if (parts[0] === 'ci') page = <CI />;
   else if (parts[0] === 'websites') page = <Websites />;
   else if (parts[0] === 'aws') page = <Aws />;
@@ -63,7 +71,7 @@ function Header({ networks, active, session }) {
           ))}
           {<>
             <span className="w-px h-4 bg-line mx-1 shrink-0" aria-hidden="true" />
-            <Link to="/ci" className={`px-2.5 py-1 rounded whitespace-nowrap ${active === 'ci' ? 'bg-panel-2 text-fg' : 'text-dim hover:text-fg'}`}>CI</Link>
+            <Link to="/ci/queue" className={`px-2.5 py-1 rounded whitespace-nowrap ${active === 'ci' ? 'bg-panel-2 text-fg' : 'text-dim hover:text-fg'}`}>CI</Link>
             <Link to="/websites" className={`px-2.5 py-1 rounded whitespace-nowrap ${active === 'websites' ? 'bg-panel-2 text-fg' : 'text-dim hover:text-fg'}`}>Websites</Link>
             <Link to="/aws" className={`px-2.5 py-1 rounded whitespace-nowrap ${active === 'aws' ? 'bg-panel-2 text-fg' : 'text-dim hover:text-fg'}`}>AWS</Link>
             <Link to="/remediation" className={`px-2.5 py-1 rounded whitespace-nowrap ${active === 'remediation' ? 'bg-panel-2 text-fg' : 'text-dim hover:text-fg'}`}>Remediation</Link>

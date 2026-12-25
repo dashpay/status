@@ -6,17 +6,22 @@
 //
 //   data/ci/reporters.json      reporter id -> { label, hash (sha256 of token) }
 //   data/ci/hosts/<id>.json     latest report of that host (+ hours it reported,
-//                               busy spans of its pool runners)
+//                               busy spans of its pool runners, since when a
+//                               pool has been below its size)
 //   data/ci/jobs/<id>.json      its finished jobs, 30 days
 //   data/ci/github.json         per-run GitHub job timing, current queue
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { readJSON, writeAtomic } from '../shared/settings.js';
 
 const DAY = 86_400_000;
 const KEEP_DAYS = 30;
 const STALE_MS = 3 * 60_000;
+// Single-use runners are replaced after every job, so a pool is often a few short
+// for a report or two. That is a warning once it lasts this long, or at once when
+// the pool has less than half its size.
+const POOL_SHORT_MS = 5 * 60_000;
 // Busy spans are kept for the 48-hour strip; one per single-use runner.
 const SPAN_KEEP_MS = 49 * 3_600_000;
 const SPAN_MAX = 2000;
@@ -42,6 +47,10 @@ export const overlap = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.m
 // (cache checks, labelers, PR policy): thousands a day that would drown the real
 // jobs, so job counts and the daily chart keep them apart.
 const isLight = (j) => j.pool === 'light';
+
+const poolKey = (p) => `${p.controller || ''}|${p.name}`;
+const poolRunners = (p) => (p.idle || 0) + (p.busy || 0) + (p.starting || 0);
+const belowSize = (p) => !p.error && !p.draining && poolRunners(p) < (p.size || 0);
 
 function cleanJob(j, hostId) {
   const start = ts(j?.start);
@@ -150,7 +159,10 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     // A job that hit its time limit is recorded without an end: its span keeps the busy time.
     for (const j of incoming) if (j.runnerName && j.end) delete spans[j.runnerName];
     const keptSpans = Object.fromEntries(Object.entries(spans).filter(([, v]) => v.end > now - SPAN_KEEP_MS).sort((a, b) => b[1].end - a[1].end).slice(0, SPAN_MAX));
-    writeAtomic(hostPath, JSON.stringify({ id, receivedAt: new Date(now).toISOString(), ...rest, seen, spans: keptSpans }));
+    // After a gap in the reports nobody knows whether the pool stayed short: count again.
+    const priorShort = now - Date.parse(prior.receivedAt) <= STALE_MS ? prior.shortSince || {} : {};
+    const shortSince = Object.fromEntries(report.pools.filter(belowSize).map((p) => [poolKey(p), priorShort[poolKey(p)] ?? now]));
+    writeAtomic(hostPath, JSON.stringify({ id, receivedAt: new Date(now).toISOString(), ...rest, seen, spans: keptSpans, shortSince }));
     if (incoming.length) {
       const path = join(dirs.jobs, `${id}.json`);
       const merged = new Map(readJSON(path, []).map((j) => [jobKey(j), j]));
@@ -162,8 +174,23 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     return { accepted: incoming.length };
   }
 
-  const list = (d) => (existsSync(d) ? readdirSync(d) : []).filter((f) => f.endsWith('.json')).map((f) => readJSON(join(d, f))).filter(Boolean);
-  const allJobs = () => list(dirs.jobs).flat();
+  const files = (d) => (existsSync(d) ? readdirSync(d) : []).filter((f) => f.endsWith('.json'));
+  const list = (d) => files(d).map((f) => readJSON(join(d, f))).filter(Boolean);
+  // The ledgers hold tens of thousands of jobs, so one is parsed again only when its file was replaced
+  // (writeAtomic renames a new file into place). Callers share the parsed jobs and must not change them.
+  let ledgers = new Map();
+  function allJobs() {
+    const next = new Map();
+    for (const f of files(dirs.jobs)) {
+      try {
+        const path = join(dirs.jobs, f), st = statSync(path), key = `${st.ino}|${st.size}|${st.mtimeMs}|${st.ctimeMs}`;
+        const hit = ledgers.get(f), jobs = hit?.key === key ? hit.jobs : readJSON(path);
+        if (jobs) next.set(f, { key, jobs });
+      } catch { /* removed since it was listed */ }
+    }
+    ledgers = next;
+    return [...next.values()].flatMap((l) => l.jobs);
+  }
   // Every repository a reporter has a job of. No timings and no strips: for a
   // caller that needs the names only.
   const repos = () => [...new Set(allJobs().map((j) => j?.repo).filter((r) => typeof r === 'string' && r.includes('/')))].sort();
@@ -327,6 +354,8 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
       const day = mine.filter((j) => Date.parse(j.start) > now - DAY);
       return { jobs: day.length, succeeded: day.filter((j) => j.result === 'Succeeded').length, failed: day.filter((j) => j.result === 'Failed').length, canceled: day.filter((j) => j.result === 'Canceled' || j.result === 'Abandoned').length, busySec: Math.round(busyIn(now - DAY, now) / 1000) };
     };
+    // [start, end] of the finished jobs that reach into the last 48 hours, the longest anything below looks back.
+    const recentSpans = (mine) => mine.filter((j) => j.end).map((j) => [Date.parse(j.start), Date.parse(j.end)]).filter(([, end]) => end > now - 2 * DAY);
     // Busy share of `slots` runners for each of the last 48 hours.
     const hourStrip = (h, busyIn, slots) => {
       const hours = [];
@@ -346,7 +375,8 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
       for (const r of h.runners || []) {
         const mine = jobs.filter((j) => j.host === h.id && (j.runnerName ? j.runnerName === r.name : j.runner === r.key));
         const job = r.busy && !stale ? r.job : null;
-        const busyIn = (a, b) => mine.reduce((s, j) => s + (j.end ? overlap(Date.parse(j.start), Date.parse(j.end), a, b) : 0), 0)
+        const spans = recentSpans(mine);
+        const busyIn = (a, b) => spans.reduce((s, [start, end]) => s + overlap(start, end, a, b), 0)
           + (job?.start ? overlap(Date.parse(job.start), now, a, b) : 0);
         const status = stale ? 'offline' : r.error ? 'error' : !r.listening ? 'offline' : r.busy ? 'busy' : 'idle';
         // The ledger only gets finished jobs: the running one counts, as a pool's running jobs do.
@@ -370,13 +400,16 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
         const sampled = Object.entries(h.spans || {})
           .filter(([name, v]) => v.pool === p.name && (!p.controller || v.controller === p.controller) && !finished.has(name))
           .map(([name, v]) => ({ name, start: v.start, end: v.end === live && !stale ? now : v.end }));
-        const busyIn = (a, b) => mine.reduce((s, j) => s + (j.end ? overlap(Date.parse(j.start), Date.parse(j.end), a, b) : 0), 0)
+        const spans = recentSpans(mine);
+        const busyIn = (a, b) => spans.reduce((s, [start, end]) => s + overlap(start, end, a, b), 0)
           + sampled.reduce((s, v) => s + overlap(v.start, v.end, a, b), 0);
         const day = dayStats(mine, busyIn);
         const size = p.size || 0, count = (k) => (stale ? 0 : p[k] || 0);
         const idle = count('idle'), busy = count('busy'), starting = count('starting'), online = idle + busy;
-        // A new runner starts as each one finishes its job: only a shortfall beyond those is a problem.
-        const status = stale ? 'offline' : p.error ? 'error' : p.draining ? 'draining' : size && !online && !starting ? 'offline' : online + starting < size ? 'short' : 'ok';
+        // A new runner starts as each one finishes its job: only a shortfall beyond those counts,
+        // and only a large or a lasting one is a problem.
+        const short = belowSize(p) && (poolRunners(p) < size / 2 || live - (h.shortSince?.[poolKey(p)] ?? live) >= POOL_SHORT_MS);
+        const status = stale ? 'offline' : p.error ? 'error' : p.draining ? 'draining' : size && !online && !starting ? 'offline' : short ? 'short' : 'ok';
         pools.push({
           host: h.id, hostLabel, receivedAt: h.receivedAt, stale, status, name: p.name, controller: p.controller, backend: p.backend, labels: p.labels,
           // A drained pool is emptied on purpose; one that shrank still counts the runners it has.
@@ -407,10 +440,15 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
         medianSec: median(d), p90Sec: pctile(d, 0.9), runnerHours: Math.round(d.reduce((a, b) => a + b, 0) / 36) / 100, medianQueueSec: median(q), p90QueueSec: pctile(q, 0.9) };
     }).sort((a, b) => b.runnerHours - a.runnerHours);
     const hoursOf = (js) => Math.round(js.reduce((a, j) => a + (dur(j) || 0), 0) / 36) / 100;
+    const today = Math.floor(now / DAY), byDay = new Map();
+    for (const j of jobs) {
+      const d = Math.floor(Date.parse(j.start) / DAY);
+      if (!byDay.has(d)) byDay.set(d, []);
+      byDay.get(d).push(j);
+    }
     const daily = [];
     for (let i = 13; i >= 0; i--) {
-      const start = Math.floor(now / DAY) * DAY - i * DAY, end = start + DAY;
-      const all = jobs.filter((j) => { const t = Date.parse(j.start); return t >= start && t < end; });
+      const start = (today - i) * DAY, all = byDay.get(today - i) || [];
       const js = all.filter((j) => !isLight(j)), light = all.filter(isLight);
       daily.push({ day: new Date(start).toISOString().slice(0, 10), succeeded: js.filter((j) => j.result === 'Succeeded').length, failed: js.filter((j) => j.result === 'Failed').length,
         other: js.filter((j) => j.result !== 'Succeeded' && j.result !== 'Failed').length, runnerHours: hoursOf(js), light: light.length, lightRunnerHours: hoursOf(light) });
@@ -499,5 +537,16 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     };
   }
 
-  return { addReporter, removeReporter, authenticate, ingest, summary, publicSummary, poolCapacity, tick, reporters, repos };
+  // Hosts that no longer report and runners that are offline, without adding up any job. Signed out: numbered, not named.
+  function fleet({ full = false } = {}) {
+    const now = clock(), regs = reporters(), hosts = list(dirs.hosts), stale = [], offline = [];
+    for (const [i, h] of hosts.entries()) {
+      const label = full ? regs[h.id]?.label || h.id : `Runner host ${i + 1}`;
+      if (now - Date.parse(h.receivedAt) > STALE_MS) { stale.push({ label, receivedAt: h.receivedAt }); continue; }
+      for (const [n, r] of (h.runners || []).entries()) if (!r.listening && !r.error) offline.push({ name: full ? r.name : `Runner ${n + 1}`, host: label });
+    }
+    return { hosts: hosts.length, stale, offline };
+  }
+
+  return { addReporter, removeReporter, authenticate, ingest, summary, publicSummary, poolCapacity, fleet, tick, reporters, repos };
 }

@@ -132,6 +132,51 @@ export function MiniColumns({ values, reference, bind, tip, label, color, height
   );
 }
 
+// Lines over time on one axis, straight between points. A null value is a gap;
+// the hover target is the whole column, and the tooltip names every series.
+export function Lines({ rows, series, xLabel, bind, tip, height = 150, format = (v) => v.toLocaleString('en-US') }) {
+  const max = niceMax(Math.max(0, ...rows.flatMap((r) => series.map((s) => r[s.key] ?? 0))));
+  const x = (i) => ((i + 0.5) / rows.length) * 100, y = (v) => 100 - (v / max) * 100;
+  const step = Math.max(1, Math.ceil(rows.length / 8));
+  const path = (key) => rows.reduce((d, r, i) => (r[key] == null ? d : `${d}${d && rows[i - 1]?.[key] != null ? 'L' : 'M'}${x(i).toFixed(2)} ${y(r[key]).toFixed(2)}`), '');
+  return (
+    <div className="flex gap-2">
+      <div className="flex flex-col justify-between text-[10.5px] text-faint mono text-right shrink-0 pb-5" style={{ height: height + 20 }}>
+        {[max, max / 2, 0].map((t) => <span key={t} className="leading-none">{format(t)}</span>)}
+      </div>
+      <div className="flex-1 min-w-0">
+        <div className="relative" style={{ height }}>
+          {[0, 50, 100].map((t) => <div key={t} className="absolute left-0 right-0 border-t border-line" style={{ bottom: `${t}%` }} />)}
+          <svg className="absolute inset-0 w-full h-full overflow-visible" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            {series.map((s) => <path key={s.key} d={path(s.key)} fill="none" stroke={s.color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />)}
+          </svg>
+          <div className="absolute inset-0 flex">
+            {rows.map((r, i) => (
+              <div key={i} tabIndex={0} className="relative flex-1 h-full outline-none group" {...bind(() => tip(r))}>
+                <div className="absolute inset-y-0 left-1/2 border-l border-line-2 opacity-0 group-hover:opacity-100 group-focus:opacity-100" />
+                {series.map((s) => r[s.key] != null && <div key={s.key} className="absolute left-1/2 w-2 h-2 -ml-1 -mb-1 rounded-full opacity-0 group-hover:opacity-100 group-focus:opacity-100 ring-2 ring-panel" style={{ bottom: `${(r[s.key] / max) * 100}%`, background: s.color }} />)}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="flex mt-1.5">
+          {rows.map((r, i) => <div key={i} className="flex-1 text-center text-[10.5px] text-faint mono whitespace-nowrap overflow-visible">{(rows.length - 1 - i) % step ? '' : xLabel(r)}</div>)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// A table row's own trend: no axis, scaled to itself.
+export function Spark({ values, label, color }) {
+  const max = Math.max(...values) || 1;
+  return (
+    <div className="flex items-end gap-[1px] h-4 w-[96px]" role="img" aria-label={label}>
+      {values.map((v, i) => <div key={i} className="flex-1 rounded-t-[1px]" style={{ height: v > 0 ? `max(1.5px, ${(v / max) * 100}%)` : 0, background: color }} />)}
+    </div>
+  );
+}
+
 export function Legend({ series }) {
   return (
     <div className="flex flex-wrap items-center gap-3 text-[11px] text-dim">

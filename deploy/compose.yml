@@ -14,7 +14,8 @@ x-common: &common
 services:
   web:
     <<: *common
-    mem_limit: 512m
+    # The CI history answers from a thread with a heap of its own (server/ci-analytics.js).
+    mem_limit: 768m
     env_file: [/etc/dash-status/oauth.env, /etc/dash-status/mainnet.env]
     environment:
       STATUS_MODE: web

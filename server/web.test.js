@@ -565,6 +565,36 @@ test('Actions queue: signed org webhook in, public and member views out', async 
   } finally { anon.close(); }
 });
 
+test('CI history: what the webhook delivers is answered from its own thread, by who asks', async () => {
+  const w = await start(9920871, [], { ciQueue: { secret: 'hook-secret' } });
+  try {
+    const send = (event, payload) => {
+      const body = JSON.stringify({ organization: { login: 'dashpay' }, ...payload });
+      return w.req('/api/ci/github-webhook', { method: 'POST', body, headers: { 'content-type': 'application/json', 'x-github-event': event, 'x-hub-signature-256': `sha256=${createHmac('sha256', 'hook-secret').update(body).digest('hex')}` } });
+    };
+    const ago = (min) => new Date(Date.now() - min * 60_000).toISOString();
+    const finished = async (id, name, priv) => {
+      const repository = { full_name: name, private: priv };
+      await send('workflow_run', { action: 'completed', repository, workflow_run: { id, name: 'CI', path: '.github/workflows/ci.yml', event: 'push', actor: { login: 'someone-real' }, head_branch: 'feat/a', status: 'completed', conclusion: 'failure', created_at: ago(20) } });
+      const r = await send('workflow_job', { action: 'completed', repository, workflow_job: { id, run_id: id, run_attempt: 1, status: 'completed', conclusion: 'failure', name: 'lint', workflow_name: 'CI', labels: ['x'], runner_name: 'box-1', runner_group_name: 'Default', head_branch: 'feat/a',
+        created_at: ago(20), started_at: ago(15), completed_at: ago(5), steps: [{ name: 'Run lint', conclusion: 'failure', started_at: ago(14), completed_at: ago(6) }] } });
+      assert.equal(r.status, 200);
+    };
+    await finished(1, 'dashpay/dash', false);
+    await finished(2, 'dashpay/hotfix', true);
+    const get = async (path) => { const r = await w.req(path); assert.equal(r.status, 200, path); return r.json(); };
+    const paths = ['usage?window=24h&by=file', 'usage?window=24h&by=actor', 'jobs?window=24h', 'steps?window=24h', 'failures?window=24h', 'workflows?window=24h', 'caches', 'attention'];
+    const pub = JSON.stringify(await Promise.all(paths.map((p) => get(`/api/ci/${p}`))));
+    assert.ok(!/hotfix|someone-real|feat\/a|box-1/.test(pub), 'a visitor is told of no private repository, person, branch or runner');
+    assert.deepEqual((await get('/api/ci/usage?window=24h&by=file')).rows.map((r) => [r.repo, r.file, r.runnerSec, r.failRate]), [['dashpay/dash', '.github/workflows/ci.yml', 600, 1]]);
+    assert.equal((await get('/api/ci/jobs?window=24h&mode=failed')).jobs[0].step, 'Run lint');
+    assert.equal((await get('/api/ci/usage?window=nonsense&by=__proto__&repo[]=x')).window, '7d');
+    await w.login();
+    assert.deepEqual((await get('/api/ci/usage?window=24h&by=repo')).rows.map((r) => r.repo).sort(), ['dashpay/dash', 'dashpay/hotfix']);
+    assert.deepEqual((await get('/api/ci/usage?window=24h&by=runner')).rows.map((r) => r.runner), ['box-1']);
+  } finally { w.close(); }
+});
+
 test('Actions queue webhook is off without a secret', async () => {
   const w = await start();
   try {
@@ -695,7 +725,103 @@ test('API tokens: an admin issues one; a bot queues and confirms operations with
   } finally { w.close(); }
 });
 
-test('API tokens operate networks only: no settings, access, tokens, remediation or private keys', async () => {
+test('private devnet keys: an admin token or one issued for them, only on its devnets, only what it asks for', async () => {
+  const seen = [];
+  const w = await start(9920871, [], { keyReader: async (socket, network, user, want) => {
+    seen.push({ network, want });
+    if (want.nodes?.includes('validators-099')) throw Object.assign(Error('x'), { code: 'key-nodes' });
+    if (want.nodes?.includes('validators-098')) throw Object.assign(Error('x'), { code: 'key-service-busy' });
+    return { fixturePrivateKey: 'fixture-only' };
+  } });
+  try {
+    const csrf = await w.login();
+    writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' }, 'devnet-other': { status: 'ready' } }));
+    const post = (call, network, body) => call(`/api/networks/${network}/keys`, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
+    assert.equal((await issueToken(w, csrf, { label: 'x', role: 'viewer', networks: ['*'], devnetKeys: 'yes' })).status, 400);
+    const plain = await issueToken(w, csrf, { label: 'plain operator', role: 'operator', networks: ['*'] });
+    const qa = await issueToken(w, csrf, { label: 'qa', role: 'viewer', networks: ['devnet-sakura', 'testnet'], devnetKeys: true });
+    assert.deepEqual([plain.devnetKeys, qa.devnetKeys], [false, true]);
+
+    // An operator token without the grant, as every one issued before it existed, reads nothing.
+    const refused = await post(bot(w, plain.token), 'devnet-sakura');
+    assert.equal(refused.status, 403); assert.match((await refused.json()).error, /not issued with access/);
+    const call = bot(w, qa.token);
+    assert.equal((await post(call, 'devnet-other')).status, 403, 'a devnet it was not issued for');
+    assert.equal((await post(call, 'testnet')).status, 404, 'never testnet, even when its networks name it');
+    assert.equal((await post(call, 'devnet-sakura', { keys: ['voting', 'rpc'] })).status, 400);
+    assert.equal((await post(call, 'devnet-sakura', { nodes: ['../x'] })).status, 400);
+    assert.deepEqual(seen, [], 'nothing refused reached the key service');
+
+    const ok = await post(call, 'devnet-sakura', { keys: ['voting'], nodes: ['validators-001'] });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('cache-control'), 'private, no-store');
+    assert.equal((await ok.json()).fixturePrivateKey, 'fixture-only');
+    assert.deepEqual(seen, [{ network: 'devnet-sakura', want: { keys: ['voting'], nodes: ['validators-001'] } }]);
+    assert.equal((await post(call, 'devnet-sakura', { nodes: ['validators-099'] })).status, 400);
+    const busy = await post(call, 'devnet-sakura', { nodes: ['validators-098'] });
+    assert.deepEqual([busy.status, busy.headers.get('retry-after')], [429, '15']);
+    // The viewer role stays a viewer: keys, and no operation.
+    assert.equal((await call('/api/networks/devnet-sakura/ops', { method: 'POST', body: JSON.stringify({ action: 'doctor', nodes: [] }) })).status, 403);
+  } finally { w.close(); }
+});
+
+test('private devnet keys: every admin token reads them, one stored before the grant existed too', async () => {
+  const seen = [];
+  const w = await start(9920871, [], { keyReader: async (socket, network, user, want) => { seen.push([network, want]); return { fixturePrivateKey: 'fixture-only' }; } });
+  try {
+    const csrf = await w.login();
+    writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' } }));
+    const { id, token, devnetKeys } = await issueToken(w, csrf, { label: 'admin', role: 'admin' });
+    assert.equal(devnetKeys, true);
+    assert.ok(!('devnetKeys' in JSON.parse(readFileSync(join(w.dataDir, 'api-tokens.json'), 'utf8'))[id]), 'by its role, nothing extra is stored');
+    const call = bot(w, token);
+    assert.equal((await call('/api/networks/devnet-sakura/keys', { method: 'POST' })).status, 200);
+    assert.deepEqual(seen, [['devnet-sakura', { keys: null, nodes: null }]]);
+    for (const network of ['testnet', 'mainnet']) assert.equal((await call(`/api/networks/${network}/keys`, { method: 'POST' })).status, 404);
+    assert.equal(seen.length, 1);
+  } finally { w.close(); }
+});
+
+test('private devnet keys: a request that is not understood is refused, never read as every key', async () => {
+  let reads = 0;
+  const open = async () => {
+    const w = await start(9920871, [], { keyReader: async () => { reads++; return {}; } });
+    writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' } }));
+    const { token } = await issueToken(w, await w.login(), { label: 'admin', role: 'admin' });
+    return { w, send: (body, type) => fetch(`${w.base}/api/networks/devnet-sakura/keys`, { method: 'POST', body, headers: { authorization: `Bearer ${token}`, ...(type ? { 'content-type': type } : {}) } }) };
+  };
+  const a = await open(), b = await open();
+  try {
+    const voting = '{"keys":["voting"]}';
+    // What curl -d sends without a header, then plain text and none at all.
+    for (const type of ['application/x-www-form-urlencoded', 'text/plain', 'application/octet-stream']) {
+      const r = await a.send(voting, type); assert.equal(r.status, 400, type); assert.match((await r.json()).error, /application\/json/);
+    }
+    for (const body of ['{"key":["voting"]}', '["voting"]', '{"keys":["voting"],"node":["v1"]}']) assert.equal((await a.send(body, 'application/json')).status, 400, body);
+    assert.equal(reads, 0);
+    const limited = await a.send('{}', 'application/json');
+    assert.equal(limited.status, 429); assert.match((await limited.json()).error, /six/); assert.ok(limited.headers.get('retry-after'));
+    // Nothing sent and an empty object are every key, as the page asks for it.
+    assert.equal((await b.send(undefined)).status, 200);
+    assert.equal((await b.send('{}', 'application/json')).status, 200);
+    assert.equal(reads, 2);
+  } finally { a.w.close(); b.w.close(); }
+});
+
+test('private devnet keys: a token revoked while the keys are read gets none', async () => {
+  let revoke;
+  const w = await start(9920871, [], { keyReader: async () => { await revoke(); return { fixturePrivateKey: 'fixture-only' }; } });
+  try {
+    const csrf = await w.login();
+    writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' } }));
+    const { id, token } = await issueToken(w, csrf, { label: 'qa', role: 'operator', networks: ['devnet-sakura'], devnetKeys: true });
+    revoke = () => w.req(`/api/tokens/${id}`, { method: 'DELETE', headers: { 'x-csrf-token': csrf } });
+    const r = await bot(w, token)('/api/networks/devnet-sakura/keys', { method: 'POST' });
+    assert.equal(r.status, 403); assert.ok(!(await r.text()).includes('fixture-only'));
+  } finally { w.close(); }
+});
+
+test('API tokens operate networks only: no settings, access, tokens or remediation', async () => {
   const w = await start();
   try {
     const csrf = await w.login();
@@ -708,7 +834,6 @@ test('API tokens operate networks only: no settings, access, tokens, remediation
       ['PUT', '/api/settings', { settings }], ['PUT', '/api/access/583231', { login: 'octocat', role: 'admin' }], ['DELETE', '/api/access/9920871'],
       ['GET', '/api/tokens'], ['POST', '/api/tokens', { label: 'more', role: 'admin' }], ['DELETE', '/api/tokens/00000000'],
       ['POST', '/api/remediation/dispatch', { enabled: true }], ['POST', '/api/ci/reporters', { label: 'h' }],
-      ['POST', '/api/networks/devnet-palmatum/keys'],
     ];
     for (const [method, path, body] of refused) {
       // Even with the admin's own cookie and CSRF value attached, a token request stays a token request.
@@ -985,14 +1110,14 @@ test('data transfer out: figures for everybody; instances and peer addresses for
   const put = (w) => { mkdirSync(join(w.dataDir, 'aws'), { recursive: true }); writeFileSync(join(w.dataDir, 'aws', 'egress.json'), JSON.stringify(report)); };
   const isPublic = async (response, who) => {
     assert.equal(response.status, 200, who);
-    assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['no-store', 'Cookie'], who);
+    assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['no-store', 'Cookie, Accept-Encoding'], who);
     const text = await response.text(), body = JSON.parse(text);
     assert.deepEqual([body.public, body.groups.length, body.groups[0].group, body.groups[0].state, body.groups[0].ratio, body.groups[0].daily.length, body.incomplete], [true, 1, 'testnet', 'above', 3.06, 15, 1], who);
     for (const leak of private_) assert.ok(!text.includes(leak), `${who}: leaked ${leak}`);
   };
   const isFull = async (response, who) => {
     assert.equal(response.status, 200, who);
-    assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie'], who);
+    assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie, Accept-Encoding'], who);
     const body = await response.json();
     assert.deepEqual([body.public, body.groups[0].top[0].id, body.peers[0].address, body.peers[0].client, body.peers[0].candidate, body.errors[0].error], [false, 'i-0123456789abcdef0', '203.0.113.7', 'opentxs:3.2.1', true, 'AccessDenied'], who);
   };
@@ -1201,12 +1326,12 @@ test('block list: an administrator blocks and unblocks; the triage worker blocks
     // ---- who reads what ----
     for (const [who, reader] of [['the worker', asWorker], ['the incident reader', bot(w, readToken)], ['an administrator', w.req], ['an admin API token', adminToken]]) {
       const response = await reader('/api/aws/blocks'), full = await response.json();
-      assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie'], who);
+      assert.deepEqual([response.headers.get('cache-control'), response.headers.get('vary')], ['private, no-store', 'Cookie, Accept-Encoding'], who);
       assert.deepEqual([full.public, full.count, full.max, full.blocks.map((b) => [b.address, b.by, b.incident, b.inPlace, b.acls]), full.applied], [false, 1, 12, [[taker, { worker: 'infraclaw' }, incident, 0, 0]], null], who);
     }
     for (const [who, reader] of [['a visitor', bot(w)], ['an invented token', bot(w, 'x'.repeat(40))], ['a viewer token', viewerToken], ['a member who is no administrator', member.req]]) {
       const response = await reader('/api/aws/blocks'), text = await response.text();
-      assert.deepEqual([response.status, response.headers.get('cache-control'), response.headers.get('vary')], [200, 'no-store', 'Cookie'], who);
+      assert.deepEqual([response.status, response.headers.get('cache-control'), response.headers.get('vary')], [200, 'no-store', 'Cookie, Accept-Encoding'], who);
       assert.deepEqual(JSON.parse(text), who.startsWith('a member') ? { public: true, count: 0 } : { public: true, count: 1 }, who);
     }
 
@@ -1552,4 +1677,58 @@ test('one address holds a bounded number of live streams, and gets them back whe
     await w.login();
     assert.equal((await stream()).status, 200, 'a signed-in stream is not refused for the visitors\' two');
   } finally { for (const s of open) s.abort(); w.close(); }
+});
+
+test('CI: viewers with the same access share one summary until the next report; reporters are for administrators only', async () => {
+  const w = await start(9920871, [{ id: 777, login: 'other-admin', role: 'admin', networks: ['*'] }]);
+  try {
+    let made = 0;
+    const summary = w.app.ci.summary;
+    w.app.ci.summary = (o) => { made++; return summary(o); };
+    const csrf = await w.login();
+    const read = async () => (await w.req('/api/ci')).json();
+    assert.deepEqual((await read()).reporters, []);
+    await read();
+    assert.equal(made, 1);
+    const created = await w.req('/api/ci/reporters', { method: 'POST', body: JSON.stringify({ label: 'mac' }), headers: { 'content-type': 'application/json', 'x-csrf-token': csrf } });
+    assert.equal(created.status, 201);
+    assert.deepEqual((await read()).reporters.map((r) => r.id), ['mac']);
+    const signedOut = async () => (await (await fetch(w.base + '/api/ci')).json()).hosts.length;
+    assert.deepEqual([(await read()).hosts.length, await signedOut()], [0, 0]);
+    const stream = await fetch(w.base + '/api/stream', { signal: AbortSignal.timeout(10_000) }), reader = stream.body.getReader();
+    const { token } = await created.json();
+    const report = { v: 1, host: { hostname: 'mac', os: 'macOS' }, runners: [], jobs: [] };
+    assert.equal((await w.req('/api/ci/report', { method: 'POST', body: JSON.stringify(report), headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` } })).status, 200);
+    for (let seen = ''; !seen.includes('event: ci\n');) seen += new TextDecoder().decode((await reader.read()).value);
+    await reader.cancel();
+    assert.deepEqual([(await read()).hosts.length, await signedOut()], [1, 1], 'a page that reloads for the event gets the report it announces');
+    // The same account a moment later, no longer an administrator: the answer kept for administrators is not for it.
+    const settingsFile = join(w.dataDir, 'settings.json'), settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
+    const roles = (role) => { for (const o of settings.operators) if (o.id === 9920871) Object.assign(o, { role, networks: ['*'] }); writeFileSync(settingsFile, JSON.stringify(settings)); };
+    roles('viewer');
+    await w.req('/api/overview');
+    const member = await read();
+    assert.deepEqual([member.public, member.hosts.length, member.reporters], [undefined, 1, undefined]);
+    roles('admin');
+    await w.req('/api/overview');
+    assert.equal((await w.req('/api/ci/reporters/mac', { method: 'DELETE', headers: { 'x-csrf-token': csrf } })).status, 200);
+    assert.deepEqual((await read()).reporters, []);
+    const anonymous = await (await fetch(w.base + '/api/ci')).json();
+    assert.deepEqual([anonymous.public, anonymous.reporters], [true, undefined]);
+  } finally { w.close(); }
+});
+
+test('large answers are compressed; a live stream is not and arrives at once', async () => {
+  const w = await start();
+  try {
+    const encoding = async (path, accept) => (await fetch(w.base + path, { headers: { 'accept-encoding': accept } })).headers.get('content-encoding');
+    assert.equal(await encoding('/api/overview', 'gzip'), 'gzip');
+    assert.equal(await encoding('/api/overview', 'identity'), null);
+    assert.equal((await (await fetch(w.base + '/api/overview', { headers: { 'accept-encoding': 'gzip' } })).json()).networks.length, 2);
+    const stream = await fetch(w.base + '/api/stream', { headers: { 'accept-encoding': 'gzip, br' }, signal: AbortSignal.timeout(5000) });
+    assert.equal(stream.headers.get('content-encoding'), null);
+    const reader = stream.body.getReader();
+    assert.match(new TextDecoder().decode((await reader.read()).value), /^retry: 3000/);
+    await reader.cancel();
+  } finally { w.close(); }
 });

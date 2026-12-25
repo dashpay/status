@@ -63,6 +63,15 @@ test('jobs move from waiting to running to finished, never backwards', () => {
   assert.throws(() => q.webhook('workflow_job', { workflow_job: { id: 'x' }, repository: repo() }), /not a workflow_job/);
 });
 
+test('a passed job copied into a re-run of the failed ones is not another job', () => {
+  const q = createOrgQueue({ dataDir: dir(), secret: 's', clock: () => T0 });
+  const copy = job(1, 'completed', { run_attempt: 2, created_at: iso(T0), started_at: iso(T0 - 90 * 60_000), completed_at: iso(T0 - 60 * 60_000) });
+  q.webhook('workflow_job', event({ ...copy, status: 'queued', completed_at: null }));
+  assert.equal(q.webhook('workflow_job', event(copy)), 'all', 'it leaves the queue');
+  const s = q.summary({ full: true });
+  assert.deepEqual([s.totals.waiting, s.totals.finished24h, q.capacity({ full: true, window: '24h' }).runnerSec], [0, 0, 0]);
+});
+
 test('signed-out view leaves out private repositories, branches, links and runners', () => {
   const q = createOrgQueue({ dataDir: dir(), secret: 's', clock: () => T0 });
   q.webhook('workflow_job', event(job(1, 'queued')));

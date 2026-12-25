@@ -172,6 +172,10 @@ token. Each report carries:
 - every finished job, parsed from the listener log (`Runner_*.log`), with
   repository, workflow, run and branch taken from the job's worker log.
 
+A dash-ci-pool pool replaces each runner after one job, so it is often a few short
+of its size for a minute. It is marked **below size** only when it has less than half
+its runners (starting ones count), or when every report for five minutes had it short.
+
 Undelivered jobs are kept and retried. A new host needs an admin to issue a token
 on the CI page, then:
 
@@ -200,7 +204,45 @@ currently waiting for a self-hosted runner. It gets these from the GitHub API fo
 public repositories, authenticated with the OAuth app's client credentials (5000
 requests/h). Data is kept in `data/ci/` for 30 days.
 
-**Actions queue** (`/ci/queue`) lists every workflow job in the org that is waiting
+**CI history** (`/ci/queue`, `/ci/usage`, `/ci/workflows`, `/ci/failures`) covers every
+GitHub Actions job in the org, whichever runner it used:
+
+- **Overview** (`/ci/queue`) starts with what needs a look: long waits, labels no runner
+  has, runner hosts that stopped reporting, workflows failing on their default branch, runs
+  GitHub refused to start, schedules that stopped, workflows failing more than usual, jobs
+  that got slower, full caches, and gaps in the page's own data. The rules are in
+  [server/ci-attention.js](server/ci-attention.js). They only show here: none of them files an incident.
+- **Usage** (`/ci/usage`) adds up runner time, jobs, failures, run times, waits, lost time
+  and re-runs over 24 hours, 7, 30 or 90 days. It groups by repository, workflow file, job,
+  runner labels, runner type, runner group, trigger or result and, signed in, by runner,
+  branch or who started the run. Every row opens into the next level, and the address
+  holds the view, so it can be linked to.
+- **Workflows** (`/ci/workflows`) lists every workflow file, including those that are off or
+  never run, with its last run, default branch, schedule and usage, and each repository's caches.
+- **Failures** (`/ci/failures`) shows what fails on default branches now, flaky jobs (failed,
+  then passed when the same commit was run again), the jobs that fail most and at which step.
+
+Runner time is that of jobs that finished in the window, and counts at the time they
+finished. Run times are of jobs that succeeded. Skipped jobs are left out. A name with a pull request
+number or an id in it is folded into one (`reconcile (…)`). Signed out, only public
+repositories are counted, without branches, people, runner names or links.
+
+The same answers are public JSON: `/api/ci/usage?window=7d&by=file&repo=dashpay/platform`,
+`/api/ci/jobs?mode=recent|failed|longest|waited`, `/api/ci/steps`, `/api/ci/failures`,
+`/api/ci/workflows`, `/api/ci/caches` and `/api/ci/attention`. Filters are named like the `by` groups.
+
+- Data is in `data/ci/ci.sqlite` (jobs and runs for 100 days, step times for 35), written and
+  read by a thread of its own ([server/ci-store.js](server/ci-store.js)), so a wide window
+  never holds up the site. Finished jobs come from the org webhook. On the first start the
+  14 days in `org-queue-history.jsonl` are taken over, without trigger, branch or runner.
+- Once a minute [server/ci-runs.js](server/ci-runs.js) reads from GitHub what the job event lacks:
+  new runs (their workflow file, trigger and result), workflow files and cache sizes. While
+  the hourly budget has room to spare it goes back 14 days and reads the jobs of runs whose
+  events were missed. It uses the credentials of the sweep below, so without
+  `CI_QUEUE_GITHUB_TOKEN` private repositories have no workflow file or trigger, unless the org
+  webhook also sends **Workflow runs**.
+
+**Live queue** (`/ci/live`) lists every workflow job in the org that is waiting
 for a runner or running, on GitHub-hosted and self-hosted runners alike. Jobs held
 before they ask for a runner (an environment approval, or a concurrency group) are
 counted and listed apart, since they say nothing about runner capacity. Runner wait
@@ -214,7 +256,7 @@ older than GitHub allows in its state: queued 24 h, running 5 days, held 30 days
 which GitHub will never start, are listed separately so they can be cancelled. Signed out,
 the page shows public repositories only, without branches, links or runner names.
 
-**Capacity by runner labels** (same page, over 24 h, 7 days or 14 days) shows, per
+**Capacity by runner labels** (same page as the live queue, over 24 h, 7 days or 14 days) shows, per
 `runs-on` label set, how much runner time its jobs used and how long they ran
 (median, p90, longest), how many ran at once (time-weighted average, p95, peak,
 next to the runners our dash-ci-pool pools have now), and how often it was **at
@@ -227,8 +269,9 @@ until halfway between when they were last seen and that sweep.
 
 - An org webhook keeps the page live. In the org settings, under Webhooks, set the
   payload URL to `https://status.testnet.networks.dash.org/api/ci/github-webhook`,
-  the content type to `application/json`, and a random secret. Select only the
-  **Workflow jobs** event. Put the same secret in `/etc/dash-status/oauth.env` as
+  the content type to `application/json`, and a random secret. Select the
+  **Workflow jobs** event, and **Workflow runs** to have the workflow file of private
+  repositories and of new runs at once. Put the same secret in `/etc/dash-status/oauth.env` as
   `CI_WEBHOOK_SECRET=…` and redeploy. Without it, the endpoint answers 404.
 - Every 15 minutes, a sweep of the REST API covers repositories pushed in the last
   60 days. It adds jobs queued before the webhook existed, drops jobs whose
@@ -516,8 +559,13 @@ api -X POST https://status.testnet.networks.dash.org/api/ops/$id/confirm -d "{\"
 - Tokens operate networks: read granted networks, operations and logs; create,
   confirm, cancel and resume operations their role allows (an `admin` token
   includes devnet lifecycle and Platform resets). They never change settings,
-  access, tokens, remediation controls or CI reporters and never read private
-  devnet keys; those answer `403` and need a signed-in account.
+  access, tokens, remediation controls or CI reporters; those answer `403` and
+  need a signed-in account.
+- An `admin` token reads the **private keys of every devnet**. An `operator` or
+  `viewer` token reads them only when it was issued with that box ticked
+  (`devnetKeys`), and only for devnets among its networks. A `viewer` token on
+  all networks with it reads the keys of every devnet and changes nothing.
+  See [Devnet operator keys](#devnet-operator-keys).
 - One exception in the settings: an `admin` token may change **the versions a new
   devnet starts with**, because it already picks each of them per devnet.
 - One exception in remediation: an `admin` token may **remove a known entry**
@@ -564,6 +612,27 @@ POST `/api/networks/:name/keys` with the existing session, same-origin and CSRF
 checks. Grants reload before and after retrieval. Mainnet/Testnet are excluded.
 The ordinary connection files and event stream never contain keys.
 
+A bot calls the same route with an API token that may read keys (above).
+Ask for the keys the job needs; an empty body is every key of the devnet, its
+spork key included. Write the answer to a file only the job reads, not to a log
+or an agent's conversation:
+
+```sh
+umask 077
+# the voting keys of all validators
+api -X POST https://status.testnet.networks.dash.org/api/networks/devnet-x/keys -d '{"keys":["voting"]}' > voting.json
+# the owner key of one validator, and the devnet's shared payout key
+api -X POST https://status.testnet.networks.dash.org/api/networks/devnet-x/keys -d '{"keys":["owner","payout"],"nodes":["validators-001"]}' > withdrawal.json
+```
+
+`keys` takes `voting`, `owner`, `collateral`, `operator`, `platformNode` (per
+validator) and `spork`, `payout`, `faucet` (one per devnet). The answer has
+`validators[]` with `<kind>PrivateKey` beside the addresses, and `networkKeys`.
+A body that is not understood is refused with `400`, never read as "all". `429` means
+that another read is running or that this address made six requests within a minute;
+wait the seconds in `Retry-After`. `503` means the devnet is not idle or a node's
+identity did not verify.
+
 Deploy `deploy/devnet-keys-compose.yml` with the same source image as web.
 Create `/srv/dash-status/key-access` owned by uid1000, mode0700; `deploy/deploy.sh`
 adds that compose file, and rolls `keys` together with web, on every host where
@@ -589,8 +658,8 @@ spork key may instead be held in the managed node's secret store; its address is
 verified in the same way. Unsupported scripts or ambiguous/mismatched identities
 fail closed. These paths do not convert wallets or change registrations.
 
-Responses are `private, no-store`; audit output contains only actor ID, network
-and time. UI data clears on hiding, unmount, background tab or five minutes.
+Responses are `private, no-store`; audit output contains only actor ID, token ID,
+network, the kinds and nodes asked for, and time. UI data clears on hiding, unmount, background tab or five minutes.
 Downloads are explicit private JSON files. Failures return a generic error;
 never log raw SSH/RPC responses while troubleshooting key access.
 For a wallet-side RPC -18, compare `listwallets` with `listwalletdir`: a wallet on

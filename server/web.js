@@ -1,6 +1,7 @@
 // Public board + operator console. Holds no cloud or SSH credentials: it reads
 // agent state files, writes settings, and queues operation requests for the agent.
 import express from 'express';
+import compression from 'compression';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { randomUUID } from 'node:crypto';
@@ -11,6 +12,9 @@ import { websiteReport } from './websites.js';
 import { createAuth } from './auth.js';
 import { createCi } from './ci.js';
 import { createOrgQueue } from './ci-queue.js';
+import { createCiAnalytics } from './ci-analytics.js';
+import { attention } from './ci-attention.js';
+import { DIMENSIONS } from './ci-store.js';
 import { operationMaintenance } from './operation-maintenance.js';
 import { loadIncidentState, publicIssues, apiAuthorized, readSecret, validIgnoredCiJobs } from './incidents.js';
 import { remediationView } from './remediation.js';
@@ -27,6 +31,7 @@ import { COMPONENTS, COMPONENT_REPOS, CORE_ONLY_REFUSAL, accessFor, coreOnlyHeld
 import { expectations } from '../shared/monitoring.js';
 import { evaluateNetwork, projectNetwork } from '../shared/evaluate.js';
 import { requestDevnetKeys } from './devnet-keys.js';
+import { devnetKeysFor, keySelection } from '../shared/devnet-keys.js';
 import { createApiTokens, presentsApiToken } from './api-tokens.js';
 import { devnetFiles } from '../shared/devnet-files.js';
 import { validateRequest } from '../agent/ops.js';
@@ -111,13 +116,18 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   const cache = new Map();
   // Each module reads the other only when a request is served, so ci gets a late-bound runningJobs.
   const ci = createCi({ dataDir, fetcher, clock, github: ciGithub, runningJobs: () => orgQueue.runningJobs(), log: (...a) => console.log(new Date(clock()).toISOString(), ...a) });
-  const orgQueue = createOrgQueue({ dataDir, fetcher, clock, github: ciGithub, pools: ci.poolCapacity, ...ciQueue, log: (...a) => console.log(new Date(clock()).toISOString(), ...a) });
+  // Every finished job goes on to the CI history, which answers from a thread of its own.
+  const ciHistory = createCiAnalytics({ dataDir, clock, org: ciQueue.org, token: ciQueue.token, github: ciGithub, log: (...a) => console.log(new Date(clock()).toISOString(), ...a) });
+  const orgQueue = createOrgQueue({ dataDir, fetcher, clock, github: ciGithub, pools: ci.poolCapacity, onJob: ciHistory.addJob, onRun: ciHistory.addRun, ...ciQueue, log: (...a) => console.log(new Date(clock()).toISOString(), ...a) });
   const awsDir = join(dataDir, 'aws');
   mkdirSync(awsDir, { recursive: true });
 
   // nginx on the host reaches the container through the Docker bridge gateway.
   app.set('trust proxy', ['loopback', 'uniquelocal']);
   app.use(helmet({ contentSecurityPolicy: { directives: { 'style-src': ["'self'", "'unsafe-inline'"], 'img-src': ["'self'", 'data:', 'https://avatars.githubusercontent.com'] } } }));
+  // The nginx in front compresses HTML only. An event stream is left alone: compressed, its events would sit in a buffer.
+  // Nor a part of a file, whose Content-Range counts the bytes as they are on disk.
+  app.use(compression({ filter: (req, res) => !/^text\/event-stream/.test(res.getHeader('Content-Type')) && !res.getHeader('Content-Range') && compression.filter(req, res) }));
   // GitHub org webhook (workflow_job events) for the Actions queue. The HMAC
   // covers the exact bytes GitHub sent, so this reads the raw body. It sits
   // before the /api rate limit, with a much higher one of its own: GitHub sends
@@ -155,7 +165,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     try {
       const r = ci.ingest(req.reporter, req.body);
       clearTimeout(debounce.get('ci'));
-      debounce.set('ci', setTimeout(() => push('ci', { at: new Date(clock()).toISOString() }), 2000));
+      debounce.set('ci', setTimeout(() => { dropCiAnswers(); push('ci', { at: new Date(clock()).toISOString() }); }, 2000));
       res.json(r);
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
@@ -189,7 +199,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     // settingsValid has just read them: no second read that could fail between.
     if (!settingsValid()) return { status: 503, error: 'Access settings unavailable' };
     const t = tokens.authenticate(header);
-    const bot = t && { token: t.id, user: { id: t.owner.id, login: t.owner.login, token: t.id, grant: { role: t.role, networks: t.networks } } };
+    const bot = t && { token: t.id, user: { id: t.owner.id, login: t.owner.login, token: t.id, grant: { role: t.role, networks: t.networks, devnetKeys: t.devnetKeys } } };
     // A demoted or removed account takes its tokens with it at once.
     return bot && accessFor(settings, bot.user) ? { bot } : { status: 401, error: 'API token unknown, revoked or expired' };
   };
@@ -444,21 +454,33 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     res.json({ facts, files: devnetFiles(facts) });
   });
   // Explicit, network-scoped operator action; never part of config or stream data.
+  // An API token needs `devnetKeys`: an admin token has it, another when issued so.
+  const requireKeys = requireAccess(devnetKeysFor, 'Operator access required');
   app.post('/api/networks/:name/keys', (req, res, next) => {
     if (!settingsValid()) return res.status(503).json({ error: 'Key access settings unavailable' });
     next();
-  }, signedIn, requireOperator, auth.csrf,
-    rateLimit({ windowMs: 60_000, limit: 6, standardHeaders: true, legacyHeaders: false }), async (req, res) => {
+  }, (req, res, next) => {
+    if (req.bot && !req.bot.user.grant.devnetKeys) return res.status(403).json({ error: 'This API token was not issued with access to private devnet keys; that needs a signed-in account or a token that has it' });
+    next();
+  }, requireKeys, csrf,
+    rateLimit({ windowMs: 60_000, limit: 6, standardHeaders: true, legacyHeaders: false, message: { error: 'At most six key requests a minute; try again after Retry-After seconds' } }), async (req, res) => {
       const n = settings.networks.find(x => x.name === req.params.name);
       if (!n || n.kind !== 'dashnet' || n.chainType !== 'devnet' || !/^devnet-[a-z0-9-]+$/.test(n.name)) return res.status(404).json({ error: 'Keys are available for managed devnets only' });
-      res.set({ 'Cache-Control': 'private, no-store', 'Pragma': 'no-cache' }); res.vary('Cookie');
+      res.set({ 'Cache-Control': 'private, no-store', 'Pragma': 'no-cache' }); res.vary('Cookie'); res.vary('Authorization');
+      let want;
+      // A body the JSON parser passed over (another content type) is not an empty one.
+      if (req.body === undefined && (Number(req.get('content-length')) > 0 || req.get('transfer-encoding'))) return res.status(400).json({ error: 'Send the body as Content-Type: application/json' });
+      try { want = keySelection(req.body); } catch (e) { return res.status(400).json({ error: e.message }); }
       try {
-        const result = await keyReader(keySocket, n.name, req.session.user);
+        const result = await keyReader(keySocket, n.name, req.session.user, want);
+        // The read takes a while: a token revoked or an account removed meanwhile gets nothing.
         reloadSettings();
-        if (!operatorFor(settings, user(req), n.name)) return res.status(403).json({ error: 'Operator access required' });
-        console.info(JSON.stringify({ event: 'devnet-key-access', network: n.name, actorId: req.session.user.id, at: new Date(clock()).toISOString() }));
+        if (botGone(req) || !devnetKeysFor(settings, user(req), n.name)) return res.status(403).json({ error: 'Operator access required' });
+        console.info(JSON.stringify({ event: 'devnet-key-access', network: n.name, actorId: req.session.user.id, ...(req.bot ? { token: req.bot.token } : {}), keys: want.keys || 'all', nodes: want.nodes || 'all', at: new Date(clock()).toISOString() }));
         return res.json(result);
       } catch (e) {
+        if (e?.code === 'key-nodes') return res.status(400).json({ error: 'nodes: this devnet has no validator of that name' });
+        if (e?.code === 'key-service-busy') return res.status(429).set('Retry-After', '15').json({ error: 'Another key read is running; try again in a few seconds' });
         // A missing key service is a deployment fault; do not blame the devnet for it.
         if (e?.code === 'key-service-down') {
           console.warn(JSON.stringify({ event: 'devnet-key-service-down', network: n.name, at: new Date(clock()).toISOString() }));
@@ -625,7 +647,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   app.post('/api/tokens', ...adminWrite, (req, res) => {
     try {
       const issued = tokens.issue(req.session.user, req.body || {});
-      console.info(JSON.stringify({ event: 'api-token-issued', token: issued.id, role: issued.role, networks: issued.networks, actorId: req.session.user.id, at: new Date(clock()).toISOString() }));
+      console.info(JSON.stringify({ event: 'api-token-issued', token: issued.id, role: issued.role, networks: issued.networks, devnetKeys: issued.devnetKeys, actorId: req.session.user.id, at: new Date(clock()).toISOString() }));
       res.status(201).set('Cache-Control', 'private, no-store').json(issued);
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
@@ -754,20 +776,46 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // sanitized view (statistics, nothing identifying). Spend is never shown
   // before sign-in.
   const cached = ttlCache(clock);
-  app.get('/api/ci', (req, res) => res.json(seesInfrastructure(user(req)) ? ci.summary({ admin: isAdmin(req) }) : cached('ci', () => ci.publicSummary())));
+  // Every open CI page asks again on each report, so viewers with the same access share one answer until the next.
+  app.get('/api/ci', (req, res) => {
+    if (!seesInfrastructure(user(req))) return res.json(cached('ci', () => ci.publicSummary()));
+    const admin = isAdmin(req);
+    res.json(cached(`ci|${admin ? 'admin' : 'member'}`, () => ci.summary({ admin })));
+  });
+  const dropCiAnswers = () => { for (const k of ['ci', 'ci|admin', 'ci|member']) cached.delete(k); };
   app.get('/api/ci/queue/capacity', (req, res) => {
     const window = typeof req.query.window === 'string' ? req.query.window : '7d';
     res.json(orgQueue.capacity({ full: seesInfrastructure(user(req)), window }));
   });
   app.get('/api/ci/queue', (req, res) => res.json(seesInfrastructure(user(req)) ? orgQueue.summary({ full: true }) : cached('ci-queue', () => orgQueue.summary())));
+  // The CI history (server/ci-store.js). Every answer is the public one unless the account sees the infrastructure pages.
+  const word = (v, max = 40) => (typeof v === 'string' && v.length <= max ? v : undefined);
+  const ciQuestion = (req) => ({ full: seesInfrastructure(user(req)), window: word(req.query.window),
+    filters: Object.fromEntries(DIMENSIONS.map((k) => [k, word(req.query[k], 1200)]).filter(([, v]) => v)) });
+  const answer = (fn) => async (req, res) => {
+    try { res.json(await fn(req)); } catch (e) { res.status(e.status || 500).json({ error: e.status ? e.message : 'The CI history could not be read' }); }
+  };
+  app.get('/api/ci/usage', answer((req) => ciHistory.query('usage', { ...ciQuestion(req), by: word(req.query.by), sort: word(req.query.sort) }, orgQueue.activeJobs())));
+  app.get('/api/ci/jobs', answer((req) => ciHistory.query('jobs', { ...ciQuestion(req), mode: word(req.query.mode) })));
+  app.get('/api/ci/steps', answer((req) => ciHistory.query('steps', ciQuestion(req))));
+  app.get('/api/ci/failures', answer((req) => ciHistory.query('failures', ciQuestion(req))));
+  app.get('/api/ci/workflows', answer((req) => { const { full, window } = ciQuestion(req); return ciHistory.query('workflows', { full, window }, orgQueue.activeJobs()); }));
+  app.get('/api/ci/caches', answer((req) => ciHistory.query('caches', { full: seesInfrastructure(user(req)) })));
+  app.get('/api/ci/attention', answer(async (req) => {
+    const full = seesInfrastructure(user(req));
+    const [signals, health] = await Promise.all(['signals', 'health'].map((q) => ciHistory.query(q, { full }).catch(() => null)));
+    const queue = full ? orgQueue.summary({ full: true }) : cached('ci-queue', () => orgQueue.summary());
+    return { public: !full, at: new Date(clock()).toISOString(), items: attention({ signals, health, queue, fleet: ci.fleet({ full }), now: clock() }), history: health };
+  }));
   app.post('/api/ci/reporters', ...adminWrite, (req, res) => {
     try {
       const { id, token } = ci.addReporter(req.body?.label);
+      dropCiAnswers();
       res.status(201).json({ id, token, url: `${origin}/api/ci/report` });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
   app.delete('/api/ci/reporters/:id', ...adminWrite, (req, res) => {
-    try { ci.removeReporter(req.params.id); res.json({ ok: true }); } catch (e) { res.status(404).json({ error: e.message }); }
+    try { dropCiAnswers(); ci.removeReporter(req.params.id); res.json({ ok: true }); } catch (e) { res.status(404).json({ error: e.message }); }
   });
   // The Webhooks page. Like the other infrastructure pages: an account with
   // access sees every hook, by name, with its listeners and what arrived;
@@ -948,7 +996,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     app.get('/{*path}', (req, res) => res.set('Cache-Control', 'no-cache').sendFile('index.html', { root: dist }));
   }
   app.use((error, req, res, next) => { if (res.headersSent) return next(error); res.status([400, 413].includes(error.status) ? error.status : 500).json({ error: error.status === 413 ? 'Request body too large' : 'Request could not be processed' }); });
-  app.close = () => { for (const w of watchers) w.close(); for (const c of clients) c.res.end(); hooks.close(); orgQueue.flush(); };
+  app.close = () => { for (const w of watchers) w.close(); for (const c of clients) c.res.end(); hooks.close(); orgQueue.flush(); ciHistory.close(); };
+  app.startCiHistory = () => ciHistory.start();
   app.ci = ci;
   app.triageTick = triageTick;
   app.tickQueue = () => orgQueue.tick().then(pushQueue);
@@ -976,6 +1025,7 @@ export function startWeb() {
   const app = createWeb({ dataDir, origin, ciGithub: id && secret ? { id, secret } : null, ciQueue, mainnetReportToken: process.env.MAINNET_REPORT_TOKEN });
   const ciTimer = setInterval(() => { app.ci.tick(); app.tickQueue(); app.triageTick(); }, 60_000);
   ciTimer.unref();
+  app.startCiHistory();
   const server = app.listen(Number(process.env.PORT) || 3001, process.env.BIND_ADDRESS || '127.0.0.1', () => console.log(`dash-status web on ${process.env.PORT || 3001}`));
   for (const s of ['SIGTERM', 'SIGINT']) process.on(s, () => { app.close(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 3000).unref(); });
   return server;

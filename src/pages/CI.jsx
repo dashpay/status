@@ -1,12 +1,15 @@
 import { useState } from 'react';
 import { ago, api, bytes, clock, pct, secs, useNow, useResource, useSession } from '../lib.js';
-import { Dot, Empty, Err, Link, Meter, Section, Stat } from '../ui.jsx';
+import { Dot, Empty, Err, Meter, Section, Stat } from '../ui.jsx';
+import { CiTabs } from '../ci-ui.jsx';
 import { Columns, HourStrip, Legend, StripLegend, TipLayer, TipRow } from '../charts.jsx';
 import { SERIES, useTip } from '../viz.js';
 
 const STATUS = { busy: ['deploying', 'running a job'], idle: ['ok', 'idle'], offline: ['down', 'offline'], error: ['warn', 'reporter error'] };
 // A pool keeps `size` single-use runners ready; each takes one job and is replaced.
 const POOL_STATUS = { ok: ['ok', 'ready'], short: ['warn', 'below size'], draining: ['warn', 'draining'], offline: ['down', 'offline'], error: ['warn', 'reporter error'] };
+// A pool that is briefly short of its size stays 'ok': the server decides when that is a problem.
+const HEALTHY = new Set(['busy', 'idle', 'ok', 'draining']);
 const POOL_JOBS_SHOWN = 4;
 const COMMON_LABELS = new Set(['self-hosted', 'Linux', 'X64', 'dash-ci-pool']);
 const RESULT = { Succeeded: 'lv-ok', Failed: 'lv-down', Canceled: 'text-dim', Abandoned: 'lv-warn' };
@@ -15,15 +18,6 @@ const JOB_SERIES = [
   { key: 'failed', label: 'Failed', color: SERIES[1] },
   { key: 'other', label: 'Canceled / abandoned', color: SERIES[2] },
 ];
-
-export function CiTabs({ active }) {
-  return (
-    <div className="ml-auto flex gap-1">
-      <Link to="/ci" className={`btn ${active === 'runners' ? '!border-accent' : ''}`}>Runners</Link>
-      <Link to="/ci/queue" className={`btn ${active === 'queue' ? '!border-accent' : ''}`}>Actions queue</Link>
-    </div>
-  );
-}
 
 export default function CI() {
   const session = useSession();
@@ -39,14 +33,14 @@ export default function CI() {
   return (
     <div>
       <TipLayer tip={tip} />
-      <div className="mt-5 flex flex-wrap items-baseline gap-x-3">
+      <div className="mt-5 flex flex-wrap items-baseline gap-x-3 gap-y-2">
         <h1 className="text-[16px] font-semibold">CI runners</h1>
         <span className="text-dim text-[12px]">self-hosted GitHub Actions runners · live from each runner host, queue times from GitHub</span>
-        <CiTabs active="runners" />
+        <CiTabs />
       </div>
       {data.public && <div className="mt-2 text-[12px] text-dim">Public view: hosts are anonymised; branches, links and private repositories are left out. {session.user ? 'Your account has no access to more.' : 'Sign in for details.'}</div>}
       <div className="mt-3 grid gap-2 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
-        <Stat label="Runners online" value={`${t.online}/${t.runners}`} level={t.online + t.starting < t.runners ? 'down' : 'ok'} sub={`${t.busy} busy now${t.starting ? ` · ${t.starting} starting` : ''}`} />
+        <Stat label="Runners online" value={`${t.online}/${t.runners}`} level={t.online + t.starting < t.runners && [...data.runners, ...data.pools].some((r) => !HEALTHY.has(r.status)) ? 'down' : 'ok'} sub={`${t.busy} busy now${t.starting ? ` · ${t.starting} starting` : ''}`} />
         <Stat label="Waiting for a runner" value={data.queue ? t.queuedNow : '—'} level={t.queuedNow > 0 ? 'warn' : undefined}
           sub={t.oldestQueuedAt ? `oldest ${ago(t.oldestQueuedAt, now)}` : data.queue ? `checked ${ago(data.queue.at, now)} ago` : 'GitHub not polled yet'} />
         <Stat label="Jobs · 24h" value={t.jobs24h} sub={`${t.succeeded24h} ok · ${t.failed24h} failed${t.light24h ? ` · +${t.light24h} light` : ''}`} />
