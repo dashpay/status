@@ -16,6 +16,10 @@
 // `master` is left out when it says the same as `dispatch`, so a switch that is
 // off writes the file exactly as that release did.
 //
+// `updatedBy` is the account of the last change. `updatedVia` is there only
+// when that change came through an API token: the token's id. The release
+// before this one does not know the field and writes the file without it.
+//
 // `seq` counts the changes. `clearSeq` belonged to the retired receiver's queue
 // and is carried as it is so the previous release can still read the file.
 import { join } from 'node:path';
@@ -31,6 +35,8 @@ const path = (dataDir) => join(dataDir, 'remediation-control.json');
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const text = (v, size) => (typeof v === 'string' ? v.slice(0, size) : null);
 const time = (v) => (Number.isFinite(Date.parse(v)) ? new Date(v).toISOString() : null);
+// An API token's id (server/api-tokens.js), or nothing.
+const tokenId = (v) => (typeof v === 'string' && /^[a-f0-9]{8}$/.test(v) ? v : null);
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const str = (v) => (typeof v === 'string' ? v : '');
 
@@ -168,7 +174,7 @@ export function loadControl(dataDir) {
   // has saved it again: the entry that is wrong may be the one that said no.
   return {
     schemaVersion: 1, seq: c.seq, dispatch: damaged.length ? 'off' : c.master ?? c.dispatch, clearSeq: c.clearSeq,
-    updatedAt: time(c.updatedAt), updatedBy: text(c.updatedBy, 39), policy, ...(damaged.length ? { damaged } : {}),
+    updatedAt: time(c.updatedAt), updatedBy: text(c.updatedBy, 39), ...(tokenId(c.updatedVia) ? { updatedVia: c.updatedVia } : {}), policy, ...(damaged.length ? { damaged } : {}),
   };
 }
 
@@ -176,7 +182,7 @@ function persist(dataDir, next, mainnets) {
   const legacy = legacyDispatch(next, mainnets);
   const doc = {
     schemaVersion: 1, seq: next.seq, dispatch: legacy, clearSeq: next.clearSeq,
-    updatedAt: next.updatedAt, updatedBy: next.updatedBy,
+    updatedAt: next.updatedAt, updatedBy: next.updatedBy, ...(tokenId(next.updatedVia) ? { updatedVia: next.updatedVia } : {}),
     ...(next.dispatch === legacy ? {} : { master: next.dispatch }),
     ...(hasCustomPolicy(next.policy) ? { policy: next.policy } : {}),
   };
@@ -186,19 +192,21 @@ function persist(dataDir, next, mainnets) {
 }
 
 // `mainnets` (here and in updatePolicy): the networks of chain type mainnet,
-// for what the release before may read (legacyDispatch).
-export function setDispatch(dataDir, enabled, actor, now = Date.now(), { mainnets = [] } = {}) {
+// for what the release before may read (legacyDispatch). `token`: the id of
+// the API token the change came through, when it was no browser session. It is
+// set by every write, so a later change in the browser takes it away again.
+export function setDispatch(dataDir, enabled, actor, now = Date.now(), { mainnets = [], token = null } = {}) {
   if (typeof enabled !== 'boolean') throw new Error('enabled must be true or false');
   const c = loadControl(dataDir);
   refuseOnOverDamage(c, enabled ? 'on' : 'off');
-  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch: enabled ? 'on' : 'off', updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39) }, mainnets);
+  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch: enabled ? 'on' : 'off', updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39), updatedVia: tokenId(token) }, mainnets);
 }
 
 // Update the remediation policy: a partial merge, or with `replace` (the PUT
 // route) the whole policy. Setting a target to `null` clears its override so it
 // inherits from its parent again. `replace` is the route's to say, never the
 // request's: a field of that name in the body is refused like any unknown one.
-export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace = false, mainnets = [] } = {}) {
+export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace = false, mainnets = [], token = null } = {}) {
   if (!object(patch)) throw new Error('a JSON object is needed');
   const unknown = Object.keys(patch).find((k) => !['enabled', 'dispatch', 'defaults', 'targets'].includes(k));
   if (unknown) throw new Error(`unknown field ${JSON.stringify(unknown).slice(0, 40)}`);
@@ -232,7 +240,7 @@ export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace 
     }
   }
   const policy = validPolicy({ defaults: nextDefaults, targets: nextTargets });
-  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch, policy, updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39) }, mainnets);
+  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch, policy, updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39), updatedVia: tokenId(token) }, mainnets);
 }
 
 // The specificity chain for one monitoring issue, ordered from most specific

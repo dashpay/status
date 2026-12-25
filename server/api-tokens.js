@@ -8,7 +8,8 @@
 // account takes its tokens with it. Only the hash is stored; the token itself is
 // shown once, when issued. Tokens operate networks. They never manage access
 // or other tokens, and of the settings an admin token changes only the versions
-// a new devnet starts with (server/web.js). An admin token reads a devnet's
+// a new devnet starts with (server/web.js). An admin token also sets the repair
+// switch and the remediation policy, like its account. An admin token reads a devnet's
 // private keys; any other only when it was issued with `devnetKeys`
 // (shared/devnet-keys.js).
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';

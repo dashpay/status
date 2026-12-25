@@ -660,6 +660,12 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   });
 
   // The repair switch and per-target remediation policy: administrators only.
+  // An administrator is a signed-in session with its CSRF token, or an admin API
+  // token: a bot that runs a devnet's whole life sets that devnet to observe
+  // for somebody's fault tests without waiting for a browser session, and each
+  // change is on record with the account and the token. Not the triage worker:
+  // its token is no account, and what decides whether it may repair is not its
+  // to change. An operator's or a viewer's token is refused like the account.
   // Both live in remediation-control.json (server/remediation-control.js) and
   // take effect at once: triage sorts muted targets aside, computes `fixing`
   // per incident, and wakes the worker if an unmuted fault becomes new.
@@ -711,21 +717,32 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     push('remediation', { at: new Date(clock()).toISOString() });
     res.json({ control });
   };
-  app.post('/api/remediation/dispatch', ...adminWrite, (req, res) => {
+  const controlAdmin = (req, res, next) => {
+    const s = principal(req);
+    if (!s) return res.status(401).json({ error: 'Sign in required' });
+    req.session = s;
+    // Read afresh: somebody who was demoted a moment ago changes nothing here.
+    csrf(req, res, () => { reloadSettings(); return isAdmin(req) ? next() : res.status(403).json({ error: 'Only admins change the repair switch and the remediation policy' }); });
+  };
+  // On record: who, through which token if any, and what the switch says now.
+  const controlChanged = (event, req, control) => console.info(JSON.stringify({ event, dispatch: control.dispatch, seq: control.seq, by: control.updatedBy,
+    ...(req.session.user.token ? { token: req.session.user.token } : {}), at: control.updatedAt }));
+  app.post('/api/remediation/dispatch', controlAdmin, (req, res) => {
     if (typeof req.body?.enabled !== 'boolean') return res.status(400).json({ error: 'enabled must be true or false' });
     let control;
     // Refused while the policy file has entries that cannot be read.
-    try { control = setDispatch(dataDir, req.body.enabled, req.session.user.login, clock(), { mainnets: mainnets() }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    try { control = setDispatch(dataDir, req.body.enabled, req.session.user.login, clock(), { mainnets: mainnets(), token: req.session.user.token }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    controlChanged('remediation-switch-changed', req, control);
     saved(res, control);
   });
   const savePolicy = (replace) => (req, res) => {
     let control;
-    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace, mainnets: mainnets() }); } catch (e) { return res.status(400).json({ error: e.message }); }
-    console.info(JSON.stringify({ event: 'remediation-policy-changed', dispatch: control.dispatch, seq: control.seq, by: control.updatedBy, at: control.updatedAt }));
+    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace, mainnets: mainnets(), token: req.session.user.token }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    controlChanged('remediation-policy-changed', req, control);
     saved(res, control);
   };
-  app.patch('/api/remediation/policy', ...adminWrite, savePolicy(false));
-  app.put('/api/remediation/policy', ...adminWrite, savePolicy(true));
+  app.patch('/api/remediation/policy', controlAdmin, savePolicy(false));
+  app.put('/api/remediation/policy', controlAdmin, savePolicy(true));
   app.post('/api/remediation/activity/clear', ...adminWrite, (req, res) => {
     const activityHistory = clearActivity(dataDir, loadIncidentState(dataDir), req.session.user.login, clock());
     push('remediation', { at: new Date(clock()).toISOString() });
@@ -743,7 +760,8 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   // administrator may be an admin API token: an entry the worker filed while it
   // could repair nothing keeps hiding its fault once repair is switched on, and
   // taking it away should not wait for a browser session. Filing and changing
-  // entries, the switch and the policy stay with the signed-in account.
+  // entries stay with the signed-in account and the worker; the switch and the
+  // policy are an administrator's, token or session (above).
   const triageActor = (req, res, next) => {
     const worker = triage.workerOf(req.get('authorization'));
     if (worker) { req.actor = worker; req.worker = true; return next(); }

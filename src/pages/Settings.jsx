@@ -279,7 +279,7 @@ function ApiTokens({ names }) {
         <input className="input w-36" aria-label="Token expiry in days" inputMode="numeric" placeholder="expires in days" value={days} onChange={(e) => setDays(e.target.value.replace(/\D/g, ''))} />
         <label className="flex items-center gap-1.5 text-[12px]"><input type="checkbox" disabled={role === 'admin'} checked={role === 'admin' || devnetKeys} onChange={(e) => setDevnetKeys(e.target.checked)} />reads private devnet keys</label>
         <button className="btn btn-primary" disabled={busy || !label.trim() || (role !== 'admin' && !networks.length)}>{busy ? 'Issuing…' : 'Issue token'}</button>
-        <span className="text-dim text-[11.5px] w-full">{TOKEN_ROLE_TEXT[role]}. Sent as <span className="mono">Authorization: Bearer …</span>. Tokens never change settings, access or tokens. {role === 'admin' || devnetKeys ? 'This one reads the private keys of every devnet it covers, never of testnet or mainnet.' : 'This one reads no private keys.'}</span>
+        <span className="text-dim text-[11.5px] w-full">{TOKEN_ROLE_TEXT[role]}. Sent as <span className="mono">Authorization: Bearer …</span>. Tokens never change settings, access or tokens.{role === 'admin' ? ' This one can set the repair switch and the remediation policy.' : ''} {role === 'admin' || devnetKeys ? 'This one reads the private keys of every devnet it covers, never of testnet or mainnet.' : 'This one reads no private keys.'}</span>
         {issued && (
           <div className="w-full border-t border-line pt-3">
             <div className="lv-warn text-[12px] mb-1">Copy this token now. It is not shown again.</div>
