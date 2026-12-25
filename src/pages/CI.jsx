@@ -13,6 +13,8 @@ const HEALTHY = new Set(['busy', 'idle', 'ok', 'draining']);
 const POOL_JOBS_SHOWN = 4;
 const COMMON_LABELS = new Set(['self-hosted', 'Linux', 'X64', 'dash-ci-pool']);
 const RESULT = { Succeeded: 'lv-ok', Failed: 'lv-down', Canceled: 'text-dim', Abandoned: 'lv-warn' };
+// A failed job of a run its pull request had left behind: the server asked GitHub, and files no fault for it.
+const SUPERSEDED = { merged: 'was merged', closed: 'was closed', pushed: 'was pushed to' };
 const JOB_SERIES = [
   { key: 'succeeded', label: 'Succeeded', color: SERIES[0] },
   { key: 'failed', label: 'Failed', color: SERIES[1] },
@@ -93,7 +95,8 @@ export default function CI() {
                   {!data.public && <td className="mono text-dim max-w-[200px] truncate">{j.headRef || j.ref?.replace(/^refs\/(heads|tags)\//, '') || '—'}</td>}
                   <td className="mono text-right">{secs(j.queueSec)}</td>
                   <td className="mono text-right">{secs(j.durationSec)}</td>
-                  <td className={RESULT[j.result] || 'text-dim'}>{j.result || '—'}</td>
+                  <td className={RESULT[j.result] || 'text-dim'}>{j.result || '—'}
+                    {j.superseded && <span className="text-dim" title={`Pull request #${j.superseded.pull} ${SUPERSEDED[j.superseded.how] || 'moved on'} at ${clock(j.superseded.since)}, before the job got that far: not filed as a fault`}> · superseded</span>}</td>
                 </tr>
               ))}
             </tbody>

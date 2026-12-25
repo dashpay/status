@@ -161,6 +161,18 @@ export function ciJobIgnored(settings) {
   const rules = entries.map((e) => IGNORE_FIELDS.filter((k) => e[k] !== undefined).map((k) => [k, e[k]]));
   return (job) => rules.some((rule) => rule.every(([k, pattern]) => typeof job?.[k] === 'string' && wildcard(pattern, job[k])));
 }
+// A failed job of a run its pull request had left behind: GitHub says the pull
+// request was merged, closed or pushed to before the job started, or, where
+// the job says so itself, before its failing step (server/ci.js asks, in the
+// web process; this one makes no request). Not a fault, whatever the job is
+// called: the same job failing in a run its pull request still stands for is
+// filed as ever. Only these three words count.
+const SUPERSEDED_HOW = ['merged', 'closed', 'pushed'];
+function supersededRun(job) {
+  const s = job?.superseded;
+  if (!object(s) || !SUPERSEDED_HOW.includes(s.how)) return null;
+  return { reason: 'superseded_run', how: s.how, ...(height(s.pull) ? { pull: s.pull } : {}), ...(text(s.since) && Number.isFinite(Date.parse(s.since)) ? { since: s.since.slice(0, 30) } : {}) };
+}
 const branchOf = (j) => (text(j?.headRef) ? j.headRef : text(j?.ref) ? j.ref : null);
 const attemptKey = (repo, runId, name) => JSON.stringify([repo, runId, name]);
 // Both refs identify the line of work: for a pull request `ref` is its own
@@ -382,8 +394,11 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
     if (j.result !== 'Failed') continue;
     const scope = j.host || 'github', target = `${j.repo}/${j.runId}/${j.runnerName}/${j.start}`;
     const pass = passedLater(passed, { repo: j.repo, runId: j.runId, jobName: j.name, attempt: j.attempt, workflow: j.workflow, headRef: j.headRef, ref: j.ref, end: j.end });
-    const ending = ignored({ repo: j.repo, workflow: j.workflow, job: j.name, event: j.event, branch: branchOf(j) }) ? { reason: 'ignored_job' } : pass;
+    const ending = ignored({ repo: j.repo, workflow: j.workflow, job: j.name, event: j.event, branch: branchOf(j) }) ? { reason: 'ignored_job' } : supersededRun(j) || pass;
     if (ending) { jobEndings.set(idFor('ci', scope, target, 'job_failed', [j.name, j.attempt]), ending); continue; }
+    // GitHub is being asked whether the run was superseded. Until it answers,
+    // for a few minutes at most, the failure is neither a fault nor an ending.
+    if (j.supersededCheck === 'pending') continue;
     const jk = `ci:job:${issueId(j.host, j.repo, j.runId, j.name, j.attempt, j.start)}`;
     source(jk, j.end, true, JOB_FAILED_MAX_AGE_MS);
     add('ci', scope, target, 'job_failed', 'warning', jk,
@@ -723,8 +738,11 @@ export function reconcile(previous, derived, now = Date.now()) {
     }
     const e = issue.evidence || {};
     if (issue.code === 'job_failed') {
-      if (derived.jobEndings?.get(issue.id)?.reason === 'ignored_job'
+      const known = derived.jobEndings?.get(issue.id);
+      if (known?.reason === 'ignored_job'
         || derived.ignored?.({ repo: e.repo, workflow: e.workflow, job: e.jobName, event: e.event, branch: e.branch })) return { reason: 'ignored_job' };
+      // Filed before GitHub could be asked, and answered since.
+      if (known?.reason === 'superseded_run') return { ...known };
       const failedAt = Date.parse(e.end || issue.lastFaultAt || issue.firstSeen);
       // A pass still on record outlives the failure in the ledger: it is a
       // recovery, and is taken as one below, not an expiry.

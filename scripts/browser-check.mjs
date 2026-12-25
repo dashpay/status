@@ -39,7 +39,16 @@ settings.networks.push(structuredClone(legacyNetwork));
 settings.operators.push({ id: 42, login: 'fixture-operator', role: 'admin', networks: ['*'] });
 writeFileSync(join(dataDir, 'settings.json'), JSON.stringify(settings));
 
+// One failed job of a pull request's run as a pool runner reports it, and GitHub's side of it below: the pull request
+// was merged an hour before the job ran. The CI page marks it "superseded" for a member, and for nobody else.
+const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString().replace(/\.\d+Z$/, 'Z');
+const refused = { runner: 'r730-light-0000ff', runnerName: 'r730-light-0000ff', pool: 'light', name: 'Select compatible runner image', start: hoursAgo(0.3), end: hoursAgo(0.29), result: 'Failed',
+  repo: 'dashpay/platform', runId: 77, attempt: 1, workflow: 'Tests', event: 'pull_request', headRef: 'fix/fixture', ref: 'refs/pull/7/merge', visibility: 'public' };
 const fetcher = async (url) => {
+  if (url.includes('/actions/runs/77/attempts/1/jobs')) return Response.json({ jobs: [{ id: 770, name: refused.name, status: 'completed', conclusion: 'failure', head_sha: 'a'.repeat(40), created_at: hoursAgo(2), started_at: refused.start, completed_at: refused.end,
+    runner_name: refused.runnerName, labels: ['dash-x64-light'], steps: [{ name: 'Select provisioned pool or exact PR candidate', conclusion: 'failure', started_at: refused.start }] }] });
+  if (url.endsWith('/repos/dashpay/platform/pulls/7')) return Response.json({ state: 'closed', closed_at: hoursAgo(1.3), merged_at: hoursAgo(1.3), head: { sha: 'a'.repeat(40), ref: 'fix/fixture', repo: { full_name: 'dashpay/platform' } } });
+  if (url.endsWith('/repos/dashpay/platform/actions/runs/77/attempts/1')) return Response.json({ event: 'pull_request', created_at: hoursAgo(2), run_started_at: hoursAgo(2) });
   if (url.includes('access_token')) return Response.json({ access_token: 'fixture-token' });
   if (url.includes('api.github.com/users/octocat')) return Response.json({ id: 583231, login: 'octocat', name: 'The Octocat', type: 'User', avatar_url: 'data:,' });
   if (url.includes('hub.docker.com')) return Response.json({ results: [{ name: '4.2.0-beta.5', last_updated: at, images: [{ architecture: 'amd64' }, { architecture: 'arm64' }] }] });
@@ -185,7 +194,9 @@ try {
     runners: [],
     pools: [{ name: 'light', controller: 'r730', backend: 'proxmox-lxc', labels: ['self-hosted', 'Linux', 'X64', 'dash-x64-light'], size: 12, idle: 9, busy: 2, starting: 1, draining: false, at: hour(0),
       instances: [{ name: 'r730-light-0a1b2c', state: 'busy', since: hour(0.01) }, { name: 'r730-light-3d4e5f', state: 'busy', since: hour(0.02) }] }],
-    jobs: [0.5, 1, 2, 4, 6, 20].map((h, i) => ({ runner: `r730-light-00000${i}`, runnerName: `r730-light-00000${i}`, pool: 'light', name: i % 2 ? 'Validate PR title' : 'Lint', start: hour(h), end: hour(h - 0.01), result: i === 2 ? 'Failed' : 'Succeeded', repo: 'dashpay/dash', runId: 40 + i, attempt: 1, workflow: 'CI', visibility: 'public' })) });
+    jobs: [0.5, 1, 2, 4, 6, 20].map((h, i) => ({ runner: `r730-light-00000${i}`, runnerName: `r730-light-00000${i}`, pool: 'light', name: i % 2 ? 'Validate PR title' : 'Lint', start: hour(h), end: hour(h - 0.01), result: i === 2 ? 'Failed' : 'Succeeded', repo: 'dashpay/dash', runId: 40 + i, attempt: 1, workflow: 'CI', visibility: 'public' })).concat(refused) });
+  // The server asks GitHub about the failed job of the pull request, as it does once a minute.
+  await app.ci.tick();
   // The CI history: finished jobs as the org webhook delivers them, one of them in a private repository, and one waiting.
   const deliver = async (event, payload) => {
     const body = JSON.stringify({ organization: { login: 'dashpay' }, ...payload });
@@ -222,6 +233,7 @@ try {
     await page.getByText('Runner hosts').waitFor();
     const ciPage = await page.locator('body').innerText();
     assert.ok(ciPage.includes('mac-runner-fixture') && ciPage.includes('light pool') && ciPage.includes('r730-light-000000'), 'runners, pools and pool jobs');
+    assert.equal(ciPage.split('Failed · superseded').length - 1, 1, 'the one failed job whose pull request was merged before it ran says so');
     await page.screenshot({ path: `artifacts/ci-${label}.png`, fullPage: true });
     const fits = async (what) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), `${label}: ${what} does not scroll sideways`);
     await page.goto(origin + '/ci/queue');
@@ -315,6 +327,7 @@ try {
   await anon.getByText('Public view').waitFor();
   const ciText = await anon.locator('body').innerText();
   assert.ok(ciText.includes('macOS host 1') && ciText.includes('Linux host 1 · light pool') && !ciText.includes('mac-runner-fixture') && !ciText.includes('fixture.lan') && !/r730|proxmox3/.test(ciText), 'public CI anonymised');
+  assert.ok(ciText.includes('Select compatible runner image') && !ciText.includes('superseded'), 'signed out, the failed job is listed and nothing is said of its pull request');
   await anon.screenshot({ path: 'artifacts/ci-public.png', fullPage: true });
   for (const path of ['queue', 'usage?by=file', 'workflows', 'failures', 'live']) {
     await anon.goto(`${origin}/ci/${path}`);

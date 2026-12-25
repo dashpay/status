@@ -32,11 +32,17 @@ const RECOVERED = { left_queue: 'The job left the queue: it started, finished or
 // Why a case ended although nothing recovered. Never shown as a recovery.
 const ENDED = { network_removed: 'The network no longer exists', target_removed: 'The host, endpoint or resource no longer exists',
   expired: 'Closed by age; no recovery was observed', ignored_job: 'This job is a policy check; its failure is not a CI fault',
+  superseded_run: 'The pull request was merged, closed or pushed to before the job got that far; the run was out of date',
   superseded: 'Superseded by a newer release in the same line',
   accepted_change: 'The page changed most of its text at once and stayed that way for a day; it is taken as it is now',
   no_baseline: 'The instances of this group were replaced and it has no baseline yet; nothing says the transfer came down',
   no_blocks: 'No address is blocked any more and no deny was left in place; there is nothing left to apply',
   cannot_be_checked: 'The page can no longer be checked from the status host (Cloudflare challenges it); nothing says it recovered' };
+// Which of the three it was and to which pull request, when the case recorded both: a number and one of three words,
+// nothing of anybody's text. For administrators, as every other detail of a case.
+const SUPERSEDED_RUN = { merged: 'was merged', closed: 'was closed', pushed: 'was pushed to' };
+const supersededRun = (e) => (Object.hasOwn(SUPERSEDED_RUN, e.how) && Number.isSafeInteger(e.pull) && e.pull > 0
+  ? `Pull request #${e.pull} ${SUPERSEDED_RUN[e.how]} before the job got that far; the run was out of date` : null);
 // Recovered and closed cases stay listed this long, newest first, up to a limit:
 // the list is for reading, and the first cycle of a new rule can end thousands.
 export const HISTORY_MS = 24 * 3600_000;
@@ -102,7 +108,8 @@ export function remediationView(state, { full = false, visibleNetworks = [], now
     } else if (resolved && why === 'verified_control_signal') {
       stage = 'classified'; reason = 'Verified scaling control; monitoring classification corrected, not a service recovery';
     } else if (resolved && Object.hasOwn(ENDED, why)) {
-      stage = 'closed'; reason = why === 'superseded' && text(issue.resolutionEvidence.by, 100) ? `Superseded by ${text(issue.resolutionEvidence.by, 100)}` : ENDED[why];
+      stage = 'closed'; reason = why === 'superseded' && text(issue.resolutionEvidence.by, 100) ? `Superseded by ${text(issue.resolutionEvidence.by, 100)}`
+        : (why === 'superseded_run' && full && supersededRun(issue.resolutionEvidence)) || ENDED[why];
     } else if (resolved) {
       stage = 'recovered'; reason = RECOVERED[why] || 'Monitoring observed recovery; no autonomous fix is claimed';
     } else if (open) { stage = 'open'; reason = null; } // the case says what is wrong
