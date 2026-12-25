@@ -47,8 +47,18 @@ const path = (dataDir) => join(dataDir, 'remediation-control.json');
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const text = (v, size) => (typeof v === 'string' ? v.slice(0, size) : null);
 const time = (v) => (Number.isFinite(Date.parse(v)) ? new Date(v).toISOString() : null);
-// A row's end time: written out as text, or nothing.
-const when = (v) => (typeof v === 'string' ? time(v) : null);
+// A row's end time: ISO 8601 written out with its zone (`Z` or an offset), or
+// nothing. `Date.parse` takes much more ("2027", "Jan 2 2027"), and a time
+// without a zone would be read in this host's own. A day its month does not
+// have (02-30) is refused as well, not moved into the next month.
+const ZONED = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const UNTIL_FORM = '2027-01-02T12:00:00Z or 2027-01-02T15:00:00+03:00';
+const when = (v) => {
+  const m = typeof v === 'string' ? ZONED.exec(v) : null;
+  if (!m || !Number.isFinite(Date.parse(v))) return null;
+  const day = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+  return day.getUTCMonth() === +m[2] - 1 && day.getUTCDate() === +m[3] ? new Date(v).toISOString() : null;
+};
 // An API token's id (server/api-tokens.js), or nothing.
 const tokenId = (v) => (typeof v === 'string' && /^[a-f0-9]{8}$/.test(v) ? v : null);
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -156,7 +166,7 @@ export function validPolicy(input) {
     if (!object(input.until)) throw new Error('policy.until must be an object');
     for (const [k, v] of Object.entries(input.until)) {
       if (!nodeOf(k) || !Object.hasOwn(targets, k)) throw new Error(`policy.until names ${JSON.stringify(k).slice(0, 60)}, which is no node's row of this policy`);
-      if (!when(v)) throw new Error(`policy.until of ${k} must be a time`);
+      if (!when(v)) throw new Error(`policy.until of ${k} must be a time written with its zone, as ${UNTIL_FORM}`);
       until[k] = when(v);
     }
   }
@@ -218,6 +228,27 @@ function refuseOnOverDamage(c, dispatch) {
   if (dispatch === 'on' && c.damaged?.length) throw new Error(`the policy file has entries that cannot be read (${c.damaged.join(', ')}); save the policy first, then switch repair on`);
 }
 
+// A row is not set for a node the console does not know: a name that is one
+// character off (`hp-masternode-02`) would set nothing apart and still look
+// like a setting. `names`: the nodes of that network, or null for no such
+// network. The refusal says which names come closest.
+function refuseUnknownNode(key, { network, node }, names) {
+  if (!Array.isArray(names)) throw new Error(`policy target ${key}: the console has no network ${network}`);
+  if (names.includes(node)) return;
+  // How many characters have to be changed, added or taken away to get from one name to the other.
+  const apart = (name) => {
+    let row = Array.from({ length: node.length + 1 }, (unused, i) => i);
+    for (let i = 1; i <= name.length; i += 1) {
+      const next = [i];
+      for (let j = 1; j <= node.length; j += 1) next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (name[i - 1] === node[j - 1] ? 0 : 1));
+      row = next;
+    }
+    return row[node.length];
+  };
+  const near = names.map((name) => [apart(name), name]).sort((a, b) => a[0] - b[0]).slice(0, 3).map(([, name]) => name);
+  throw new Error(`policy target ${key}: the console knows no node ${node} on ${network} (${names.length ? `of its ${names.length}, the names closest to it: ${near.join(', ')}` : 'it knows none of its nodes at the moment'})`);
+}
+
 function emptyControl() {
   return { schemaVersion: 1, seq: 0, dispatch: 'off', clearSeq: 0, policy: defaultPolicy() };
 }
@@ -275,7 +306,16 @@ export function setDispatch(dataDir, enabled, actor, now = Date.now(), { mainnet
 // `{ targets: { "network:testnet:node:hp-masternode-2": "observe" },
 //    until: { "network:testnet:node:hp-masternode-2": "2027-01-01T12:00:00Z" } }`.
 // The end time stays when the row's mode is changed and goes when the row is cleared.
-export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace = false, mainnets = [], token = null } = {}) {
+// `nodes`: what the console knows of a network at this moment, `(network) =>`
+// the names of its nodes, or null when it has no such network. With it the row
+// of a node is set only for a node that is there (refuseUnknownNode). A row
+// that is in the policy already and is sent again as it is, is kept: a policy
+// read and sent back whole is not refused over a node that has gone since.
+// The file itself is read by form alone (salvagePolicy): what the console
+// knows changes from one look to the next, and a row must not come and go as
+// an entry that cannot be read. A row there that names no known node is in
+// force for nothing, and triage says so (server/triage.js, `known: false`).
+export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace = false, mainnets = [], token = null, nodes = null } = {}) {
   if (!object(patch)) throw new Error('a JSON object is needed');
   const unknown = Object.keys(patch).find((k) => !['enabled', 'dispatch', 'defaults', 'targets', 'until'].includes(k));
   if (unknown) throw new Error(`unknown field ${JSON.stringify(unknown).slice(0, 40)}`);
@@ -307,6 +347,7 @@ export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace 
       if (v === null) { delete nextTargets[k]; delete nextUntil[k]; continue; }
       // A node's row takes away from its network's and adds nothing: `repair` is refused there.
       if (!modesOf(k).includes(v)) throw new Error(`policy target ${k} must be one of ${modesOf(k).join(', ')}${nodeOf(k) ? ' (a node is repaired by its network\'s row: clear this one with null)' : ''}`);
+      if (nodeOf(k) && typeof nodes === 'function' && c.policy.targets[k] !== v) refuseUnknownNode(k, nodeOf(k), nodes(nodeOf(k).network));
       nextTargets[k] = v;
     }
   }
@@ -316,7 +357,8 @@ export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace 
       if (!nodeOf(k)) throw new Error(`until is for the row of a node (network:<network>:node:<node>), not for ${JSON.stringify(k).slice(0, 60)}`);
       if (v === null) { delete nextUntil[k]; continue; }
       const end = when(v);
-      if (!end || Date.parse(end) <= now || Date.parse(end) > now + UNTIL_MAX_MS) throw new Error(`until of ${k} is a time within the next year`);
+      if (!end) throw new Error(`until of ${k} must be a time written with its zone, as ${UNTIL_FORM}`);
+      if (Date.parse(end) <= now || Date.parse(end) > now + UNTIL_MAX_MS) throw new Error(`until of ${k} must be a time within the next year`);
       if (!Object.hasOwn(nextTargets, k)) throw new Error(`until of ${k}: that node has no row; set it to ${NODE_MODES.join(' or ')} in the same request`);
       nextUntil[k] = end;
     }

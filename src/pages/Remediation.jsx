@@ -70,9 +70,14 @@ function FileKnown({ incident, known, reload }) {
 function Incident({ item, known, now, admin, reload }) {
   const [label, color] = STATE[item.state] || STATE.new, l = item.ledger;
   const faults = item.issues.length, held = item.held?.length || 0;
-  // A network with rows for single nodes: `apart.fixing` is what holds for the
-  // rest of the incident, and those nodes are left out of whatever is done.
-  const fixing = item.apart?.fixing ?? item.fixing, left = item.apart?.nodes.length || 0;
+  // What the worker is told of repair. An incident of a network with nodes set
+  // apart is told two things, and which of them counts depends on the worker
+  // that reads it, which this page cannot know: `apart.fixing` for a worker
+  // that leaves those nodes out, and `fixing`, always off there, for one that
+  // knows nothing of them. So both are said, each with whom it is for. They
+  // differ only when the rest may be repaired (`split`).
+  const apart = item.apart || null, split = apart?.fixing === 'on';
+  const nodeText = (n) => `${n.node} (${n.known === false ? 'names no known node' : n.mode}${n.until ? `, until ${clock(n.until)}` : ''})`;
   return <details className="panel group" data-incident={item.id}>
     <summary className="cursor-pointer list-none p-3 flex flex-wrap items-start gap-3">
       <span className={`tag shrink-0 ${color}`}>{label}</span>
@@ -80,7 +85,10 @@ function Incident({ item, known, now, admin, reload }) {
         <div className="font-semibold break-words">
           <Severity level={item.severity} />{item.title}
           <span className="text-dim font-normal"> · {item.kind}{faults !== 1 && !(held && !faults) ? ` · ${faults} faults` : ''}{held ? ` · ${held} held` : ''}</span>
-          {fixing && <span className={`tag ml-2 font-normal ${fixing === 'on' ? 'lv-ok' : 'text-dim'}`} title={item.policy ? `Policy: ${item.policy.key} (${item.policy.configured} via ${item.policy.source})` : undefined}>{fixing === 'on' ? `repair on${left ? ` · ${left} node${left === 1 ? '' : 's'} left out` : ''}` : 'observe'}</span>}
+          {split ? <>
+            <span className="tag ml-2 font-normal lv-ok" data-fixing-rest title={item.policy ? `Policy: ${item.policy.key} (${item.policy.configured} via ${item.policy.source})` : undefined}>repair on for the rest, for a worker that leaves the nodes set apart out</span>
+            <span className="tag ml-2 font-normal text-dim" data-fixing-plain>observe for a worker that does not</span>
+          </> : item.fixing && <span className={`tag ml-2 font-normal ${item.fixing === 'on' ? 'lv-ok' : 'text-dim'}`} title={item.policy ? `Policy: ${item.policy.key} (${item.policy.configured} via ${item.policy.source})` : undefined}>{item.fixing === 'on' ? 'repair on' : 'observe'}</span>}
         </div>
         {l?.summary ? <p className="text-[12px] mt-1 break-words">{l.summary}</p>
           : <p className="text-[12px] text-dim mt-1 break-words">{item.issues.slice(0, 3).map((i) => [i.target, i.detail || i.title].filter(Boolean).join(': ')).join(' · ')}{faults > 3 ? ` · and ${faults - 3} more` : ''}</p>}
@@ -95,7 +103,11 @@ function Incident({ item, known, now, admin, reload }) {
     <div className="border-t border-line px-3 py-3 text-[12px] space-y-3">
       {faults ? <ul className="space-y-1">{item.issues.map((i) => <Fault key={i.id} issue={i} />)}</ul> : !held && <p className="text-dim">No fault of this incident is open right now.</p>}
       {held > 0 && <div data-incident-held><div className="label mb-1">Held for a change in progress · not counted until it ends</div><ul className="space-y-1">{item.held.map((i) => <Fault key={i.id} issue={i} />)}</ul></div>}
-      {left > 0 && <p className="text-dim break-words" data-incident-apart>Set apart on this network and left out of any repair here: {item.apart.nodes.map((n) => `${n.node} (${n.mode}${n.until ? `, until ${clock(n.until)}` : ''})`).join(', ')}.</p>}
+      {apart && <p className="text-dim break-words" data-incident-apart>
+        Set apart on this network: {apart.nodes.map(nodeText).join(', ')}. The triage worker is told two things about this incident and goes by one of them.
+        {' '}A worker that leaves these nodes out goes by <span className="mono">apart.fixing</span>, which is <b>{apart.fixing}</b>: {split ? 'it repairs the rest and changes nothing on these nodes' : 'it looks and repairs nothing'}.
+        {' '}A worker that knows nothing of nodes set apart goes by <span className="mono">fixing</span>, which is <b>{item.fixing}</b>: it repairs nothing on this network{split ? ', the rest included, for as long as a node here is set apart' : ''}.
+      </p>}
       {l && <p className="text-dim">{STATE[l.state]?.[0] || l.state} since {clock(l.since || l.at)}{l.slack ? ' · reported in Slack' : ''}{l.thread ? ` · worker thread ${l.thread}` : ''}{l.revision < item.revision ? ' · the incident got worse, or something else failed, after this report' : ''}</p>}
       {admin && (faults > 0 || item.held?.some((i) => !i.filed)) && <FileKnown incident={item} known={known} reload={reload} />}
       <div className="mono text-[10px] text-dim break-all">Incident {item.id} · revision {item.revision} · {item.seen} fault{item.seen === 1 ? '' : 's'} seen in all{item.policy ? ` · policy ${item.policy.key}=${item.policy.effective} (${item.policy.source})` : ''}</div>
@@ -172,7 +184,7 @@ function Switch({ data, reload, onSaved }) {
 
 // Segmented Mute / Observe / Repair selector for one policy key or default.
 // `modes`: what the row can be set to (a node's row has no Repair).
-function ModeRow({ label, sub, value, inherited, masterOn, busy, onChange, testKey, modes = ['mute', 'observe', 'repair'] }) {
+function ModeRow({ label, sub, subClass = 'text-dim', value, inherited, masterOn, busy, onChange, testKey, modes = ['mute', 'observe', 'repair'] }) {
   const effective = value ?? inherited;
   const options = inherited ? [null, ...modes] : modes;
   const activeStyle = (m) => {
@@ -184,7 +196,7 @@ function ModeRow({ label, sub, value, inherited, masterOn, busy, onChange, testK
   return <div className="flex flex-wrap items-center justify-between gap-2 py-1.5" data-policy-row={testKey}>
     <div className="min-w-0">
       <div className="font-medium break-words">{label}</div>
-      {sub && <div className="text-[11px] text-dim break-words">{sub}</div>}
+      {sub && <div className={`text-[11px] break-words ${subClass}`}>{sub}</div>}
     </div>
     <div className="inline-flex flex-wrap items-center gap-1 shrink-0">
       {options.map((m) => {
@@ -209,9 +221,13 @@ function ModeRow({ label, sub, value, inherited, masterOn, busy, onChange, testK
 const NODE_ROW = /^network:([^:]+):node:([^:]+)$/;
 const NODE_MODES = ['mute', 'observe'];
 
-function summarizePolicy(policy, masterOn) {
+// `unknown`: the keys of the rows of nodes that name no node the console knows
+// (`known: false` in the answer's `apart`). They set nothing apart.
+function summarizePolicy(policy, masterOn, unknown = new Set()) {
   const defaults = policy?.defaults || {}, targets = policy?.targets || {};
-  const repairing = [], muted = [], apart = [];
+  // `held`: the networks with a node set apart, muted ones included. What is
+  // said of repair there holds for a worker that leaves such nodes out only.
+  const repairing = [], muted = [], apart = [], nameless = [], held = new Set();
   for (const [k, v] of Object.entries(defaults)) {
     if (v === 'repair') repairing.push(`all ${k}s`);
     else if (v === 'mute') muted.push(`all ${k}s`);
@@ -219,19 +235,26 @@ function summarizePolicy(policy, masterOn) {
   for (const [k, v] of Object.entries(targets)) {
     const node = NODE_ROW.exec(k);
     // A node at Observe is said too: it is what a repair of its network leaves out.
-    if (node) { (v === 'mute' ? muted : apart).push(`${node[1]}/${node[2]}`); continue; }
+    if (node) {
+      (unknown.has(k) ? nameless : v === 'mute' ? muted : apart).push(`${node[1]}/${node[2]}`);
+      if (!unknown.has(k)) held.add(node[1]);
+      continue;
+    }
     const short = k.replace(/^network:/, '').replace(/^ci:/, 'ci/').replace(/^aws:/, 'aws/').replace(/^website:/, 'site/').replace(/^maintenance:/, 'rel/');
     if (v === 'repair') repairing.push(short);
     else if (v === 'mute') muted.push(short);
   }
-  return { repairing, muted, apart, masterOn };
+  return { repairing, muted, apart, nameless, held: [...held].sort(), masterOn };
 }
+const unknownRows = (data) => new Set((data.apart || []).filter((n) => n.known === false).map((n) => n.key));
 
 // The nodes of one network that have a row of their own, and a line to give
 // one to another node: Observe (its faults are looked at, nothing is changed
 // on it) or Mute, with an end time if it is for a while. Such a row only takes
-// away from what the network's row allows; "Inherit" clears it.
-function NodeRows({ network, inherited, targets, until, masterOn, busy, patch }) {
+// away from what the network's row allows; "Inherit" clears it. A row whose
+// node the console does not know (any more) stays listed and says so: it sets
+// nothing apart until a node of that name is there.
+function NodeRows({ network, inherited, targets, until, unknown, masterOn, busy, patch }) {
   const [node, setNode] = useState('');
   const [mode, setMode] = useState('observe');
   const [end, setEnd] = useState('');
@@ -241,12 +264,14 @@ function NodeRows({ network, inherited, targets, until, masterOn, busy, patch })
   // The end time is typed and shown in UTC, like every time on this page.
   const typed = end.length === 16 ? `${end}:00Z` : `${end}Z`;
   const ends = end && Number.isFinite(Date.parse(typed)) ? new Date(typed).toISOString() : null;
-  const add = () => {
-    patch({ targets: { [prefix + node]: mode }, ...(ends ? { until: { [prefix + node]: ends } } : {}) });
-    setNode(''); setEnd('');
+  // What was chosen stays in the form until the console has taken it: a refusal leaves it there to correct.
+  const add = async () => {
+    if (await patch({ targets: { [prefix + node]: mode }, ...(ends ? { until: { [prefix + node]: ends } } : {}) })) { setNode(''); setEnd(''); }
   };
+  const where = network.displayName || network.name;
   return <>
-    {rows.map((k) => <ModeRow key={k} testKey={k} label={`↳ ${k.slice(prefix.length)}`} sub={`${k} · left out of repairs on ${network.displayName || network.name}${until[k] ? ` · until ${clock(until[k])}` : ''}`}
+    {rows.map((k) => <ModeRow key={k} testKey={k} label={`↳ ${k.slice(prefix.length)}`} subClass={unknown.has(k) ? 'lv-warn' : undefined}
+      sub={`${k} · ${unknown.has(k) ? `names no node the console knows on ${where}: it sets nothing apart` : `left out of repairs on ${where}`}${until[k] ? ` · until ${clock(until[k])}` : ''}`}
       modes={NODE_MODES} value={targets[k]} inherited={inherited} masterOn={masterOn} busy={busy} onChange={(m) => patch({ targets: { [k]: m } })} />)}
     {free.length > 0 && <div className="flex flex-wrap items-center gap-1.5 py-1.5 text-[11px]" data-node-add={network.name}>
       <span className="text-dim">↳ one node of {network.displayName || network.name}</span>
@@ -274,10 +299,12 @@ function PolicyControls({ data, reload, onSaved }) {
   const catalog = data.catalog || { networks: [], ciHosts: [], ciRepos: [], websites: ['www.dash.org'], awsAlarms: [] };
   const masterOn = switchOn(data);
 
+  // True when the console took the change.
   const patch = async (body) => {
     setBusy(true); setError(null);
-    try { const r = await api('/api/remediation/policy', { method: 'PATCH', body }); if (r?.control) onSaved?.(r.control); reload(); } catch (e) { setError(e); } finally { setBusy(false); }
+    try { const r = await api('/api/remediation/policy', { method: 'PATCH', body }); if (r?.control) onSaved?.(r.control); reload(); return true; } catch (e) { setError(e); return false; } finally { setBusy(false); }
   };
+  const unknown = unknownRows(data);
   const setDefault = (k, mode) => patch({ defaults: { [k]: mode } });
   const setTarget = (k, mode) => patch({ targets: { [k]: mode } });
   const val = (k) => (Object.hasOwn(targets, k) ? targets[k] : null);
@@ -316,13 +343,13 @@ function PolicyControls({ data, reload, onSaved }) {
           return <div key={n.name}>
             <ModeRow testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`network:${n.name}${mainnet ? ' · repair only when chosen here' : ''}`}
               value={val(`network:${n.name}`)} inherited={inherited} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />
-            <NodeRows network={n} inherited={eff(`network:${n.name}`, inherited)} targets={targets} until={until} masterOn={masterOn} busy={busy} patch={patch} />
+            <NodeRows network={n} inherited={eff(`network:${n.name}`, inherited)} targets={targets} until={until} unknown={unknown} masterOn={masterOn} busy={busy} patch={patch} />
           </div>;
         })}
         {devnets.map((n) => <div key={n.name}>
           <ModeRow testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`devnet · network:${n.name}`}
             value={val(`network:${n.name}`)} inherited={defaults.devnet} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />
-          <NodeRows network={n} inherited={eff(`network:${n.name}`, defaults.devnet)} targets={targets} until={until} masterOn={masterOn} busy={busy} patch={patch} />
+          <NodeRows network={n} inherited={eff(`network:${n.name}`, defaults.devnet)} targets={targets} until={until} unknown={unknown} masterOn={masterOn} busy={busy} patch={patch} />
         </div>)}
         <ModeRow testKey="default:devnet" label="New / unlisted devnets" sub="Default for newly created devnets"
           value={defaults.devnet} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('devnet', m)} />
@@ -414,7 +441,7 @@ export default function Remediation() {
   const waiting = incidents.filter((i) => ['new', 'worse'].includes(i.state)), yours = incidents.filter((i) => i.state === 'needs_you');
   const active = incidents.filter((i) => ['working', 'fixed', 'noted'].includes(i.state));
   const worker = data.worker?.seenAt;
-  const policySum = admin ? summarizePolicy(data.control?.policy, on) : null;
+  const policySum = admin ? summarizePolicy(data.control?.policy, on, unknownRows(data)) : null;
   const mutedCount = c.muted || 0;
   return <div className="pt-5">
     <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -442,7 +469,9 @@ export default function Remediation() {
             : (policySum.repairing.length ? `Paused (${policySum.repairing.join(', ')} ready when switched on).` : 'New incidents are looked at and announced read-only.'))
             : (on ? 'New incidents are looked at, repaired where allowed, and reported otherwise.' : 'New incidents are still looked at and announced. Nothing is repaired without a person.')}
           {admin && policySum.muted.length > 0 && ` Muted: ${policySum.muted.join(', ')}.`}
-          {admin && policySum.apart.length > 0 && ` Looked at only, and left out of repairs: ${policySum.apart.join(', ')}.`}
+          {admin && policySum.apart.length > 0 && ` Nodes set apart, looked at only: ${policySum.apart.join(', ')}.`}
+          {admin && policySum.held.length > 0 && <span data-policy-held> With a node set apart, {policySum.held.join(', ')} is repaired only by a triage worker that leaves such nodes out; one that knows nothing of them repairs nothing there.</span>}
+          {admin && policySum.nameless.length > 0 && <span className="lv-warn" data-policy-nameless> Rows that name no node the console knows, and set nothing apart: {policySum.nameless.join(', ')}.</span>}
         </span>
       </div>
       <p className="mt-2 text-dim">

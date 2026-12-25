@@ -107,6 +107,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     control: () => loadControl(dataDir, clock()),
     devnets: () => reloadSettings().networks.filter((n) => n.chainType === 'devnet').map((n) => n.name),
     mainnets,
+    nodes: (network) => nodesOf(network),
     ...(triageSettleMs === undefined ? {} : { settleMs: triageSettleMs }), onChange: () => {
     clearTimeout(debounce.get('triage'));
     debounce.set('triage', setTimeout(() => push('remediation', { at: new Date(clock()).toISOString() }), 300));
@@ -681,15 +682,24 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     return [...repos];
   };
   // The nodes of a network, for the rows of single nodes: the names a row can
-  // be set for. The page asks for this answer every few seconds and a
-  // network's nodes change with a deployment, so its state file is read for
-  // this at most once in five minutes, as the list of repositories is.
-  const networkNodes = ttlCache(clock, 300_000);
+  // be set for. One list for three uses: what the page offers, what a write is
+  // held against (`knownNodes`, read afresh), and what triage takes a row for
+  // a node that is not there by. The page asks every few seconds and a
+  // network's nodes change with a deployment, so the network's state file is
+  // read for this at most once a minute.
+  const networkNodes = ttlCache(clock, 60_000);
   const nodesOf = (name) => networkNodes(name, () => {
     const hosts = stateOf(name)?.hosts;
     return (Array.isArray(hosts) ? hosts : []).filter((h) => typeof h?.name === 'string' && !h.duplicate && validTargetKey(`network:${name}:node:${h.name}`)).map((h) => h.name)
       .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
   });
+  // For a write: the nodes of a network as its state reads at this moment, or
+  // null when the console has no network of that name.
+  const knownNodes = (name) => {
+    if (!reloadSettings().networks.some((n) => n.name === name)) return null;
+    networkNodes.delete(name);
+    return nodesOf(name);
+  };
   const policyCatalog = (sorted = []) => {
     const s = reloadSettings();
     const excluded = new Set(Array.isArray(s.remediation?.excludedCiHosts) ? s.remediation.excludedCiHosts : []);
@@ -753,7 +763,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
   });
   const savePolicy = (replace) => (req, res) => {
     let control;
-    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace, mainnets: mainnets(), token: req.session.user.token }); } catch (e) { return res.status(400).json({ error: e.message }); }
+    try { control = updatePolicy(dataDir, req.body || {}, req.session.user.login, clock(), { replace, mainnets: mainnets(), token: req.session.user.token, nodes: knownNodes }); } catch (e) { return res.status(400).json({ error: e.message }); }
     controlChanged('remediation-policy-changed', req, control);
     saved(res, control);
   };

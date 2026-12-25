@@ -1113,9 +1113,26 @@ test('one node of a network is set apart through the policy route, by a session 
     const refused = await patch({ targets: { [key]: 'repair' } });
     assert.deepEqual([refused.status, /must be one of mute, observe/.test((await refused.json()).error)], [400, true]);
     assert.equal((await fetch(`${w.base}/api/remediation/policy`, { method: 'PATCH', body: JSON.stringify({ targets: { [key]: 'observe' } }), headers: { 'content-type': 'application/json', authorization: `Bearer ${workerToken}` } })).status, 401);
-    assert.equal(existsSync(join(w.dataDir, 'remediation-control.json')), false);
-    // An admin token sets it, with an end time; the release before this one must not read "on" from the file.
+    // A row for a node the console does not know, or of a network it does not have, is refused by both routes and says what
+    // comes close: one character off, it would set nothing apart and still hold all of testnet back from today's worker.
+    for (const [bad, why] of [['network:testnet:node:seed-02', /the console knows no node seed-02 on testnet \(of its 3, the names closest to it: seed-2, /], ['network:nosuch:node:x', /the console has no network nosuch/]]) {
+      for (const method of ['PATCH', 'PUT']) {
+        const r = await admin('/api/remediation/policy', { method, body: JSON.stringify({ targets: { 'network:testnet': 'repair', [bad]: 'observe' } }) });
+        assert.deepEqual([r.status, why.test((await r.json()).error)], [400, true], `${method} ${bad}`);
+      }
+    }
+    // An end time is written with its zone: without one it would be read in the server's own.
     const end = new Date(now + 7 * day).toISOString();
+    for (const loose of [end.slice(0, 16), end.slice(0, 19), end.slice(0, 10), end.slice(0, 4), new Date(now + 7 * day).toUTCString()]) {
+      const r = await patch({ targets: { [key]: 'observe' }, until: { [key]: loose } });
+      assert.deepEqual([r.status, /must be a time written with its zone, as 2027-01-02T12:00:00Z or 2027-01-02T15:00:00\+03:00/.test((await r.json()).error)], [400, true], loose);
+    }
+    assert.equal(existsSync(join(w.dataDir, 'remediation-control.json')), false);
+    // A node that came a moment ago is known to a write at once: it reads the network's state afresh.
+    writeFileSync(join(w.dataDir, 'state', 'testnet.json'), JSON.stringify({ ...state, hosts: [...state.hosts, { name: 'hp-masternode-9' }, { name: 'hp-masternode-10' }, { name: 'seed-7' }] }));
+    assert.equal((await patch({ targets: { 'network:testnet:node:seed-7': 'mute' } })).status, 200);
+    assert.equal((await patch({ targets: { 'network:testnet:node:seed-7': null } })).status, 200);
+    // An admin token sets it, with an end time; the release before this one must not read "on" from the file.
     const set = await patch({ enabled: true, targets: { 'network:testnet': 'repair', [key]: 'observe' }, until: { [key]: end } });
     assert.deepEqual([set.status, (await set.json()).control.policy.until, stored().policy.until, stored().dispatch, stored().master], [200, { [key]: end }, { [key]: end }, 'off', 'on']);
     // The signed-in administrator changes its mode on the page: the end time stays.
@@ -1130,6 +1147,18 @@ test('one node of a network is set apart through the policy route, by a session 
     // Without an account nothing of it shows.
     const open = await (await fetch(`${w.base}/api/remediation/triage`)).json();
     assert.deepEqual([open.public, 'apart' in open, 'control' in open], [true, false, false]);
+    // A node that had a row goes away (its instance is gone from the network's state). The row stays and is said to name no
+    // node; it can still be cleared. The row of a node with an open fault is not doubted.
+    const other = 'network:testnet:node:hp-masternode-9';
+    assert.equal((await patch({ targets: { [other]: 'mute' } })).status, 200);
+    writeFileSync(join(w.dataDir, 'state', 'testnet.json'), JSON.stringify({ ...state, hosts: [{ name: 'hp-masternode-10' }] }));
+    now += 61_000;
+    faults('seed-2', 'hp-masternode-5');
+    v = await (await w.req('/api/remediation/triage')).json();
+    assert.deepEqual([v.apart.map((n) => [n.node, n.known]), v.incidents[0].apart.nodes.map((n) => [n.node, n.known]), v.incidents[0].fixing, v.catalog.networks.find((n) => n.name === 'testnet').nodes],
+      [[['hp-masternode-9', false], ['seed-2', undefined]], [['hp-masternode-9', false], ['seed-2', undefined]], 'off', ['hp-masternode-10']]);
+    const again = await patch({ targets: { [other]: 'observe' } });
+    assert.deepEqual([again.status, /knows no node hp-masternode-9 on testnet/.test((await again.json()).error), (await patch({ targets: { [other]: null } })).status], [400, true, 200]);
     // The end time passes. Nothing ran: the next look reads the row as ended, says so once, and the node goes by its network's row.
     console.info = (line) => { try { logged.push(JSON.parse(line)); } catch { /* not ours */ } };
     now += 7 * day + 1000;

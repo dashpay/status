@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { advance, alarmFamily, createTriage, groupOf, lapse, matches, pileOf, sort, unattended, validPattern, LAPSE_MS, MAX_OPEN, QUIET_MS, THREAD_WAIT_MS } from './triage.js';
+import { loadControl, updatePolicy } from './remediation-control.js';
 import { createHooks } from './hooks.js';
 import { createWeb } from './web.js';
 import { DEFAULT_SETTINGS } from '../shared/settings.js';
@@ -848,7 +849,8 @@ function policed(settleMs = 0, devnets = ['devnet-x']) {
   f.ctrl = { dispatch: 'off', policy: { defaults: { network: 'observe', devnet: 'observe', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe' }, targets: {} } };
   f.set = (dispatch, targets = f.ctrl.policy.targets, defaults = {}) => { f.ctrl = { dispatch, policy: { defaults: { ...f.ctrl.policy.defaults, ...defaults }, targets } }; };
   f.triage = createTriage({ dataDir: f.dataDir, clock: () => f.tick(0), hooks: { fire: (name, event) => { f.fired.push([name, event]); return { seq: f.fired.length }; } }, hook: 'remediation', settleMs,
-    control: () => f.ctrl, devnets: () => devnets, mainnets: () => ['mainnet'], log: () => {} });
+    // `f.names`: the nodes the console has of each network, when a test says so. Without it the console cannot say.
+    control: () => f.ctrl, devnets: () => devnets, mainnets: () => ['mainnet'], nodes: (network) => f.names?.[network] ?? null, log: () => {} });
   f.full = () => f.triage.view({ full: true });
   return f;
 }
@@ -1262,6 +1264,71 @@ test('a known entry is asked before a node\'s row, and filing a network\'s incid
     f.tick(60_000); f.state([{ ...soak, severity: 'critical' }, other]);
     v = f.full();
     assert.deepEqual([v.incidents.map((i) => [i.issues.map((x) => [x.target, x.apart, !!x.outgrown]), i.apart.fixing]), v.counts.known], [[[[['hp-masternode-2', true, true]], 'off']], 1]);
+  } finally { f.done(); }
+});
+
+test('a row that names no node the console knows sets nothing apart: it is listed as such and does not hold its network back', () => {
+  const TYPO = 'network:testnet:node:hp-masternode-02';
+  const f = policed();
+  try {
+    // As after a hand edit, or when the node went away after its row was set: the row is in the policy.
+    f.set('on', { 'network:testnet': 'repair', [TYPO]: 'observe' });
+    f.names = { testnet: ['hp-masternode-2', 'hp-masternode-5'] };
+    f.state([evonode(2), evonode(5)]);
+    let v = f.full(), [inc] = v.incidents;
+    assert.deepEqual([inc.fixing, 'apart' in inc, inc.issues.some((i) => 'apart' in i), v.fixing], ['on', false, false, 'on'], 'today\'s worker is not told "off" over a row that names nothing');
+    assert.deepEqual(v.apart, [{ key: TYPO, network: 'testnet', node: 'hp-masternode-02', mode: 'observe', known: false }]);
+    // Beside a row that does name a node, it is listed with it and marked.
+    f.set('on', { 'network:testnet': 'repair', [TYPO]: 'observe', [SOAK]: 'observe' });
+    v = f.full(); [inc] = v.incidents;
+    assert.deepEqual([inc.fixing, inc.apart, v.apart.map((n) => [n.node, n.known])],
+      ['off', { fixing: 'on', nodes: [{ key: TYPO, node: 'hp-masternode-02', mode: 'observe', faults: 0, known: false }, { key: SOAK, node: 'hp-masternode-2', mode: 'observe', faults: 1 }] }, [['hp-masternode-02', false], ['hp-masternode-2', undefined]]]);
+    // A node whose fault is open is there, whatever the list says: its row holds.
+    f.set('on', { 'network:testnet': 'repair', [SOAK]: 'observe' });
+    f.names = { testnet: ['hp-masternode-5'] };
+    v = f.full(); [inc] = v.incidents;
+    assert.deepEqual([inc.fixing, inc.apart.fixing, inc.apart.nodes.map((n) => [n.node, n.known, n.faults]), v.apart.map((n) => n.known)], ['off', 'on', [['hp-masternode-2', undefined, 1]], [undefined]]);
+    // Its fault clears and the list still lacks it: now the row names nothing, and the rest is repaired by any worker.
+    f.tick(60_000); f.state([evonode(5)]);
+    v = f.full(); [inc] = v.incidents;
+    assert.deepEqual([inc.fixing, 'apart' in inc, v.apart.map((n) => n.known)], ['on', false, [false]]);
+    // When the console cannot say what nodes the network has (no state, or none in it), every row counts:
+    // a node that cannot be seen for a moment is not one that is not there.
+    for (const names of [{}, { testnet: [] }, { testnet: null }, null]) {
+      f.names = names;
+      v = f.full(); [inc] = v.incidents;
+      assert.deepEqual([inc.fixing, inc.apart.fixing, inc.apart.nodes.map((n) => 'known' in n), v.apart.map((n) => 'known' in n)], ['off', 'on', [false], [false]], JSON.stringify(names));
+    }
+    // A list that fails to be read is as none.
+    const g = createTriage({ dataDir: f.dataDir, clock: () => f.tick(0), settleMs: 0, control: () => f.ctrl, nodes: () => { throw new Error('state unreadable'); }, log: () => {} });
+    assert.deepEqual(g.view({ full: true }).incidents.map((i) => [i.fixing, i.apart.fixing]), [['off', 'on']]);
+  } finally { f.done(); }
+});
+
+test('a muted node\'s row reaches its end time: read from the file with the clock, its fault counts at once, opens the network\'s incident and wakes the worker', () => {
+  const f = fixture();
+  try {
+    const day = 24 * 3600_000, end = at(T0 + day), soak = evonode(2);
+    // The file, as the policy route writes it, and read as the web process reads it: with the clock of that look.
+    updatePolicy(f.dataDir, { enabled: true, targets: { 'network:testnet': 'repair', [SOAK]: 'mute' }, until: { [SOAK]: end } }, 'latte', T0);
+    const triage = createTriage({ dataDir: f.dataDir, clock: () => f.tick(0), hooks: { fire: (name, event) => { f.fired.push([name, event]); return { seq: f.fired.length }; } }, hook: 'remediation', settleMs: 180_000,
+      control: () => loadControl(f.dataDir, f.tick(0)), nodes: () => ['hp-masternode-2', 'hp-masternode-5'], log: (e) => f.logged.push(e) });
+    const full = () => triage.view({ full: true });
+    f.state([soak]); full();
+    // Muted for nearly a day: no incident, nothing announced, and the fault has long lasted.
+    f.tick(day - 1000); f.state([soak]);
+    let v = full();
+    assert.deepEqual([v.incidents.length, v.counts.muted, v.counts.settling, v.apart.map((n) => [n.node, n.mode, n.until]), f.fired.length], [0, 1, 0, [['hp-masternode-2', 'mute', end]], 0]);
+    // The end time passes. Nothing ran at that moment: the next look reads the file with its clock.
+    f.tick(1000); f.state([soak]);
+    v = full();
+    const [inc] = v.incidents;
+    assert.deepEqual([v.incidents.length, inc.title, inc.state, inc.fixing, 'apart' in inc, inc.issues.map((i) => [i.target, 'apart' in i]), v.counts.muted, v.apart, v.control.expired, f.fired],
+      [1, 'testnet', 'new', 'on', false, [['hp-masternode-2', false]], 0, [], [SOAK], [['remediation', 'triage']]]);
+    assert.deepEqual(f.logged.filter((e) => e.event === 'remediation-row-ended').map((e) => [e.key, e.at]), [[SOAK, end]]);
+    // Later looks say it no second time, and the file is as it was until somebody changes the policy or the switch.
+    f.tick(60_000); f.state([soak]); full();
+    assert.deepEqual([f.logged.filter((e) => e.event === 'remediation-row-ended').length, f.fired.length, JSON.parse(readFileSync(join(f.dataDir, 'remediation-control.json'), 'utf8')).policy.targets[SOAK]], [1, 1, 'mute']);
   } finally { f.done(); }
 });
 

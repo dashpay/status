@@ -389,12 +389,20 @@ test('the row of a node can have an end time: from then on it is not in force, a
   assert.equal('until' in updatePolicy(root, { targets: { [soak]: null } }, 'latte', now + day).policy, false);
   // Refused: a time that is past or more than a year off, no time at all, a row that is no node's, a node with no row.
   for (const [body, why] of [[{ until: { 'network:testnet:node:seed-1': new Date(now + day).toISOString() } }, /within the next year/], [{ until: { 'network:testnet:node:seed-1': new Date(now + 2 * day + 367 * day).toISOString() } }, /within the next year/],
-    [{ until: { 'network:testnet:node:seed-1': 'next week' } }, /within the next year/], [{ until: { 'network:testnet:node:seed-1': now + 5 * day } }, /within the next year/],
-    [{ until: { 'network:testnet': later } }, /for the row of a node/], [{ until: { [soak]: later } }, /has no row/], [{ until: [later] }, /must be an object/]]) {
+    [{ until: { 'network:testnet': later } }, /for the row of a node/], [{ until: { [soak]: later } }, /has no row/], [{ until: [later] }, /must be an object/],
+    // A time is ISO 8601 with its zone written out. Without one it would be read in the server's own zone; a year, a date,
+    // a date in words, a number, a day its month does not have and an offset without its colon are refused, with the form to use.
+    ...['2027-01-02T12:00', '2027-01-02T12:00:00', 'Jan 2 2027', '2 January 2027 12:00 UTC', '2027', '2027-01-02', '2027-01-02 12:00:00Z', '2027-02-30T12:00:00Z', '2027-01-02T12:00:00+0300', '2027-01-02T12:00:00z', ' 2027-01-02T12:00:00Z', 'next week', now + 5 * day]
+      .map((loose) => [{ until: { 'network:testnet:node:seed-1': loose } }, /must be a time written with its zone, as 2027-01-02T12:00:00Z or 2027-01-02T15:00:00\+03:00/])]) {
     const before = readFileSync(join(root, 'remediation-control.json'), 'utf8');
     assert.throws(() => updatePolicy(root, body, 'latte', now + 2 * day), why, JSON.stringify(body));
     assert.equal(readFileSync(join(root, 'remediation-control.json'), 'utf8'), before, 'a refusal writes nothing');
   }
+  // Taken: `Z` or an offset, with or without seconds; kept as the same moment in UTC.
+  for (const [zoned, moment] of [['2027-01-02T12:00:00Z', '2027-01-02T12:00:00.000Z'], ['2027-01-02T15:00:00+03:00', '2027-01-02T12:00:00.000Z'], ['2027-01-02T12:00Z', '2027-01-02T12:00:00.000Z'],
+    ['2027-01-02T07:00:00.250-05:00', '2027-01-02T12:00:00.250Z']])
+    assert.equal(updatePolicy(root, { until: { 'network:testnet:node:seed-1': zoned } }, 'latte', now + 2 * day).policy.until['network:testnet:node:seed-1'], moment, zoned);
+  updatePolicy(root, { until: { 'network:testnet:node:seed-1': null } }, 'latte', now + 2 * day);
   // A row set together with its end time; the whole policy sent anew (PUT) keeps only the end times it names.
   const both = updatePolicy(root, { targets: { [soak]: 'observe' }, until: { [soak]: later, 'network:testnet:node:seed-1': later } }, 'latte', now + 2 * day);
   assert.deepEqual(both.policy.until, { [soak]: later, 'network:testnet:node:seed-1': later });
@@ -403,8 +411,47 @@ test('the row of a node can have an end time: from then on it is not in force, a
   // The next change after the end leaves the ended row out of the file, whatever it is about.
   const off = setDispatch(root, false, 'latte', now + 21 * day);
   assert.deepEqual([off.policy.targets, 'until' in off.policy, off.expired, policy().targets], [{ 'network:testnet': 'repair', 'network:testnet:node:seed-1': 'mute' }, false, undefined, { 'network:testnet': 'repair', 'network:testnet:node:seed-1': 'mute' }]);
-  // An end time in a file edited by hand that names no row of a node, or is no time: an entry that cannot be read.
-  writeFileSync(join(root, 'remediation-control.json'), JSON.stringify({ ...stored(root), master: 'on', policy: { targets: { 'network:testnet': 'repair', [soak]: 'observe' }, until: { [soak]: 'soon', 'network:testnet': later, 'network:testnet:node:seed-9': later } } }));
+  // An end time in a file edited by hand that names no row of a node, is no time, or is a time without its zone: an entry that cannot be read.
+  writeFileSync(join(root, 'remediation-control.json'), JSON.stringify({ ...stored(root), master: 'on', policy: { targets: { 'network:testnet': 'repair', [soak]: 'observe', 'network:testnet:node:seed-1': 'mute' },
+    until: { [soak]: 'soon', 'network:testnet': later, 'network:testnet:node:seed-9': later, 'network:testnet:node:seed-1': '2027-01-02T12:00' } } }));
   const hand = loadControl(root, now);
-  assert.deepEqual([hand.damaged, hand.dispatch, hand.policy.targets[soak], 'until' in hand.policy], [[`until.${soak}`, 'until.network:testnet', 'until.network:testnet:node:seed-9'], 'off', 'observe', false]);
+  assert.deepEqual([hand.damaged, hand.dispatch, hand.policy.targets[soak], 'until' in hand.policy], [[`until.${soak}`, 'until.network:testnet', 'until.network:testnet:node:seed-9', 'until.network:testnet:node:seed-1'], 'off', 'observe', false]);
+});
+
+test('the row of a node is set only for a node the console knows; one that is in the policy already stays, and the file is read by form alone', (t) => {
+  const root = fixture(t);
+  // What the console knows at the moment of the write: the nodes of a network, or null for no such network.
+  const have = { testnet: ['hp-masternode-1', 'hp-masternode-2', 'hp-masternode-20', 'seed-1'], 'devnet-new': [] };
+  const asked = [], nodes = (network) => { asked.push(network); return have[network] ?? null; };
+  const set = (body, more = {}) => updatePolicy(root, body, 'latte', now, { nodes, ...more });
+  // A name that is one character off would set nothing apart and still hold the whole network back from today's worker.
+  for (const [key, why] of [['network:testnet:node:hp-masternode-02', /the console knows no node hp-masternode-02 on testnet \(of its 4, the names closest to it: hp-masternode-2, hp-masternode-1, hp-masternode-20\)/],
+    ['network:nosuch:node:x', /the console has no network nosuch/], ['network:devnet-new:node:validators-001', /knows no node validators-001 on devnet-new \(it knows none of its nodes at the moment\)/]]) {
+    for (const body of [{ targets: { 'network:testnet': 'repair', [key]: 'observe' } }, { targets: { [key]: 'mute' }, until: { [key]: '2027-01-02T12:00:00Z' } }]) {
+      assert.throws(() => set(body), why, key);
+      assert.throws(() => set(body, { replace: true }), why, `${key}, the whole policy`);
+    }
+  }
+  assert.throws(() => readFileSync(join(root, 'remediation-control.json')), 'nothing was written');
+  // A node that is there: taken, and only node rows are asked about.
+  asked.length = 0;
+  const c = set({ enabled: true, targets: { 'network:testnet': 'repair', 'network:devnet-gone': 'observe', [soak]: 'observe' } });
+  assert.deepEqual([c.policy.targets[soak], asked], ['observe', ['testnet']]);
+  // The node goes away later. Its row stays in the policy: other rows change beside it, its end time can be set and it can be cleared;
+  // the policy sent back whole (PUT) with the row as it is, is not refused over it.
+  have.testnet = ['hp-masternode-1', 'seed-1'];
+  assert.equal(set({ targets: { 'network:mainnet': 'observe' } }).policy.targets[soak], 'observe');
+  assert.equal(set({ until: { [soak]: '2027-01-02T12:00:00Z' } }).policy.until[soak], '2027-01-02T12:00:00.000Z');
+  assert.equal(set({ targets: { 'network:testnet': 'repair', [soak]: 'observe' } }, { replace: true }).policy.targets[soak], 'observe');
+  // Set to something else it is a new setting, for a node that is not there.
+  assert.throws(() => set({ targets: { [soak]: 'mute' } }), /knows no node hp-masternode-2 on testnet/);
+  assert.equal(Object.hasOwn(set({ targets: { [soak]: null } }).policy.targets, soak), false);
+  assert.throws(() => set({ targets: { [soak]: 'observe' } }), /knows no node hp-masternode-2 on testnet/);
+  // The file is read by its form, whatever the console knows that moment: a row there for a node that is not known is no
+  // entry that cannot be read, and the switch stays as it is. (Triage says of such a row that it names no node.)
+  writeFileSync(join(root, 'remediation-control.json'), JSON.stringify({ ...stored(root), policy: { targets: { 'network:testnet': 'repair', 'network:testnet:node:hp-masternode-02': 'observe' } } }));
+  const hand = loadControl(root, now);
+  assert.deepEqual([hand.damaged, hand.dispatch, hand.policy.targets['network:testnet:node:hp-masternode-02']], [undefined, 'on', 'observe']);
+  // Without a list to hold it against (no `nodes`), a write goes by form too, as before.
+  assert.equal(updatePolicy(root, { targets: { 'network:testnet:node:anything': 'observe' } }, 'latte', now).policy.targets['network:testnet:node:anything'], 'observe');
 });
