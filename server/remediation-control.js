@@ -7,6 +7,13 @@
 //   observe  open and diagnose read-only (no live changes)
 //   repair   open, diagnose and repair when the master switch is also ON
 //
+// One node of a network can have a row of its own
+// (`network:<network>:node:<node>`): `mute` or `observe`, never `repair`. It
+// takes away from what the network's row allows for that node and adds
+// nothing, and it may carry an end time (`policy.until`), after which it is not
+// in force. Triage keeps such a node's faults apart from the rest of its
+// network's incident (server/triage.js).
+//
 // In the file the master switch is `master`, and `dispatch` is what the release
 // before this one may read: that release knows no policy, and takes `dispatch:
 // "on"` to mean "repair everything, nothing muted". So `dispatch` is written
@@ -26,6 +33,11 @@ import { join } from 'node:path';
 import { readJSON, writeAtomic } from '../shared/settings.js';
 
 export const MODES = Object.freeze(['mute', 'observe', 'repair']);
+// What a node's row may say: `repair` there would look like a setting and be
+// none, since the row only ever takes away.
+export const NODE_MODES = Object.freeze(['mute', 'observe']);
+// How far ahead a row's end time may be, as for a known entry (server/triage.js).
+const UNTIL_MAX_MS = 366 * 24 * 3600_000;
 export const DEFAULT_KEYS = Object.freeze(['network', 'devnet', 'ci', 'aws', 'website', 'maintenance']);
 export const MAX_TARGETS = 200;
 // Which of two modes leaves the agent less to do.
@@ -35,6 +47,8 @@ const path = (dataDir) => join(dataDir, 'remediation-control.json');
 const count = (v) => Number.isSafeInteger(v) && v >= 0;
 const text = (v, size) => (typeof v === 'string' ? v.slice(0, size) : null);
 const time = (v) => (Number.isFinite(Date.parse(v)) ? new Date(v).toISOString() : null);
+// A row's end time: written out as text, or nothing.
+const when = (v) => (typeof v === 'string' ? time(v) : null);
 // An API token's id (server/api-tokens.js), or nothing.
 const tokenId = (v) => (typeof v === 'string' && /^[a-f0-9]{8}$/.test(v) ? v : null);
 const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -44,6 +58,7 @@ const str = (v) => (typeof v === 'string' ? v : '');
 // match (`network:Mainnet`) would look like a setting and be none.
 const NETWORK = /^[a-z][a-z0-9-]{0,62}$/; // a network's name (shared/settings.js)
 const CI_HOST = /^[a-z0-9][a-z0-9-]{0,39}$/; // a CI reporter's id (server/ci.js)
+const NODE = /^[a-z0-9][a-z0-9._-]{0,62}$/; // a host's name within its network (agent/discover.js)
 const HOST = /^[a-z0-9][a-z0-9.-]{0,127}$/;
 const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const AWS_EXACT = new Set(['aws:alarm', 'aws:health', 'aws:idle', 'aws:monitor', 'aws:egress']);
@@ -64,6 +79,9 @@ const MAINT_CODES = { platform_release_compatibility: 'maintenance:platform', co
 // Network faults go by their network whatever the code: listed for the test
 // that every code monitoring can raise has a place here.
 const NETWORK_CODES = ['collector_stale', 'discovery_failed', 'host_health', 'endpoint_failed'];
+// The network faults that are one node's own (their target is the node): what a
+// node's row is about. An endpoint, the collector and discovery are nobody's node.
+const NODE_CODES = ['host_health'];
 export const KNOWN_CODES = Object.freeze([...NETWORK_CODES, ...CI_HOST_CODES, 'queue_wait', 'queue_stale', 'job_failed', ...AWS_MONITOR_CODES, ...AWS_IDLE_CODES, ...AWS_HEALTH_CODES, ...AWS_EGRESS_CODES, 'aws_alarm',
   'website_stale', ...PAGE_CODES, ...Object.keys(MAINT_CODES)]);
 
@@ -77,10 +95,29 @@ export function defaultPolicy() {
   };
 }
 
+// The network and the node a node's row names (`network:<network>:node:<node>`),
+// or null for any other key.
+export function nodeOf(key) {
+  const m = typeof key === 'string' && key.length <= 220 ? /^network:([^:]+):node:([^:]+)$/.exec(key) : null;
+  return m && NETWORK.test(m[1]) && NODE.test(m[2]) ? { network: m[1], node: m[2] } : null;
+}
+const modesOf = (key) => (nodeOf(key) ? NODE_MODES : MODES);
+
+// The nodes that have a row of their own, of one network or of all of them:
+// what a repair of anything else there has to leave out.
+export function nodeRows(policy, network = null) {
+  const rows = [];
+  for (const [key, mode] of Object.entries(policy?.targets || {})) {
+    const named = nodeOf(key);
+    if (named && (network === null || named.network === network)) rows.push({ key, ...named, mode, ...(policy.until?.[key] ? { until: policy.until[key] } : {}) });
+  }
+  return rows.sort((a, b) => a.key.localeCompare(b.key));
+}
+
 export function validTargetKey(key) {
   if (typeof key !== 'string' || key.length < 3 || key.length > 220) return false;
   if (CI_EXACT.has(key) || AWS_EXACT.has(key) || WEBSITE_EXACT.has(key) || MAINT_EXACT.has(key)) return true;
-  if (key.startsWith('network:')) return NETWORK.test(key.slice('network:'.length));
+  if (key.startsWith('network:')) return NETWORK.test(key.slice('network:'.length)) || !!nodeOf(key);
   if (key.startsWith('ci:host:')) return CI_HOST.test(key.slice('ci:host:'.length));
   if (key.startsWith('ci:queue:')) return validRepo(key.slice('ci:queue:'.length));
   if (key.startsWith('ci:job:')) return validRepo(key.slice('ci:job:'.length));
@@ -91,7 +128,7 @@ export function validTargetKey(key) {
 
 export function validPolicy(input) {
   if (!object(input)) throw new Error('policy must be an object');
-  const unknownTop = Object.keys(input).find((k) => !['defaults', 'targets'].includes(k));
+  const unknownTop = Object.keys(input).find((k) => !['defaults', 'targets', 'until'].includes(k));
   if (unknownTop) throw new Error(`policy has no field ${JSON.stringify(unknownTop).slice(0, 40)}`);
   const defaults = { ...defaultPolicy().defaults };
   if (input.defaults !== undefined) {
@@ -109,28 +146,53 @@ export function validPolicy(input) {
     if (entries.length > MAX_TARGETS) throw new Error(`policy.targets holds at most ${MAX_TARGETS} overrides`);
     for (const [k, v] of entries) {
       if (!validTargetKey(k)) throw new Error(`invalid policy target ${JSON.stringify(k).slice(0, 60)}`);
-      if (!MODES.includes(v)) throw new Error(`policy target ${k} must be one of ${MODES.join(', ')}`);
+      if (!modesOf(k).includes(v)) throw new Error(`policy target ${k} must be one of ${modesOf(k).join(', ')}`);
       targets[k] = v;
     }
   }
-  return { defaults, targets };
+  // End times, for rows of nodes that are in this policy. Left out when there is none.
+  const until = {};
+  if (input.until !== undefined) {
+    if (!object(input.until)) throw new Error('policy.until must be an object');
+    for (const [k, v] of Object.entries(input.until)) {
+      if (!nodeOf(k) || !Object.hasOwn(targets, k)) throw new Error(`policy.until names ${JSON.stringify(k).slice(0, 60)}, which is no node's row of this policy`);
+      if (!when(v)) throw new Error(`policy.until of ${k} must be a time`);
+      until[k] = when(v);
+    }
+  }
+  return { defaults, targets, ...(Object.keys(until).length ? { until } : {}) };
 }
 
 // A policy somebody edited by hand, read entry by entry: what is valid is kept
 // (a mute must not vanish because of a typing error two lines below it), and
 // what is not is named in `damaged`. Nothing is written through here.
-function salvagePolicy(input) {
-  const policy = defaultPolicy(), damaged = [];
-  for (const k of Object.keys(input)) if (!['defaults', 'targets'].includes(k)) damaged.push(k);
-  for (const [part, valid] of [['defaults', (k) => DEFAULT_KEYS.includes(k)], ['targets', validTargetKey]]) {
+// `expired`: the rows of nodes whose end time is at or before `now`. They are
+// not in force and not in the policy that is returned, so the next write
+// leaves them out of the file. Nothing runs at that time: it is read here, on
+// every look, as a known entry's date is.
+function salvagePolicy(input, now) {
+  const policy = defaultPolicy(), damaged = [], until = {}, expired = [];
+  for (const k of Object.keys(input)) if (!['defaults', 'targets', 'until'].includes(k)) damaged.push(k);
+  for (const [part, valid] of [['defaults', (k, v) => DEFAULT_KEYS.includes(k) && MODES.includes(v)], ['targets', (k, v) => validTargetKey(k) && modesOf(k).includes(v)]]) {
     if (input[part] === undefined) continue;
     if (!object(input[part])) { damaged.push(part); continue; }
     for (const [k, v] of Object.entries(input[part]).slice(0, MAX_TARGETS)) {
-      if (valid(k) && MODES.includes(v)) policy[part][k] = v; else damaged.push(`${part}.${k}`);
+      if (valid(k, v)) policy[part][k] = v; else damaged.push(`${part}.${k}`);
     }
     if (Object.keys(input[part]).length > MAX_TARGETS) damaged.push(`${part} beyond the first ${MAX_TARGETS}`);
   }
-  return { policy, damaged: damaged.slice(0, 20).map((k) => String(k).slice(0, 80)) };
+  if (input.until !== undefined) {
+    if (!object(input.until)) damaged.push('until');
+    else for (const [k, v] of Object.entries(input.until).slice(0, MAX_TARGETS)) {
+      if (nodeOf(k) && Object.hasOwn(policy.targets, k) && when(v)) until[k] = when(v); else damaged.push(`until.${k}`);
+    }
+  }
+  for (const [k, end] of Object.entries(until)) {
+    if (Date.parse(end) > now) continue;
+    delete policy.targets[k]; delete until[k]; expired.push(k);
+  }
+  if (Object.keys(until).length) policy.until = until;
+  return { policy, damaged: damaged.slice(0, 20).map((k) => String(k).slice(0, 80)), expired };
 }
 
 export function hasCustomPolicy(policy) {
@@ -160,25 +222,28 @@ function emptyControl() {
   return { schemaVersion: 1, seq: 0, dispatch: 'off', clearSeq: 0, policy: defaultPolicy() };
 }
 
-export function loadControl(dataDir) {
+// `now`: the time a node's row with an end time is read at (salvagePolicy).
+// `expired` in the answer names the rows that have ended and are still in the file.
+export function loadControl(dataDir, now = Date.now()) {
   const c = readJSON(path(dataDir));
   // A missing or malformed file means OFF and default observe-only policy, never an implicit ON or repair.
   if (!c || !count(c.seq) || !count(c.clearSeq) || c.clearSeq > c.seq || !['on', 'off'].includes(c.dispatch)) return emptyControl();
   if (c.master !== undefined && !['on', 'off'].includes(c.master)) return emptyControl();
-  let policy = defaultPolicy(), damaged = [];
+  let policy = defaultPolicy(), damaged = [], expired = [];
   if (c.policy !== undefined) {
     if (!object(c.policy)) return emptyControl();
-    ({ policy, damaged } = salvagePolicy(c.policy));
+    ({ policy, damaged, expired } = salvagePolicy(c.policy, now));
   }
   // A policy with entries that cannot be read allows no repair until somebody
   // has saved it again: the entry that is wrong may be the one that said no.
   return {
     schemaVersion: 1, seq: c.seq, dispatch: damaged.length ? 'off' : c.master ?? c.dispatch, clearSeq: c.clearSeq,
     updatedAt: time(c.updatedAt), updatedBy: text(c.updatedBy, 39), ...(tokenId(c.updatedVia) ? { updatedVia: c.updatedVia } : {}), policy, ...(damaged.length ? { damaged } : {}),
+    ...(expired.length ? { expired } : {}),
   };
 }
 
-function persist(dataDir, next, mainnets) {
+function persist(dataDir, next, mainnets, now) {
   const legacy = legacyDispatch(next, mainnets);
   const doc = {
     schemaVersion: 1, seq: next.seq, dispatch: legacy, clearSeq: next.clearSeq,
@@ -188,7 +253,7 @@ function persist(dataDir, next, mainnets) {
   };
   writeAtomic(path(dataDir), JSON.stringify(doc));
   // `dropped`: entries of a hand-edited policy that could not be read and are gone with this write.
-  return { ...loadControl(dataDir), ...(next.damaged?.length ? { dropped: next.damaged } : {}) };
+  return { ...loadControl(dataDir, now), ...(next.damaged?.length ? { dropped: next.damaged } : {}) };
 }
 
 // `mainnets` (here and in updatePolicy): the networks of chain type mainnet,
@@ -197,20 +262,24 @@ function persist(dataDir, next, mainnets) {
 // set by every write, so a later change in the browser takes it away again.
 export function setDispatch(dataDir, enabled, actor, now = Date.now(), { mainnets = [], token = null } = {}) {
   if (typeof enabled !== 'boolean') throw new Error('enabled must be true or false');
-  const c = loadControl(dataDir);
+  const c = loadControl(dataDir, now);
   refuseOnOverDamage(c, enabled ? 'on' : 'off');
-  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch: enabled ? 'on' : 'off', updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39), updatedVia: tokenId(token) }, mainnets);
+  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch: enabled ? 'on' : 'off', updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39), updatedVia: tokenId(token) }, mainnets, now);
 }
 
 // Update the remediation policy: a partial merge, or with `replace` (the PUT
 // route) the whole policy. Setting a target to `null` clears its override so it
 // inherits from its parent again. `replace` is the route's to say, never the
 // request's: a field of that name in the body is refused like any unknown one.
+// `until` gives the row of a node an end time, or with `null` takes it away:
+// `{ targets: { "network:testnet:node:hp-masternode-2": "observe" },
+//    until: { "network:testnet:node:hp-masternode-2": "2027-01-01T12:00:00Z" } }`.
+// The end time stays when the row's mode is changed and goes when the row is cleared.
 export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace = false, mainnets = [], token = null } = {}) {
   if (!object(patch)) throw new Error('a JSON object is needed');
-  const unknown = Object.keys(patch).find((k) => !['enabled', 'dispatch', 'defaults', 'targets'].includes(k));
+  const unknown = Object.keys(patch).find((k) => !['enabled', 'dispatch', 'defaults', 'targets', 'until'].includes(k));
   if (unknown) throw new Error(`unknown field ${JSON.stringify(unknown).slice(0, 40)}`);
-  const c = loadControl(dataDir);
+  const c = loadControl(dataDir, now);
   let dispatch = c.dispatch;
   if (patch.enabled !== undefined && typeof patch.enabled !== 'boolean') throw new Error('enabled must be true or false');
   if (patch.dispatch !== undefined && !['on', 'off'].includes(patch.dispatch)) throw new Error('dispatch must be on or off');
@@ -230,17 +299,30 @@ export function updatePolicy(dataDir, patch, actor, now = Date.now(), { replace 
     }
   }
   const nextTargets = replace ? {} : { ...c.policy.targets };
+  const nextUntil = replace ? {} : { ...c.policy.until };
   if (patch.targets !== undefined) {
     if (!object(patch.targets)) throw new Error('targets must be an object');
     for (const [k, v] of Object.entries(patch.targets)) {
       if (!validTargetKey(k)) throw new Error(`invalid policy target ${JSON.stringify(k).slice(0, 60)}`);
-      if (v === null) { delete nextTargets[k]; continue; }
-      if (!MODES.includes(v)) throw new Error(`policy target ${k} must be one of ${MODES.join(', ')}`);
+      if (v === null) { delete nextTargets[k]; delete nextUntil[k]; continue; }
+      // A node's row takes away from its network's and adds nothing: `repair` is refused there.
+      if (!modesOf(k).includes(v)) throw new Error(`policy target ${k} must be one of ${modesOf(k).join(', ')}${nodeOf(k) ? ' (a node is repaired by its network\'s row: clear this one with null)' : ''}`);
       nextTargets[k] = v;
     }
   }
-  const policy = validPolicy({ defaults: nextDefaults, targets: nextTargets });
-  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch, policy, updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39), updatedVia: tokenId(token) }, mainnets);
+  if (patch.until !== undefined) {
+    if (!object(patch.until)) throw new Error('until must be an object');
+    for (const [k, v] of Object.entries(patch.until)) {
+      if (!nodeOf(k)) throw new Error(`until is for the row of a node (network:<network>:node:<node>), not for ${JSON.stringify(k).slice(0, 60)}`);
+      if (v === null) { delete nextUntil[k]; continue; }
+      const end = when(v);
+      if (!end || Date.parse(end) <= now || Date.parse(end) > now + UNTIL_MAX_MS) throw new Error(`until of ${k} is a time within the next year`);
+      if (!Object.hasOwn(nextTargets, k)) throw new Error(`until of ${k}: that node has no row; set it to ${NODE_MODES.join(' or ')} in the same request`);
+      nextUntil[k] = end;
+    }
+  }
+  const policy = validPolicy({ defaults: nextDefaults, targets: nextTargets, until: nextUntil });
+  return persist(dataDir, { ...c, seq: c.seq + 1, dispatch, policy, updatedAt: new Date(now).toISOString(), updatedBy: text(actor, 39), updatedVia: tokenId(token) }, mainnets, now);
 }
 
 // The specificity chain for one monitoring issue, ordered from most specific
@@ -260,7 +342,13 @@ export function policyChainFor(issue, { devnets = [], mainnets = [] } = {}) {
     // Mainnet is repaired only when somebody said so for mainnet: a default
     // that says "repair" is about the networks nobody named.
     const mainnet = scope === 'mainnet' || has(mainnets, scope);
-    return { key: key || (isDevnet ? 'devnet' : 'network'), chain: [...(key ? [t(key)] : []), d(isDevnet ? 'devnet' : 'network')], ...(mainnet ? { inherits: false } : {}) };
+    // What was said of one node by name holds for that node's own faults when
+    // it is stricter than what its network's row says. `node` marks the
+    // answer as the node's (resolveIssuePolicy), so that triage can keep the
+    // fault apart from the rest of the network's incident.
+    const nodeKey = key && NODE_CODES.includes(code) && validTargetKey(`${key}:node:${target}`) ? `${key}:node:${target}` : null;
+    return { key: key || (isDevnet ? 'devnet' : 'network'), chain: [...(key ? [t(key)] : []), d(isDevnet ? 'devnet' : 'network')], ...(mainnet ? { inherits: false } : {}),
+      ...(nodeKey ? { limits: [[{ ...t(nodeKey), node: target }]] } : {}) };
   }
   if (domain === 'ci') {
     const repoRaw = str(e.repo) || target.split('/').slice(0, 2).join('/');
@@ -312,6 +400,8 @@ export function policyChainFor(issue, { devnets = [], mainnets = [] } = {}) {
 }
 
 // Resolve what mode and repair permission apply to a given issue under `control`.
+// `node` is in the answer only when the row of that node decided it (it was
+// stricter than what the network's row says): the fault is the node's, set apart.
 export function resolveIssuePolicy(control, issue, opts = {}) {
   const c = control || emptyControl();
   const policy = c.policy || defaultPolicy();
@@ -320,7 +410,7 @@ export function resolveIssuePolicy(control, issue, opts = {}) {
     for (const step of steps) {
       if (step.kind === 'target' && Object.hasOwn(policy.targets || {}, step.key)) {
         const set = policy.targets[step.key];
-        return { configured: step.atStrictest && STRICT[set] < STRICT[step.atStrictest] ? step.atStrictest : set, source: step.key };
+        return { configured: step.atStrictest && STRICT[set] < STRICT[step.atStrictest] ? step.atStrictest : set, source: step.key, ...(step.node ? { node: step.node } : {}) };
       }
       if (step.kind === 'default' && Object.hasOwn(policy.defaults || {}, step.key)) return { configured: policy.defaults[step.key], source: `default:${step.key}` };
     }
@@ -334,5 +424,5 @@ export function resolveIssuePolicy(control, issue, opts = {}) {
   }
   const { configured, source } = found;
   const effective = configured === 'mute' ? 'mute' : configured === 'repair' && c.dispatch === 'on' ? 'repair' : 'observe';
-  return { key, configured, effective, fixing: effective === 'repair' ? 'on' : 'off', source };
+  return { key, configured, effective, fixing: effective === 'repair' ? 'on' : 'off', source, ...(found.node ? { node: found.node } : {}) };
 }

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { defaultPolicy, legacyDispatch, loadControl, resolveIssuePolicy, setDispatch, updatePolicy, validTargetKey, KNOWN_CODES } from './remediation-control.js';
+import { defaultPolicy, legacyDispatch, loadControl, nodeOf, nodeRows, resolveIssuePolicy, setDispatch, updatePolicy, validTargetKey, KNOWN_CODES } from './remediation-control.js';
 import { TITLES } from './incidents.js';
 
 const now = Date.parse('2026-11-13T12:00:00Z');
@@ -309,4 +309,102 @@ test('a failing job on one of our hosts is held to what was set for hosts; one o
   assert.equal(resolveIssuePolicy(policy({ 'ci:host': 'mute' }), { domain: 'ci', scope: 'brian-linux', target: 'r', code: 'runner_offline' }).effective, 'mute');
   // A queue is not a host's doing.
   assert.equal(resolveIssuePolicy(policy({ 'ci:queue': 'repair', 'ci:host': 'mute' }), { domain: 'ci', scope: 'github', target: 'dashpay/platform/9', code: 'queue_wait', evidence: { repo: 'dashpay/platform' } }).fixing, 'on');
+});
+
+const soak = 'network:testnet:node:hp-masternode-2';
+const host = (scope, target, code = 'host_health') => ({ domain: 'network', scope, target, code });
+
+test('one node of a network has a row of its own: it takes away from its network\'s row, adds nothing, and is never set to repair', (t) => {
+  const root = fixture(t);
+  for (const good of [soak, 'network:devnet-x:node:validators-001', 'network:mainnet:node:i-0eb19958115adb5d0', 'network:testnet:node:seed_1.a']) {
+    assert.equal(validTargetKey(good), true, good);
+    assert.deepEqual(Object.keys(nodeOf(good)), ['network', 'node'], good);
+  }
+  assert.deepEqual([nodeOf(soak), nodeOf('network:testnet'), nodeOf('ci:host:runner-a')], [{ network: 'testnet', node: 'hp-masternode-2' }, null, null]);
+  // A name nothing carries, a third part, another word for the node: refused, not saved as a row that never matches.
+  for (const bad of ['network:testnet:node:', 'network:testnet:node:Hp-Masternode-2', 'network:Testnet:node:hp-masternode-2', 'network:testnet:host:hp-masternode-2', 'network:testnet:node:a:b', 'network:testnet:node:../x', 'network::node:x', `network:testnet:node:${'x'.repeat(64)}`]) {
+    assert.equal(validTargetKey(bad), false, bad);
+    assert.throws(() => updatePolicy(root, { targets: { [bad]: 'observe' } }, 'latte', now), bad);
+  }
+  // Repair on such a row would look like a setting and be none.
+  assert.throws(() => updatePolicy(root, { targets: { [soak]: 'repair' } }, 'latte', now), /must be one of mute, observe/);
+  const c = updatePolicy(root, { enabled: true, targets: { 'network:testnet': 'repair', 'network:mainnet': 'repair', [soak]: 'observe', 'network:testnet:node:masternode-9': 'mute', 'network:mainnet:node:observer': 'observe' } }, 'latte', now);
+  const of = (issue, control = c) => resolveIssuePolicy(control, issue, { devnets: ['devnet-x'], mainnets: ['mainnet'] });
+  // The node's own fault goes by its row, and says whose it is; its siblings go by the network's, as before.
+  assert.deepEqual(of(host('testnet', 'hp-masternode-2')), { key: 'network:testnet', configured: 'observe', effective: 'observe', fixing: 'off', source: soak, node: 'hp-masternode-2' });
+  assert.deepEqual(of(host('testnet', 'hp-masternode-3')), { key: 'network:testnet', configured: 'repair', effective: 'repair', fixing: 'on', source: 'network:testnet' });
+  assert.deepEqual([of(host('testnet', 'masternode-9')).effective, of(host('testnet', 'masternode-9')).node], ['mute', 'masternode-9']);
+  assert.deepEqual([of(host('mainnet', 'observer')).fixing, of(host('mainnet', 'observer')).node, of(host('mainnet', 'insight')).fixing], ['off', 'observer', 'on']);
+  // Only a fault that is the node's own: an endpoint, the collector or discovery of that name is the network's.
+  for (const code of ['endpoint_failed', 'collector_stale', 'discovery_failed', 'network_future_signal']) assert.deepEqual(of(host('testnet', 'hp-masternode-2', code)), of(host('testnet', 'hp-masternode-3')), code);
+  // Another network's node of the same name has no row.
+  assert.equal('node' in of(host('devnet-x', 'hp-masternode-2')), false);
+  // It only ever takes away. Where the network says no more than the row does, the network's answer stands and the fault is not marked.
+  const strict = updatePolicy(root, { targets: { 'network:testnet': 'observe' } }, 'latte', now);
+  assert.deepEqual(of(host('testnet', 'hp-masternode-2'), strict), { key: 'network:testnet', configured: 'observe', effective: 'observe', fixing: 'off', source: 'network:testnet' });
+  assert.deepEqual([of(host('testnet', 'masternode-9'), strict).effective, of(host('testnet', 'masternode-9'), strict).node], ['mute', 'masternode-9']);
+  const muted = updatePolicy(root, { targets: { 'network:testnet': 'mute' } }, 'latte', now);
+  assert.deepEqual([of(host('testnet', 'hp-masternode-2'), muted).effective, of(host('testnet', 'hp-masternode-2'), muted).source], ['mute', 'network:testnet']);
+  // It holds under a default as under a row, and with the switch off the node is still marked as set apart.
+  const byDefault = updatePolicy(root, { defaults: { network: 'repair' }, targets: { 'network:testnet': null } }, 'latte', now);
+  assert.deepEqual([of(host('testnet', 'hp-masternode-2'), byDefault).fixing, of(host('testnet', 'hp-masternode-3'), byDefault).source], ['off', 'default:network']);
+  assert.deepEqual([of(host('testnet', 'hp-masternode-2'), { ...byDefault, dispatch: 'off' }).node, of(host('testnet', 'hp-masternode-3'), { ...byDefault, dispatch: 'off' }).fixing], ['hp-masternode-2', 'off']);
+  // The rows of single nodes, of one network or of all: what a repair has to leave out.
+  assert.deepEqual(nodeRows(byDefault.policy, 'testnet'), [{ key: soak, network: 'testnet', node: 'hp-masternode-2', mode: 'observe' }, { key: 'network:testnet:node:masternode-9', network: 'testnet', node: 'masternode-9', mode: 'mute' }]);
+  assert.deepEqual([nodeRows(byDefault.policy).map((r) => r.key), nodeRows(byDefault.policy, 'devnet-x'), nodeRows(null), nodeRows(defaultPolicy())], [['network:mainnet:node:observer', soak, 'network:testnet:node:masternode-9'], [], [], []]);
+  // "Inherit" clears it, and the node goes by its network again.
+  const cleared = updatePolicy(root, { targets: { [soak]: null } }, 'latte', now);
+  assert.deepEqual(of(host('testnet', 'hp-masternode-2'), cleared), of(host('testnet', 'hp-masternode-3'), cleared));
+  // The release before this one repairs everything it reads "on" for, and knows no such row: it reads "off".
+  const all = updatePolicy(root, { enabled: true, ...everything }, 'latte', now, { replace: true });
+  assert.equal(previousReads(root), 'on');
+  const one = updatePolicy(root, { targets: { [soak]: 'observe' } }, 'latte', now);
+  assert.deepEqual([all.dispatch, one.dispatch, previousReads(root), stored(root).master, legacyDispatch(one)], ['on', 'on', 'off', 'on', 'off']);
+  // A file edited by hand that says repair for a node: an entry that cannot be read, so nothing is repaired until it is saved again.
+  writeFileSync(join(root, 'remediation-control.json'), JSON.stringify({ ...stored(root), policy: { ...stored(root).policy, targets: { ...stored(root).policy.targets, [soak]: 'repair' } } }));
+  assert.deepEqual([loadControl(root).damaged, loadControl(root).dispatch], [[`targets.${soak}`], 'off']);
+});
+
+test('the row of a node can have an end time: from then on it is not in force, and nothing has to run for that', (t) => {
+  const root = fixture(t), day = 24 * 3600_000, end = new Date(now + 7 * day).toISOString();
+  const policy = () => stored(root).policy;
+  const fixing = (at, target = 'hp-masternode-2') => resolveIssuePolicy(loadControl(root, at), host('testnet', target)).fixing;
+  const set = updatePolicy(root, { enabled: true, targets: { 'network:testnet': 'repair', [soak]: 'observe' }, until: { [soak]: end } }, 'latte', now);
+  assert.deepEqual([set.policy.until, policy().until, set.expired], [{ [soak]: end }, { [soak]: end }, undefined]);
+  assert.deepEqual(nodeRows(set.policy), [{ key: soak, network: 'testnet', node: 'hp-masternode-2', mode: 'observe', until: end }]);
+  // In force until that moment, and not from it on: read when the file is read, as a known entry's date is.
+  assert.deepEqual([fixing(now), fixing(now + 7 * day - 1), fixing(now + 7 * day), fixing(now + 30 * day), fixing(now + 30 * day, 'hp-masternode-3')], ['off', 'off', 'on', 'on', 'on']);
+  const after = loadControl(root, now + 7 * day);
+  assert.deepEqual([after.expired, after.policy.targets, 'until' in after.policy, after.dispatch, after.damaged], [[soak], { 'network:testnet': 'repair' }, false, 'on', undefined]);
+  assert.equal(policy().targets[soak], 'observe', 'reading writes nothing: the row is in the file until the next change');
+  // The mode is changed: the end time stays. Another node's row beside it has none.
+  const mute = updatePolicy(root, { targets: { [soak]: 'mute', 'network:testnet:node:seed-1': 'observe' } }, 'latte', now + day);
+  assert.deepEqual([mute.policy.targets[soak], mute.policy.until], ['mute', { [soak]: end }]);
+  // Moved, taken away with null, and gone with the row.
+  const later = new Date(now + 20 * day).toISOString();
+  assert.deepEqual(updatePolicy(root, { until: { [soak]: later } }, 'latte', now + day).policy.until, { [soak]: later });
+  const open = updatePolicy(root, { until: { [soak]: null } }, 'latte', now + day);
+  assert.deepEqual(['until' in open.policy, 'until' in policy(), open.policy.targets[soak]], [false, false, 'mute']);
+  updatePolicy(root, { until: { [soak]: later } }, 'latte', now + day);
+  assert.equal('until' in updatePolicy(root, { targets: { [soak]: null } }, 'latte', now + day).policy, false);
+  // Refused: a time that is past or more than a year off, no time at all, a row that is no node's, a node with no row.
+  for (const [body, why] of [[{ until: { 'network:testnet:node:seed-1': new Date(now + day).toISOString() } }, /within the next year/], [{ until: { 'network:testnet:node:seed-1': new Date(now + 2 * day + 367 * day).toISOString() } }, /within the next year/],
+    [{ until: { 'network:testnet:node:seed-1': 'next week' } }, /within the next year/], [{ until: { 'network:testnet:node:seed-1': now + 5 * day } }, /within the next year/],
+    [{ until: { 'network:testnet': later } }, /for the row of a node/], [{ until: { [soak]: later } }, /has no row/], [{ until: [later] }, /must be an object/]]) {
+    const before = readFileSync(join(root, 'remediation-control.json'), 'utf8');
+    assert.throws(() => updatePolicy(root, body, 'latte', now + 2 * day), why, JSON.stringify(body));
+    assert.equal(readFileSync(join(root, 'remediation-control.json'), 'utf8'), before, 'a refusal writes nothing');
+  }
+  // A row set together with its end time; the whole policy sent anew (PUT) keeps only the end times it names.
+  const both = updatePolicy(root, { targets: { [soak]: 'observe' }, until: { [soak]: later, 'network:testnet:node:seed-1': later } }, 'latte', now + 2 * day);
+  assert.deepEqual(both.policy.until, { [soak]: later, 'network:testnet:node:seed-1': later });
+  const put = updatePolicy(root, { targets: { 'network:testnet': 'repair', [soak]: 'observe', 'network:testnet:node:seed-1': 'mute' }, until: { [soak]: later } }, 'latte', now + 2 * day, { replace: true });
+  assert.deepEqual([put.policy.until, put.policy.targets['network:testnet:node:seed-1']], [{ [soak]: later }, 'mute']);
+  // The next change after the end leaves the ended row out of the file, whatever it is about.
+  const off = setDispatch(root, false, 'latte', now + 21 * day);
+  assert.deepEqual([off.policy.targets, 'until' in off.policy, off.expired, policy().targets], [{ 'network:testnet': 'repair', 'network:testnet:node:seed-1': 'mute' }, false, undefined, { 'network:testnet': 'repair', 'network:testnet:node:seed-1': 'mute' }]);
+  // An end time in a file edited by hand that names no row of a node, or is no time: an entry that cannot be read.
+  writeFileSync(join(root, 'remediation-control.json'), JSON.stringify({ ...stored(root), master: 'on', policy: { targets: { 'network:testnet': 'repair', [soak]: 'observe' }, until: { [soak]: 'soon', 'network:testnet': later, 'network:testnet:node:seed-9': later } } }));
+  const hand = loadControl(root, now);
+  assert.deepEqual([hand.damaged, hand.dispatch, hand.policy.targets[soak], 'until' in hand.policy], [[`until.${soak}`, 'until.network:testnet', 'until.network:testnet:node:seed-9'], 'off', 'observe', false]);
 });

@@ -24,6 +24,7 @@ function Fault({ issue }) {
     <span className="text-dim"> · {[issue.target, issue.scope !== issue.target ? issue.scope : null].filter(Boolean).join(' · ')}</span>
     {issue.detail && <span> · {issue.detail}</span>}
     {issue.link && <> · <a className="link" href={issue.link} target="_blank" rel="noreferrer noopener">run ↗</a></>}
+    {issue.apart && <span className="lv-info"> · this node is set apart: looked at, never repaired</span>}
     {issue.filed ? <span className="text-dim"> · filed as known; reads worse while it is held</span>
       : issue.outgrown && <span className="lv-warn"> · worse than when it was filed as known</span>}
   </li>;
@@ -69,6 +70,9 @@ function FileKnown({ incident, known, reload }) {
 function Incident({ item, known, now, admin, reload }) {
   const [label, color] = STATE[item.state] || STATE.new, l = item.ledger;
   const faults = item.issues.length, held = item.held?.length || 0;
+  // A network with rows for single nodes: `apart.fixing` is what holds for the
+  // rest of the incident, and those nodes are left out of whatever is done.
+  const fixing = item.apart?.fixing ?? item.fixing, left = item.apart?.nodes.length || 0;
   return <details className="panel group" data-incident={item.id}>
     <summary className="cursor-pointer list-none p-3 flex flex-wrap items-start gap-3">
       <span className={`tag shrink-0 ${color}`}>{label}</span>
@@ -76,7 +80,7 @@ function Incident({ item, known, now, admin, reload }) {
         <div className="font-semibold break-words">
           <Severity level={item.severity} />{item.title}
           <span className="text-dim font-normal"> · {item.kind}{faults !== 1 && !(held && !faults) ? ` · ${faults} faults` : ''}{held ? ` · ${held} held` : ''}</span>
-          {item.fixing && <span className={`tag ml-2 font-normal ${item.fixing === 'on' ? 'lv-ok' : 'text-dim'}`} title={item.policy ? `Policy: ${item.policy.key} (${item.policy.configured} via ${item.policy.source})` : undefined}>{item.fixing === 'on' ? 'repair on' : 'observe'}</span>}
+          {fixing && <span className={`tag ml-2 font-normal ${fixing === 'on' ? 'lv-ok' : 'text-dim'}`} title={item.policy ? `Policy: ${item.policy.key} (${item.policy.configured} via ${item.policy.source})` : undefined}>{fixing === 'on' ? `repair on${left ? ` · ${left} node${left === 1 ? '' : 's'} left out` : ''}` : 'observe'}</span>}
         </div>
         {l?.summary ? <p className="text-[12px] mt-1 break-words">{l.summary}</p>
           : <p className="text-[12px] text-dim mt-1 break-words">{item.issues.slice(0, 3).map((i) => [i.target, i.detail || i.title].filter(Boolean).join(': ')).join(' · ')}{faults > 3 ? ` · and ${faults - 3} more` : ''}</p>}
@@ -91,6 +95,7 @@ function Incident({ item, known, now, admin, reload }) {
     <div className="border-t border-line px-3 py-3 text-[12px] space-y-3">
       {faults ? <ul className="space-y-1">{item.issues.map((i) => <Fault key={i.id} issue={i} />)}</ul> : !held && <p className="text-dim">No fault of this incident is open right now.</p>}
       {held > 0 && <div data-incident-held><div className="label mb-1">Held for a change in progress · not counted until it ends</div><ul className="space-y-1">{item.held.map((i) => <Fault key={i.id} issue={i} />)}</ul></div>}
+      {left > 0 && <p className="text-dim break-words" data-incident-apart>Set apart on this network and left out of any repair here: {item.apart.nodes.map((n) => `${n.node} (${n.mode}${n.until ? `, until ${clock(n.until)}` : ''})`).join(', ')}.</p>}
       {l && <p className="text-dim">{STATE[l.state]?.[0] || l.state} since {clock(l.since || l.at)}{l.slack ? ' · reported in Slack' : ''}{l.thread ? ` · worker thread ${l.thread}` : ''}{l.revision < item.revision ? ' · the incident got worse, or something else failed, after this report' : ''}</p>}
       {admin && (faults > 0 || item.held?.some((i) => !i.filed)) && <FileKnown incident={item} known={known} reload={reload} />}
       <div className="mono text-[10px] text-dim break-all">Incident {item.id} · revision {item.revision} · {item.seen} fault{item.seen === 1 ? '' : 's'} seen in all{item.policy ? ` · policy ${item.policy.key}=${item.policy.effective} (${item.policy.source})` : ''}</div>
@@ -166,9 +171,10 @@ function Switch({ data, reload, onSaved }) {
 }
 
 // Segmented Mute / Observe / Repair selector for one policy key or default.
-function ModeRow({ label, sub, value, inherited, masterOn, busy, onChange, testKey }) {
+// `modes`: what the row can be set to (a node's row has no Repair).
+function ModeRow({ label, sub, value, inherited, masterOn, busy, onChange, testKey, modes = ['mute', 'observe', 'repair'] }) {
   const effective = value ?? inherited;
-  const options = inherited ? [null, 'mute', 'observe', 'repair'] : ['mute', 'observe', 'repair'];
+  const options = inherited ? [null, ...modes] : modes;
   const activeStyle = (m) => {
     if (m === 'repair') return masterOn ? 'border-ok/60 bg-[#12261a] lv-ok' : 'border-warn/60 bg-[#231d0e] lv-warn';
     if (m === 'mute') return 'border-line-2 bg-[#1a2029] text-dim';
@@ -199,19 +205,64 @@ function ModeRow({ label, sub, value, inherited, masterOn, busy, onChange, testK
   </div>;
 }
 
+// The row of one node of a network (`network:<network>:node:<node>`).
+const NODE_ROW = /^network:([^:]+):node:([^:]+)$/;
+const NODE_MODES = ['mute', 'observe'];
+
 function summarizePolicy(policy, masterOn) {
   const defaults = policy?.defaults || {}, targets = policy?.targets || {};
-  const repairing = [], muted = [];
+  const repairing = [], muted = [], apart = [];
   for (const [k, v] of Object.entries(defaults)) {
     if (v === 'repair') repairing.push(`all ${k}s`);
     else if (v === 'mute') muted.push(`all ${k}s`);
   }
   for (const [k, v] of Object.entries(targets)) {
+    const node = NODE_ROW.exec(k);
+    // A node at Observe is said too: it is what a repair of its network leaves out.
+    if (node) { (v === 'mute' ? muted : apart).push(`${node[1]}/${node[2]}`); continue; }
     const short = k.replace(/^network:/, '').replace(/^ci:/, 'ci/').replace(/^aws:/, 'aws/').replace(/^website:/, 'site/').replace(/^maintenance:/, 'rel/');
     if (v === 'repair') repairing.push(short);
     else if (v === 'mute') muted.push(short);
   }
-  return { repairing, muted, masterOn };
+  return { repairing, muted, apart, masterOn };
+}
+
+// The nodes of one network that have a row of their own, and a line to give
+// one to another node: Observe (its faults are looked at, nothing is changed
+// on it) or Mute, with an end time if it is for a while. Such a row only takes
+// away from what the network's row allows; "Inherit" clears it.
+function NodeRows({ network, inherited, targets, until, masterOn, busy, patch }) {
+  const [node, setNode] = useState('');
+  const [mode, setMode] = useState('observe');
+  const [end, setEnd] = useState('');
+  const prefix = `network:${network.name}:node:`;
+  const rows = Object.keys(targets).filter((k) => k.startsWith(prefix) && NODE_ROW.test(k)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+  const free = (network.nodes || []).filter((n) => !Object.hasOwn(targets, prefix + n));
+  // The end time is typed and shown in UTC, like every time on this page.
+  const typed = end.length === 16 ? `${end}:00Z` : `${end}Z`;
+  const ends = end && Number.isFinite(Date.parse(typed)) ? new Date(typed).toISOString() : null;
+  const add = () => {
+    patch({ targets: { [prefix + node]: mode }, ...(ends ? { until: { [prefix + node]: ends } } : {}) });
+    setNode(''); setEnd('');
+  };
+  return <>
+    {rows.map((k) => <ModeRow key={k} testKey={k} label={`↳ ${k.slice(prefix.length)}`} sub={`${k} · left out of repairs on ${network.displayName || network.name}${until[k] ? ` · until ${clock(until[k])}` : ''}`}
+      modes={NODE_MODES} value={targets[k]} inherited={inherited} masterOn={masterOn} busy={busy} onChange={(m) => patch({ targets: { [k]: m } })} />)}
+    {free.length > 0 && <div className="flex flex-wrap items-center gap-1.5 py-1.5 text-[11px]" data-node-add={network.name}>
+      <span className="text-dim">↳ one node of {network.displayName || network.name}</span>
+      <select className="input" aria-label={`Node of ${network.name}`} value={node} onChange={(e) => setNode(e.target.value)}>
+        <option value="">choose…</option>
+        {free.map((n) => <option key={n} value={n}>{n}</option>)}
+      </select>
+      <select className="input" aria-label={`Mode for the node of ${network.name}`} value={mode} onChange={(e) => setMode(e.target.value)}>
+        <option value="observe">Observe</option>
+        <option value="mute">Mute</option>
+      </select>
+      <label className="inline-flex items-center gap-1 text-dim" title="Optional. From then on the row is not in force and the node goes by its network's row again">until (UTC)
+        <input type="datetime-local" className="input" aria-label={`End time for the node of ${network.name}`} value={end} onChange={(e) => setEnd(e.target.value)} /></label>
+      <button type="button" className="btn" disabled={busy || !node || (!!end && !ends)} onClick={add}>Set</button>
+    </div>}
+  </>;
 }
 
 function PolicyControls({ data, reload, onSaved }) {
@@ -219,7 +270,7 @@ function PolicyControls({ data, reload, onSaved }) {
   const [error, setError] = useState(null);
   const policy = data.control?.policy || { defaults: {}, targets: {} };
   const defaults = { network: 'observe', devnet: 'observe', ci: 'observe', aws: 'observe', website: 'observe', maintenance: 'observe', ...policy.defaults };
-  const targets = policy.targets || {};
+  const targets = policy.targets || {}, until = policy.until || {};
   const catalog = data.catalog || { networks: [], ciHosts: [], ciRepos: [], websites: ['www.dash.org'], awsAlarms: [] };
   const masterOn = switchOn(data);
 
@@ -236,6 +287,8 @@ function PolicyControls({ data, reload, onSaved }) {
   // any saved override for a deleted devnet or custom alarm stays visible and removable.
   const shown = new Set(['ci:host', 'ci:queue', 'ci:job', 'aws:alarm', 'aws:health', 'aws:egress', 'aws:idle', 'aws:monitor', 'website:pages', 'website:monitor', 'maintenance:platform', 'maintenance:core', 'maintenance:tenderdash']);
   for (const n of catalog.networks) shown.add(`network:${n.name}`);
+  // The rows of single nodes are listed under their network, whether or not the node is still there.
+  for (const k of Object.keys(targets)) { const node = NODE_ROW.exec(k); if (node && shown.has(`network:${node[1]}`)) shown.add(k); }
   for (const h of catalog.ciHosts) shown.add(`ci:host:${h.id}`);
   for (const r of catalog.ciRepos) { shown.add(`ci:queue:${r}`); shown.add(`ci:job:${r}`); }
   for (const s of catalog.websites) shown.add(`website:${s}`);
@@ -248,6 +301,7 @@ function PolicyControls({ data, reload, onSaved }) {
   return <div className="border-t border-line mt-3 pt-3 space-y-4" data-policy-controls>
     <p className="text-dim text-[11px]">
       <b>Mute</b> hides faults from Slack and agent triage (kept under Muted below). <b>Observe</b> alerts and diagnoses read-only. <b>Repair</b> allows autonomous fixes when the master switch is ON.
+      One node of a network can be set to Observe or Mute by itself: the rest of its network goes by the network&apos;s row, and that node is left out of every repair there.
     </p>
     <Err error={error} />
 
@@ -258,11 +312,18 @@ function PolicyControls({ data, reload, onSaved }) {
           // Mainnet is repaired only when Repair is chosen on its own row: it
           // inherits Mute or Observe, never Repair.
           const mainnet = n.chainType === 'mainnet' || n.name === 'mainnet';
-          return <ModeRow key={n.name} testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`network:${n.name}${mainnet ? ' · repair only when chosen here' : ''}`}
-            value={val(`network:${n.name}`)} inherited={mainnet && defaults.network === 'repair' ? 'observe' : defaults.network} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />;
+          const inherited = mainnet && defaults.network === 'repair' ? 'observe' : defaults.network;
+          return <div key={n.name}>
+            <ModeRow testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`network:${n.name}${mainnet ? ' · repair only when chosen here' : ''}`}
+              value={val(`network:${n.name}`)} inherited={inherited} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />
+            <NodeRows network={n} inherited={eff(`network:${n.name}`, inherited)} targets={targets} until={until} masterOn={masterOn} busy={busy} patch={patch} />
+          </div>;
         })}
-        {devnets.map((n) => <ModeRow key={n.name} testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`devnet · network:${n.name}`}
-          value={val(`network:${n.name}`)} inherited={defaults.devnet} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />)}
+        {devnets.map((n) => <div key={n.name}>
+          <ModeRow testKey={`network:${n.name}`} label={n.displayName || n.name} sub={`devnet · network:${n.name}`}
+            value={val(`network:${n.name}`)} inherited={defaults.devnet} masterOn={masterOn} busy={busy} onChange={(m) => setTarget(`network:${n.name}`, m)} />
+          <NodeRows network={n} inherited={eff(`network:${n.name}`, defaults.devnet)} targets={targets} until={until} masterOn={masterOn} busy={busy} patch={patch} />
+        </div>)}
         <ModeRow testKey="default:devnet" label="New / unlisted devnets" sub="Default for newly created devnets"
           value={defaults.devnet} inherited={null} masterOn={masterOn} busy={busy} onChange={(m) => setDefault('devnet', m)} />
         <ModeRow testKey="default:network" label="Other networks (default)" sub="Fallback for non-devnet networks"
@@ -381,6 +442,7 @@ export default function Remediation() {
             : (policySum.repairing.length ? `Paused (${policySum.repairing.join(', ')} ready when switched on).` : 'New incidents are looked at and announced read-only.'))
             : (on ? 'New incidents are looked at, repaired where allowed, and reported otherwise.' : 'New incidents are still looked at and announced. Nothing is repaired without a person.')}
           {admin && policySum.muted.length > 0 && ` Muted: ${policySum.muted.join(', ')}.`}
+          {admin && policySum.apart.length > 0 && ` Looked at only, and left out of repairs: ${policySum.apart.join(', ')}.`}
         </span>
       </div>
       <p className="mt-2 text-dim">
@@ -392,6 +454,7 @@ export default function Remediation() {
       {data.stale && <p className="mt-2 lv-warn">Monitoring is stale or unavailable: this is the last list it produced, and nothing is opened, closed or announced until it reports again.</p>}
       {data.public && <p className="mt-2 text-dim">Public view: counts by network and area. Hosts, reasons and reports are for signed-in administrators.</p>}
       {admin && !!data.control?.damaged?.length && <p className="mt-2 lv-warn" data-policy-damaged>The policy file has entries that cannot be read ({data.control.damaged.join(', ')}). Repair stays off until the policy is saved again; saving it drops those entries and keeps the rest.</p>}
+      {admin && !!data.control?.expired?.length && <p className="mt-2 text-dim" data-policy-expired>Ended at the time set for them and no longer in force: {data.control.expired.join(', ')}. These nodes go by their network's row again.</p>}
       {admin && scopesOpen && <PolicyControls data={data} reload={reload} onSaved={setSaved} />}
     </div>
     {!!data.maintenance?.length && <div className="panel mt-3 p-3 text-[12px]" data-operation-maintenance><b>Operation maintenance</b> · {data.maintenance.map((m) => m.network).join(', ')}. Expected downtime stays visible; faults on these networks are held, not announced or repaired, until the operation ends and fresh monitoring arrives.</div>}

@@ -1090,6 +1090,59 @@ test('API tokens: an admin token sets the repair switch and the policy, on recor
   } finally { console.info = info; w.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('one node of a network is set apart through the policy route, by a session or an admin token; the worker is told which nodes to leave out, and an end time ends the row', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'node-rows-'));
+  const workerToken = 'w'.repeat(40), key = 'network:testnet:node:seed-2', day = 24 * 3600_000;
+  writeFileSync(join(dir, 'workers.json'), JSON.stringify({ schemaVersion: 1, workers: { infraclaw: createHash('sha256').update(workerToken).digest('hex') } }));
+  let now = Date.now();
+  const w = await start(9920871, [], { triageWorkersFile: join(dir, 'workers.json'), triageSettleMs: 0, clock: () => now });
+  const info = console.info, logged = [];
+  try {
+    const stored = () => JSON.parse(readFileSync(join(w.dataDir, 'remediation-control.json'), 'utf8'));
+    const csrf = await w.login();
+    const admin = bot(w, (await issueToken(w, csrf, { label: 'admin bot', role: 'admin' })).token);
+    const patch = (body) => admin('/api/remediation/policy', { method: 'PATCH', body: JSON.stringify(body) });
+    const asWorker = async () => (await fetch(`${w.base}/api/remediation/triage`, { headers: { authorization: `Bearer ${workerToken}` } })).json();
+    const faults = (...targets) => writeFileSync(join(w.dataDir, 'incidents', 'state.json'), JSON.stringify({ generatedAt: new Date(now).toISOString(),
+      issues: targets.map((target) => ({ id: `fault-${target}`, domain: 'network', scope: 'testnet', target, code: 'host_health', severity: 'warning', status: 'open', firstSeen: new Date(now).toISOString(), lastSeen: new Date(now).toISOString(), evidence: {} })) }));
+    // The page is given the nodes a row can be set for: those of the network's state, by the names a row can carry.
+    const state = JSON.parse(readFileSync(join(w.dataDir, 'state', 'testnet.json'), 'utf8'));
+    writeFileSync(join(w.dataDir, 'state', 'testnet.json'), JSON.stringify({ ...state, hosts: [...state.hosts, null, { role: 'seed' }, { name: 'seed-2~5adb5', duplicate: true }, { name: 'Seed-3' }, { name: 'hp-masternode-10' }, { name: 'hp-masternode-9' }] }));
+    assert.deepEqual((await (await w.req('/api/remediation/triage')).json()).catalog.networks.find((n) => n.name === 'testnet').nodes, ['hp-masternode-9', 'hp-masternode-10', 'seed-2']);
+    // Repair is no setting for a node, the worker's own token sets nothing, and what is refused writes nothing.
+    const refused = await patch({ targets: { [key]: 'repair' } });
+    assert.deepEqual([refused.status, /must be one of mute, observe/.test((await refused.json()).error)], [400, true]);
+    assert.equal((await fetch(`${w.base}/api/remediation/policy`, { method: 'PATCH', body: JSON.stringify({ targets: { [key]: 'observe' } }), headers: { 'content-type': 'application/json', authorization: `Bearer ${workerToken}` } })).status, 401);
+    assert.equal(existsSync(join(w.dataDir, 'remediation-control.json')), false);
+    // An admin token sets it, with an end time; the release before this one must not read "on" from the file.
+    const end = new Date(now + 7 * day).toISOString();
+    const set = await patch({ enabled: true, targets: { 'network:testnet': 'repair', [key]: 'observe' }, until: { [key]: end } });
+    assert.deepEqual([set.status, (await set.json()).control.policy.until, stored().policy.until, stored().dispatch, stored().master], [200, { [key]: end }, { [key]: end }, 'off', 'on']);
+    // The signed-in administrator changes its mode on the page: the end time stays.
+    const viaPage = (mode) => w.req('/api/remediation/policy', { method: 'PATCH', body: JSON.stringify({ targets: { [key]: mode } }), headers: { 'content-type': 'application/json', 'x-csrf-token': csrf } });
+    assert.deepEqual([(await viaPage('mute')).status, stored().policy.targets[key], stored().policy.until, (await viaPage('observe')).status], [200, 'mute', { [key]: end }, 200]);
+    // What the worker reads: the nodes to leave out, at the top and with the network's incident, and what holds for the rest.
+    faults('seed-2', 'hp-masternode-5');
+    let v = await asWorker();
+    assert.deepEqual(v.apart, [{ key, network: 'testnet', node: 'seed-2', mode: 'observe', until: end }]);
+    assert.deepEqual([v.incidents.length, v.incidents[0].fixing, v.incidents[0].apart, v.incidents[0].issues.map((i) => [i.target, i.apart === true]), 'catalog' in v],
+      [1, 'off', { fixing: 'on', nodes: [{ key, node: 'seed-2', mode: 'observe', until: end, faults: 1 }] }, [['seed-2', true], ['hp-masternode-5', false]], false]);
+    // Without an account nothing of it shows.
+    const open = await (await fetch(`${w.base}/api/remediation/triage`)).json();
+    assert.deepEqual([open.public, 'apart' in open, 'control' in open], [true, false, false]);
+    // The end time passes. Nothing ran: the next look reads the row as ended, says so once, and the node goes by its network's row.
+    console.info = (line) => { try { logged.push(JSON.parse(line)); } catch { /* not ours */ } };
+    now += 7 * day + 1000;
+    faults('seed-2', 'hp-masternode-5');
+    v = await asWorker();
+    await asWorker();
+    console.info = info;
+    assert.deepEqual([v.apart, v.control.expired, 'apart' in v.incidents[0], v.incidents[0].fixing, v.incidents[0].issues.some((i) => 'apart' in i)], [[], [key], false, 'on', false]);
+    assert.deepEqual(logged.filter((e) => e.event === 'remediation-row-ended').map((e) => e.key), [key]);
+    assert.equal(stored().policy.targets[key], 'observe', 'the file is as it was until the next change');
+  } finally { console.info = info; w.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('API tokens narrow their account: role, networks, expiry, and the account losing access', async () => {
   let now = Date.now();
   const w = await start(9920871, [{ id: 77, login: 'op', role: 'operator', networks: ['testnet'] }], { clock: () => now });
