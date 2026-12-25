@@ -628,8 +628,10 @@ api -X POST https://status.testnet.networks.dash.org/api/networks/devnet-x/keys 
 `keys` takes `voting`, `owner`, `collateral`, `operator`, `platformNode` (per
 validator) and `spork`, `payout`, `faucet` (one per devnet). The answer has
 `validators[]` with `<kind>PrivateKey` beside the addresses, and `networkKeys`.
-One read runs at a time: `429` means another is running, try again. `503` means the
-devnet is not idle or a node's identity did not verify.
+A body that is not understood is refused with `400`, never read as "all". `429` means
+that another read is running or that this address made six requests within a minute;
+wait the seconds in `Retry-After`. `503` means the devnet is not idle or a node's
+identity did not verify.
 
 Deploy `deploy/devnet-keys-compose.yml` with the same source image as web.
 Create `/srv/dash-status/key-access` owned by uid1000, mode0700; `deploy/deploy.sh`

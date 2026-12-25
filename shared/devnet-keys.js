@@ -15,8 +15,11 @@ export function devnetKeysFor(settings, user, network) {
   return user.grant.devnetKeys === true && memberOf(settings, user, network) && operatorFor(settings, { id: user.id }, network);
 }
 
-// { keys, nodes }, each null for "all". Throws a message fit for the caller.
-export function keySelection(body) {
+// { keys, nodes }, each null for "all". Throws a message fit for the caller. A
+// request that is not understood is refused: read as "all", a misspelled field
+// would hand every key to a caller that asked for one kind.
+export function keySelection(body = {}) {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((k) => k !== 'keys' && k !== 'nodes')) throw new Error('the body is a JSON object with keys, nodes, both or neither');
   const list = (value, name, ok) => {
     if (value === undefined || value === null) return null; // null: this function's own answer, checked again by the key service
     if (!Array.isArray(value) || !value.length || value.length > 100 || !value.every((v) => typeof v === 'string' && ok(v))) throw new Error(name);

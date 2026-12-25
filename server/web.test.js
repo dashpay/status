@@ -782,6 +782,32 @@ test('private devnet keys: every admin token reads them, one stored before the g
   } finally { w.close(); }
 });
 
+test('private devnet keys: a request that is not understood is refused, never read as every key', async () => {
+  let reads = 0;
+  const open = async () => {
+    const w = await start(9920871, [], { keyReader: async () => { reads++; return {}; } });
+    writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' } }));
+    const { token } = await issueToken(w, await w.login(), { label: 'admin', role: 'admin' });
+    return { w, send: (body, type) => fetch(`${w.base}/api/networks/devnet-sakura/keys`, { method: 'POST', body, headers: { authorization: `Bearer ${token}`, ...(type ? { 'content-type': type } : {}) } }) };
+  };
+  const a = await open(), b = await open();
+  try {
+    const voting = '{"keys":["voting"]}';
+    // What curl -d sends without a header, then plain text and none at all.
+    for (const type of ['application/x-www-form-urlencoded', 'text/plain', 'application/octet-stream']) {
+      const r = await a.send(voting, type); assert.equal(r.status, 400, type); assert.match((await r.json()).error, /application\/json/);
+    }
+    for (const body of ['{"key":["voting"]}', '["voting"]', '{"keys":["voting"],"node":["v1"]}']) assert.equal((await a.send(body, 'application/json')).status, 400, body);
+    assert.equal(reads, 0);
+    const limited = await a.send('{}', 'application/json');
+    assert.equal(limited.status, 429); assert.match((await limited.json()).error, /six/); assert.ok(limited.headers.get('retry-after'));
+    // Nothing sent and an empty object are every key, as the page asks for it.
+    assert.equal((await b.send(undefined)).status, 200);
+    assert.equal((await b.send('{}', 'application/json')).status, 200);
+    assert.equal(reads, 2);
+  } finally { a.w.close(); b.w.close(); }
+});
+
 test('private devnet keys: a token revoked while the keys are read gets none', async () => {
   let revoke;
   const w = await start(9920871, [], { keyReader: async () => { await revoke(); return { fixturePrivateKey: 'fixture-only' }; } });

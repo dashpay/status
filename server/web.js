@@ -463,11 +463,13 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     if (req.bot && !req.bot.user.grant.devnetKeys) return res.status(403).json({ error: 'This API token was not issued with access to private devnet keys; that needs a signed-in account or a token that has it' });
     next();
   }, requireKeys, csrf,
-    rateLimit({ windowMs: 60_000, limit: 6, standardHeaders: true, legacyHeaders: false }), async (req, res) => {
+    rateLimit({ windowMs: 60_000, limit: 6, standardHeaders: true, legacyHeaders: false, message: { error: 'At most six key requests a minute; try again after Retry-After seconds' } }), async (req, res) => {
       const n = settings.networks.find(x => x.name === req.params.name);
       if (!n || n.kind !== 'dashnet' || n.chainType !== 'devnet' || !/^devnet-[a-z0-9-]+$/.test(n.name)) return res.status(404).json({ error: 'Keys are available for managed devnets only' });
       res.set({ 'Cache-Control': 'private, no-store', 'Pragma': 'no-cache' }); res.vary('Cookie'); res.vary('Authorization');
       let want;
+      // A body the JSON parser passed over (another content type) is not an empty one.
+      if (req.body === undefined && (Number(req.get('content-length')) > 0 || req.get('transfer-encoding'))) return res.status(400).json({ error: 'Send the body as Content-Type: application/json' });
       try { want = keySelection(req.body); } catch (e) { return res.status(400).json({ error: e.message }); }
       try {
         const result = await keyReader(keySocket, n.name, req.session.user, want);
