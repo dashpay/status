@@ -133,8 +133,14 @@ export async function explorerCheck(url, { chainType, seen = {}, maxLag = 10 } =
     if (site.status !== 200) return failed(`explorer site HTTP ${site.status}`);
     const api = new URL('/status', url); api.hostname = `api.${api.hostname}`;
     const r = await fetchImpl(api, { redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
-    if (r.status !== 200) { await r.body?.cancel(); return failed(`explorer API /status HTTP ${r.status}`); }
-    const v = await r.json();
+    // The API answers 503 with its usual body whenever its indexer is more than
+    // one block behind its node, and a busy chain keeps it there for minutes
+    // (testnet, 2026-12-11: a block every 1.5 s). How far behind is too far is
+    // `maxLag`, judged below, so a 503 that carries both heights is read like a
+    // 200; one that does not is the failure it was.
+    if (r.status !== 200 && r.status !== 503) { await r.body?.cancel(); return failed(`explorer API /status HTTP ${r.status}`); }
+    const v = r.status === 503 ? await r.json().catch(() => null) : await r.json();
+    if (r.status === 503 && !(blockHeight(v?.api) && blockHeight(v?.tenderdash))) return failed('explorer API /status HTTP 503');
     const chain = typeof v?.network === 'string' ? v.network.slice(0, 64) : null;
     if (!chain || PLATFORM_CHAINS[chainType]?.test(chain) === false || (seen.chainId && chain !== seen.chainId)) return failed(`explorer on chain "${chain ?? 'unknown'}"`);
     const indexed = blockHeight(v.api), tip = blockHeight(v.tenderdash);
