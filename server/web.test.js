@@ -725,7 +725,7 @@ test('API tokens: an admin issues one; a bot queues and confirms operations with
   } finally { w.close(); }
 });
 
-test('private devnet keys: only a token issued for them, only on its devnets, only what it asks for', async () => {
+test('private devnet keys: an admin token or one issued for them, only on its devnets, only what it asks for', async () => {
   const seen = [];
   const w = await start(9920871, [], { keyReader: async (socket, network, user, want) => {
     seen.push({ network, want });
@@ -738,11 +738,11 @@ test('private devnet keys: only a token issued for them, only on its devnets, on
     writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' }, 'devnet-other': { status: 'ready' } }));
     const post = (call, network, body) => call(`/api/networks/${network}/keys`, { method: 'POST', ...(body ? { body: JSON.stringify(body) } : {}) });
     assert.equal((await issueToken(w, csrf, { label: 'x', role: 'viewer', networks: ['*'], devnetKeys: 'yes' })).status, 400);
-    const plain = await issueToken(w, csrf, { label: 'plain admin', role: 'admin' });
+    const plain = await issueToken(w, csrf, { label: 'plain operator', role: 'operator', networks: ['*'] });
     const qa = await issueToken(w, csrf, { label: 'qa', role: 'viewer', networks: ['devnet-sakura', 'testnet'], devnetKeys: true });
     assert.deepEqual([plain.devnetKeys, qa.devnetKeys], [false, true]);
 
-    // An admin token without the grant, as every token issued before it existed, reads nothing.
+    // An operator token without the grant, as every one issued before it existed, reads nothing.
     const refused = await post(bot(w, plain.token), 'devnet-sakura');
     assert.equal(refused.status, 403); assert.match((await refused.json()).error, /not issued with access/);
     const call = bot(w, qa.token);
@@ -765,6 +765,23 @@ test('private devnet keys: only a token issued for them, only on its devnets, on
   } finally { w.close(); }
 });
 
+test('private devnet keys: every admin token reads them, one stored before the grant existed too', async () => {
+  const seen = [];
+  const w = await start(9920871, [], { keyReader: async (socket, network, user, want) => { seen.push([network, want]); return { fixturePrivateKey: 'fixture-only' }; } });
+  try {
+    const csrf = await w.login();
+    writeFileSync(join(w.dataDir, 'devnets.json'), JSON.stringify({ 'devnet-sakura': { status: 'ready' } }));
+    const { id, token, devnetKeys } = await issueToken(w, csrf, { label: 'admin', role: 'admin' });
+    assert.equal(devnetKeys, true);
+    assert.ok(!('devnetKeys' in JSON.parse(readFileSync(join(w.dataDir, 'api-tokens.json'), 'utf8'))[id]), 'by its role, nothing extra is stored');
+    const call = bot(w, token);
+    assert.equal((await call('/api/networks/devnet-sakura/keys', { method: 'POST' })).status, 200);
+    assert.deepEqual(seen, [['devnet-sakura', { keys: null, nodes: null }]]);
+    for (const network of ['testnet', 'mainnet']) assert.equal((await call(`/api/networks/${network}/keys`, { method: 'POST' })).status, 404);
+    assert.equal(seen.length, 1);
+  } finally { w.close(); }
+});
+
 test('private devnet keys: a token revoked while the keys are read gets none', async () => {
   let revoke;
   const w = await start(9920871, [], { keyReader: async () => { await revoke(); return { fixturePrivateKey: 'fixture-only' }; } });
@@ -778,7 +795,7 @@ test('private devnet keys: a token revoked while the keys are read gets none', a
   } finally { w.close(); }
 });
 
-test('API tokens operate networks only: no settings, access, tokens, remediation or private keys', async () => {
+test('API tokens operate networks only: no settings, access, tokens or remediation', async () => {
   const w = await start();
   try {
     const csrf = await w.login();
@@ -791,7 +808,6 @@ test('API tokens operate networks only: no settings, access, tokens, remediation
       ['PUT', '/api/settings', { settings }], ['PUT', '/api/access/583231', { login: 'octocat', role: 'admin' }], ['DELETE', '/api/access/9920871'],
       ['GET', '/api/tokens'], ['POST', '/api/tokens', { label: 'more', role: 'admin' }], ['DELETE', '/api/tokens/00000000'],
       ['POST', '/api/remediation/dispatch', { enabled: true }], ['POST', '/api/ci/reporters', { label: 'h' }],
-      ['POST', '/api/networks/devnet-palmatum/keys'],
     ];
     for (const [method, path, body] of refused) {
       // Even with the admin's own cookie and CSRF value attached, a token request stays a token request.

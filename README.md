@@ -561,10 +561,10 @@ api -X POST https://status.testnet.networks.dash.org/api/ops/$id/confirm -d "{\"
   includes devnet lifecycle and Platform resets). They never change settings,
   access, tokens, remediation controls or CI reporters; those answer `403` and
   need a signed-in account.
-- A token reads **private devnet keys** only when it was issued with that box
-  ticked (`devnetKeys`), whatever its role, and only for devnets among its
-  networks. A `viewer` token on all networks with it reads the keys of every
-  devnet and changes nothing. Tokens issued before the box existed do not have it.
+- An `admin` token reads the **private keys of every devnet**. An `operator` or
+  `viewer` token reads them only when it was issued with that box ticked
+  (`devnetKeys`), and only for devnets among its networks. A `viewer` token on
+  all networks with it reads the keys of every devnet and changes nothing.
   See [Devnet operator keys](#devnet-operator-keys).
 - One exception in the settings: an `admin` token may change **the versions a new
   devnet starts with**, because it already picks each of them per devnet.
@@ -612,7 +612,7 @@ POST `/api/networks/:name/keys` with the existing session, same-origin and CSRF
 checks. Grants reload before and after retrieval. Mainnet/Testnet are excluded.
 The ordinary connection files and event stream never contain keys.
 
-A bot calls the same route with an API token issued for it (`devnetKeys`, above).
+A bot calls the same route with an API token that may read keys (above).
 Ask for the keys the job needs; an empty body is every key of the devnet, its
 spork key included. Write the answer to a file only the job reads, not to a log
 or an agent's conversation:

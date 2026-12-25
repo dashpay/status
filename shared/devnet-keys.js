@@ -6,9 +6,10 @@ export const NODE_KEYS = ['voting', 'owner', 'collateral', 'operator', 'platform
 export const NETWORK_KEYS = ['spork', 'payout', 'faucet'];
 export const KEY_KINDS = [...NODE_KEYS, ...NETWORK_KEYS];
 
-// A signed-in operator of the network, or an API token issued with `devnetKeys`
-// whose networks include it. The token's role is not asked for: a `viewer` token
-// can read keys and change nothing. Its account must still be an operator there.
+// A signed-in operator of the network, or an API token with `devnetKeys` whose
+// networks include it. Every admin token has it (server/api-tokens.js); another
+// role has it when it was issued so, and a `viewer` token can then read keys and
+// change nothing. The token's account must still be an operator there.
 export function devnetKeysFor(settings, user, network) {
   if (!user?.grant) return operatorFor(settings, user, network);
   return user.grant.devnetKeys === true && memberOf(settings, user, network) && operatorFor(settings, { id: user.id }, network);

@@ -8,8 +8,9 @@
 // account takes its tokens with it. Only the hash is stored; the token itself is
 // shown once, when issued. Tokens operate networks. They never manage access
 // or other tokens, and of the settings an admin token changes only the versions
-// a new devnet starts with (server/web.js). A token reads a devnet's private
-// keys only when it was issued with `devnetKeys` (shared/devnet-keys.js).
+// a new devnet starts with (server/web.js). An admin token reads a devnet's
+// private keys; any other only when it was issued with `devnetKeys`
+// (shared/devnet-keys.js).
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import { ROLES, readJSON, writeAtomic } from '../shared/settings.js';
@@ -28,7 +29,7 @@ export function createApiTokens({ dataDir, clock = Date.now }) {
   const path = join(dataDir, 'api-tokens.json');
   const all = () => readJSON(path, {});
   const save = (tokens) => writeAtomic(path, JSON.stringify(tokens, null, 1), 0o600);
-  const view = ([id, t]) => ({ id, label: t.label, owner: t.owner, role: t.role, networks: t.networks, devnetKeys: t.devnetKeys === true, createdAt: t.createdAt, expiresAt: t.expiresAt || null, lastUsedAt: t.lastUsedAt || null });
+  const view = ([id, t]) => ({ id, label: t.label, owner: t.owner, role: t.role, networks: t.networks, devnetKeys: t.role === 'admin' || t.devnetKeys === true, createdAt: t.createdAt, expiresAt: t.expiresAt || null, lastUsedAt: t.lastUsedAt || null });
 
   function issue(owner, { label, role, networks, expiresDays, devnetKeys } = {}) {
     if (!Number.isInteger(owner?.id) || typeof owner.login !== 'string') throw new Error('a token needs the account that issues it');

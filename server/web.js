@@ -454,7 +454,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     res.json({ facts, files: devnetFiles(facts) });
   });
   // Explicit, network-scoped operator action; never part of config or stream data.
-  // An API token needs the `devnetKeys` grant it was issued with, whatever its role.
+  // An API token needs `devnetKeys`: an admin token has it, another when issued so.
   const requireKeys = requireAccess(devnetKeysFor, 'Operator access required');
   app.post('/api/networks/:name/keys', (req, res, next) => {
     if (!settingsValid()) return res.status(503).json({ error: 'Key access settings unavailable' });
