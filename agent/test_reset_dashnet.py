@@ -281,5 +281,267 @@ class ResetTests(unittest.TestCase):
                 mod.run(['docker','compose','config'])
 
 
+NODE = 'validators-001'
+PLATFORM_SERVICES = ['drive_abci', 'drive_tenderdash', 'rs_dapi', 'gateway']
+LOCAL = {'llmq': {'instantSend': 'llmq_test_instantsend', 'dip0024QuorumsHeight': None}, 'chain': {'profile': None}}
+
+
+class PreparationCoreGuardTests(unittest.TestCase):
+    """release() and render() themselves, on a dashmate home in a temporary directory.
+
+    What stands in for the host: the helper (a function that migrates the options and
+    renders Core's files with fresh salts, as dashmate does), Compose (a service model
+    read from the home it is asked about), Core RPC and the container list. The guards
+    that keep Core as it is run unpatched: core_changes, the Compose comparison, the
+    walk over core/, normalized, core_compatibility_options and the fingerprints.
+    """
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.r = mod.Reset({'exec': '11111111-1111-4111-8111-111111111111', 'node': NODE, 'config': 'devnet-mezcal', 'anchorHeight': 123},
+                           root / 'host', root / 'state')
+        self.r.state.mkdir(parents=True)
+        self.options = None       # what the helper's migration does to the node's `core` options
+        self.rendered = None      # what the helper's render does to the stage, after Core's files
+        self.methods = {'getblockhash', 'getspecialtxes'}
+        users = {u: {'password': 'pw-' + u, 'whitelist': ['getblockhash'], 'lowPriority': False} for u in ['dapi', 'drive_consensus']}
+        users['dashnet'] = {'password': 'pw-dashnet', 'whitelist': None, 'lowPriority': False}
+        core = {'docker': {'image': 'dashpay/dashd:23'}, 'rpc': {'port': 20002, 'users': users},
+                'tor': {'enabled': True, 'control': {'password': 'torpw'}}, 'devnet': {'name': 'mezcal'}}
+        docker = lambda: {'docker': {'image': 'installed'}}
+        platform = {'drive': {'abci': {**docker(), 'epochTime': 3600}, 'tenderdash': {**docker(), 'genesis': {'initial_core_chain_locked_height': 100}}},
+                    'dapi': {'rsDapi': docker()}, 'gateway': docker()}
+        home = self.r.home
+        (home / NODE / 'core/tor').mkdir(parents=True)
+        (home / NODE / 'platform/drive/tenderdash').mkdir(parents=True)
+        mod.write(home / 'config.json', {'configFormatVersion': '5.2.0-dev.8', 'configs': {NODE: {'core': core, 'platform': platform}}})
+        self.core_files(home, 'aaaa')
+        mod.write(self.r.td / 'genesis.json', {'chain_id': 'dash-devnet-mezcal', 'initial_core_chain_locked_height': 100,
+                                               'consensus_params': {'version': {'app_version': '16'}}})
+        mod.write(self.r.td / 'node_key.json', {'id': 'node'})
+        mod.write(home / '_model.json', self.model())
+        mod.write(home / '.dashnet-compose.json', {'services': {s: {'labels': {'dashnet.config': 'unset'}} for s in ['core', 'core_tor', *PLATFORM_SERVICES]}})
+        self.label_live()
+        self.baseline = {'platform': {s: {} for s in PLATFORM_SERVICES}, 'epochTime': 3600, 'helper': 'helper-5.2.0-dev.1',
+                         'configHash': mod.digest(home / 'config.json')}
+
+    # -- the fixture -----------------------------------------------------------------
+
+    @staticmethod
+    def tor_hash(password):
+        salt, indicator = b'\x01' * 8, 0x60
+        count = (16 + (indicator & 15)) << ((indicator >> 4) + 6)
+        data = salt + password.encode()
+        whole, rest = divmod(count, len(data))
+        return '16:' + (salt + bytes([indicator]) + mod.hashlib.sha1(data * whole + data[:rest]).digest()).hex().upper()
+
+    def core_files(self, base, salt):
+        core = mod.read(base / 'config.json')['configs'][NODE]['core']
+        lines = ['# rendered by dashmate\n', 'server=1\n', 'deprecatedrpc=service\n']
+        for user, o in core['rpc']['users'].items():
+            lines.append('rpcauth=%s:%s$%s\n' % (user, salt, mod.hmac.new(salt.encode(), o['password'].encode(), mod.hashlib.sha256).hexdigest()))
+            if o.get('whitelist') is not None:
+                lines.append('rpcwhitelist=%s:%s\n' % (user, ','.join(o['whitelist'])))
+        lines += ['torpassword=%s\n' % core['tor']['control']['password'], 'devnet=%s\n' % core['devnet']['name'], '[devnet]\n', 'rpcport=%s\n' % core['rpc']['port']]
+        (base / NODE / 'core/dash.conf').write_text(''.join(lines))
+        (base / NODE / 'core/tor/torrc').write_text('DataDirectory /var/lib/tor\nHashedControlPassword %s\n' % self.tor_hash(core['tor']['control']['password']))
+
+    @staticmethod
+    def model(image='dashpay/dashd:23', command=('dashd',)):
+        services = {'core': {'image': image, 'command': list(command), 'labels': {},
+                             'volumes': [{'type': 'volume', 'source': 'core_data', 'target': '/home/dash'},
+                                         {'type': 'bind', 'source': '@HOME@/%s/core/dash.conf' % NODE, 'target': '/home/dash/.dashcore/dash.conf'}]},
+                    'core_tor': {'image': 'tor@sha256:pinned', 'labels': {}, 'network_mode': 'service:core',
+                                 'volumes': [{'type': 'bind', 'source': '@HOME@/%s/core/tor/torrc' % NODE, 'target': '/etc/tor/torrc'}]}}
+        for s in PLATFORM_SERVICES:
+            services[s] = {'image': 'platform-' + s, 'labels': {}, 'volumes': []}
+        return {'services': services}
+
+    @staticmethod
+    def compose(base, *args, override=True):
+        services = json.loads((base / '_model.json').read_text().replace('@HOME@', str(base)))['services']
+        if override:
+            for name, extra in mod.read(base / '.dashnet-compose.json')['services'].items():
+                if name in services:
+                    services[name]['labels'].update(extra.get('labels', {}))
+        return json.dumps({'services': services})
+
+    def label_live(self):
+        """The fingerprint labels the live containers carry, by the algorithm render() uses."""
+        home, doc = self.r.home, mod.read(self.r.home / 'config.json')
+        services, labels = json.loads(self.compose(home))['services'], {}
+        for name in ['core', 'core_tor', *PLATFORM_SERVICES]:
+            model = json.loads(json.dumps(services[name])); model['labels'].pop('dashnet.config', None)
+            files = {}
+            for mount in model['volumes']:
+                source = Path(mount['source'])
+                if mount['type'] == 'bind' and source.is_relative_to(home):
+                    files[str(source.relative_to(home))] = mod.hashlib.sha256(self.r.normalized(source, source.read_bytes(), doc)).hexdigest()
+            entry = [model, files] + ([labels['core']] if name == 'core_tor' else [])
+            labels[name] = mod.hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+        overrides = mod.read(home / '.dashnet-compose.json')
+        for name, value in labels.items():
+            overrides['services'][name]['labels']['dashnet.config'] = value
+        mod.write(home / '.dashnet-compose.json', overrides)
+
+    def helper(self, stage, action):
+        doc = mod.read(stage / 'config.json')
+        if action == 'migrate':
+            doc['configFormatVersion'] = '5.2.0-dev.10'
+            if self.options:
+                self.options(doc['configs'][NODE]['core'])
+            mod.write(stage / 'config.json', doc)
+            return
+        self.core_files(stage, 'bbbb')
+        genesis = mod.read(stage / NODE / 'platform/drive/tenderdash/genesis.json')
+        genesis['initial_core_chain_locked_height'] = doc['configs'][NODE]['platform']['drive']['tenderdash']['genesis']['initial_core_chain_locked_height']
+        mod.write(stage / NODE / 'platform/drive/tenderdash/genesis.json', genesis)
+        if self.rendered:
+            self.rendered(stage)
+
+    def rpc(self, method, *args):
+        self.assertEqual(method, 'help')
+        return '%s "arg"\n\nResult' % args[0] if args[0] in self.methods else 'help: unknown command: %s' % args[0]
+
+    def prepare(self, **q):
+        self.r.q.update(q)
+        images = {k: 'target-' + k for k in ['drive', 'dapi', 'tenderdash', 'gateway']} | {'helper': 'helper-5.2.0-dev.2'}
+        def no_run(*a, **k):
+            raise AssertionError('a host command was run: %r' % (a,))
+        with patch.object(self.r, 'helper', side_effect=self.helper), patch.object(self.r, 'compose', side_effect=self.compose), \
+             patch.object(self.r, 'rpc', side_effect=self.rpc), patch.object(self.r, 'owned', return_value={'core': {}, 'core_tor': {}}), \
+             patch.object(self.r, 'preserved'), patch.object(self.r, 'baseline_record', return_value=self.baseline), \
+             patch.object(self.r, 'desired', return_value=images), patch.object(mod.os, 'chown'), patch.object(mod, 'run', side_effect=no_run):
+            return self.r.render()
+
+    def refused(self, reason, **q):
+        (self.r.state / 'prepared.json').unlink(missing_ok=True)   # of an earlier, admitted preparation in the same test
+        with self.assertRaisesRegex(mod.Fail, reason):
+            self.prepare(**q)
+        self.assertFalse((self.r.state / 'prepared.json').exists(), 'a refused preparation leaves nothing to confirm')
+
+    # -- what is admitted ------------------------------------------------------------
+
+    def test_a_release_that_changes_nothing_for_core_is_prepared_with_core_unchanged(self):
+        checks = self.prepare()['checks']
+        self.assertEqual((checks['coreSectionUnchanged'], checks['coreOptions'], checks['coreMigration']), (True, [], []))
+        prepared = mod.read(self.r.state / 'prepared.json')
+        self.assertEqual(prepared['coreFiles'], [])
+        self.assertEqual((self.r.state / 'render' / NODE / 'core/dash.conf').read_bytes(), (self.r.home / NODE / 'core/dash.conf').read_bytes(),
+                         'the live dash.conf, salts included, is what a confirmed reset would install')
+
+    def test_an_option_the_release_adds_that_renders_nothing_is_prepared_and_named(self):
+        # devnet-mezcal, 2026-12-27: dashmate's config format 5.2.0-dev.10 adds `core.local`.
+        self.options = lambda core: core.update(local=LOCAL)
+        for q in [{}, {'requireUnchangedCore': True}]:
+            checks = self.prepare(**q)['checks']
+            self.assertEqual(checks['coreMigration'], [])
+            self.assertEqual(checks['coreOptions'], ['local'])
+            self.assertFalse(checks['coreSectionUnchanged'], 'the options did change; the review must not say they did not')
+            self.assertEqual(mod.read(self.r.state / 'prepared.json')['coreFiles'], [])
+        self.assertNotIn('local', mod.read(self.r.home / 'config.json')['configs'][NODE]['core'], 'preparation writes nothing into the live home')
+
+    def test_a_reviewed_whitelist_change_is_prepared_as_a_core_migration_beside_such_an_option(self):
+        def options(core):
+            core.update(local=LOCAL)
+            core['rpc']['users']['drive_consensus']['whitelist'] = ['getblockhash', 'getspecialtxes']
+        self.options = options
+        checks = self.prepare()['checks']
+        self.assertEqual(checks['coreMigration'], [{'user': 'drive_consensus', 'added': ['getspecialtxes'], 'removed': []}])
+        self.assertEqual(checks['coreOptions'], ['local', 'rpc'])
+        self.assertEqual(mod.read(self.r.state / 'prepared.json')['coreFiles'], [NODE + '/core/dash.conf'])
+        self.refused('Core migration forbidden', requireUnchangedCore=True)
+
+    # -- what is refused, and by which guard -----------------------------------------
+
+    def test_rpc_identities_and_credentials_are_refused_on_the_options(self):
+        cases = {'RPC credentials': lambda core: core['rpc']['users']['dapi'].update(password='other'),
+                 'RPC identities': lambda core: core['rpc']['users'].update(intruder={'password': 'x', 'whitelist': ['stop']}),
+                 'invalid release RPC whitelist': lambda core: core['rpc']['users']['dapi'].update(whitelist=['getblockhash', 'stop; reindex']),
+                 'unavailable Core method': lambda core: core['rpc']['users']['dapi'].update(whitelist=['getblockhash', 'not_in_this_core'])}
+        for reason, options in cases.items():
+            with self.subTest(reason):
+                self.options = options
+                self.refused(reason)
+
+    def test_a_changed_core_compose_service_is_refused_whatever_the_options_say(self):
+        def bump(core):
+            core['docker']['image'] = 'dashpay/dashd:24'
+        cases = {'image follows the option': (bump, self.model(image='dashpay/dashd:24')),
+                 'image changes with no option': (None, self.model(image='dashpay/dashd:24')),
+                 'command gains an argument': (None, self.model(command=('dashd', '-reindex')))}
+        for name, (options, model) in cases.items():
+            with self.subTest(name):
+                self.options, self.rendered = options, lambda stage, model=model: mod.write(stage / '_model.json', model)
+                self.refused('changes Core Compose service')
+        tor = self.model(); tor['services']['core_tor']['image'] = 'tor@sha256:other'
+        self.options, self.rendered = None, lambda stage: mod.write(stage / '_model.json', tor)
+        self.refused('changes Core Compose service')
+
+    def test_core_options_that_reach_dash_conf_are_refused_on_the_rendered_file(self):
+        cases = {'chain': lambda core: core['devnet'].update(name='another-chain'),
+                 'rpc port': lambda core: core['rpc'].update(port=9998),
+                 'tor control password': lambda core: core['tor']['control'].update(password='other')}
+        for name, options in cases.items():
+            with self.subTest(name):
+                self.options = options
+                self.refused('preserved chain, data, credentials or network settings|tor-password-mismatch')
+
+    def test_a_changed_added_or_missing_file_of_core_is_refused_or_left_out(self):
+        def torrc(stage):
+            with open(stage / NODE / 'core/tor/torrc', 'a') as f:
+                f.write('ControlPort 0.0.0.0:9051\n')
+        self.rendered = torrc
+        self.refused('unexpected Core file migration')
+        self.rendered = lambda stage: (stage / NODE / 'core/tor/torrc').unlink()
+        self.refused('removed a preserved Core file')
+        def line(stage):
+            with open(stage / NODE / 'core/dash.conf', 'a') as f:
+                f.write('reindex=1\n')
+        self.rendered = line
+        self.refused('preserved chain, data, credentials or network settings')
+
+    def test_a_rendered_credential_that_is_not_the_configured_one_is_refused(self):
+        # The salts differ on every render, so the salted lines are compared by what they verify.
+        def rpcauth(stage):
+            path = stage / NODE / 'core/dash.conf'
+            other = 'rpcauth=dapi:cccc$%s\n' % mod.hmac.new(b'cccc', b'not-the-configured-password', mod.hashlib.sha256).hexdigest()
+            path.write_text(''.join(other if line.startswith('rpcauth=dapi:') else line for line in path.read_text().splitlines(keepends=True)))
+        self.rendered = rpcauth
+        self.refused('rpcauth-mismatch')
+        self.rendered = lambda stage: (stage / NODE / 'core/tor/torrc').write_text(
+            'DataDirectory /var/lib/tor\nHashedControlPassword %s\n' % self.tor_hash('not-the-configured-password'))
+        self.refused('tor-password-mismatch')
+
+    def test_a_core_fingerprint_other_than_the_live_label_is_refused(self):
+        overrides = mod.read(self.r.home / '.dashnet-compose.json')
+        overrides['services']['core']['labels']['dashnet.config'] = 'made-by-another-recipe'
+        mod.write(self.r.home / '.dashnet-compose.json', overrides)
+        self.baseline['configHash'] = mod.digest(self.r.home / 'config.json')
+        self.refused('preserved Core fingerprint differs')
+
+    def test_core_restart_puts_only_the_reviewed_whitelist_into_the_live_options(self):
+        def options(core):
+            core.update(local=LOCAL)
+            core['rpc']['users']['drive_consensus']['whitelist'] = ['getblockhash', 'getspecialtxes']
+        self.options = options
+        self.prepare()
+        self.assertIn('local', mod.read(self.r.state / 'render/config.json')['configs'][NODE]['core'])
+        before = mod.read(self.r.home / 'config.json')
+        mod.write(self.r.state / 'wipe-started.json', {})
+        mod.write(self.r.state / 'baseline.json', {'journal': {'preservation': {'coreConfig': 'old'}}, 'preserve': {}})
+        owned = {name: {'Id': 'old-' + name, 'State': {'Running': True}, 'Config': {'Labels': {'dashnet.config': 'old'}}} for name in ['core', 'core_tor']}
+        with patch.object(self.r, 'preserved'), patch.object(self.r, 'migration_guard'), patch.object(self.r, 'owned_optional', return_value=owned), \
+             patch.object(self.r, 'compose'), patch.object(mod.os, 'chown'), patch.object(mod, 'run'):
+            self.assertTrue(self.r.core_restart()['restarted'])
+        after = mod.read(self.r.home / 'config.json')
+        self.assertEqual(after['configs'][NODE]['core']['rpc']['users']['drive_consensus']['whitelist'], ['getblockhash', 'getspecialtxes'])
+        self.assertIn('rpcwhitelist=drive_consensus:getblockhash,getspecialtxes', (self.r.home / NODE / 'core/dash.conf').read_text())
+        after['configs'][NODE]['core']['rpc']['users']['drive_consensus']['whitelist'] = ['getblockhash']
+        self.assertEqual(after, before, 'the live config keeps its own format: nothing else of the staged Core options is written before apply()')
+
+
 if __name__ == '__main__':
     unittest.main()
