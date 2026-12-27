@@ -136,8 +136,9 @@ RPC users and their passwords must stay as they are. `requireUnchangedCore` forb
 Core migration (a changed `dash.conf`, a restart), not an option that renders nothing.
 A reset onto Platform 5.2 from an earlier line is read as dashnet reads it: when Compose
 may pull (`pull_policy`, which 5.2 sets on every service) is no part of what Core runs
-with; fingerprint labels are compared and written in the form the devnet's own are in
-(dashnet's recipes before `79f69fec` counted `pull_policy`, the later ones leave it out);
+with; Core's fingerprint label is compared in the form it is in and kept (dashnet's
+recipes before `79f69fec` counted `pull_policy`, the later ones leave it out), and the
+Platform services, which a reset creates anew, get the form dashnet writes now;
 and the rendered genesis may carry `app_state`, which must be exactly the first protocol
 version its own `app_version` names. A selected PV is also written to dashmate's
 `initialProtocolVersion` option where the helper's migration put one, because 5.2 writes

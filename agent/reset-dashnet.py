@@ -710,6 +710,10 @@ class Reset:
         # had, so a reset that selects another PV has to say it there as well,
         # or the new chain starts at the old one. render() checks the result.
         tenderdash = c['platform']['drive']['tenderdash']
+        # dashnet copies a started chain's genesis into the stored one, `app_state`
+        # included, and dashmate renders a stored `app_state` as it stands. The
+        # new chain's is to be written afresh from the version selected here.
+        tenderdash['genesis'].pop('app_state', None)
         version = ((tenderdash['genesis'].get('consensus_params') or {}).get('version') or {}).get('app_version')
         if 'initialProtocolVersion' in tenderdash and isinstance(version, str) and re.fullmatch('[1-9][0-9]*', version):
             tenderdash['initialProtocolVersion'] = int(version)
@@ -786,17 +790,21 @@ class Reset:
         # #54, #55). Its recipes since 79f69fec leave `pull_policy` out. The
         # recipe before them counted it, so a devnet that recipe created on
         # Platform 5.2 carries labels that count it, and dashnet reads those as
-        # the same configuration (Worker.holds). The reset reads which form a
-        # devnet's labels are in and compares and writes in that form, so
-        # Core, which is not recreated, keeps the label it has.
-        fingerprints = self.fingerprints(stage, services, selection, doc, pull_policy=self.counts_pull_policy(live, selection))
-        for name in selection:
-            overrides['services'][name]['labels']['dashnet.config'] = fingerprints[name]
+        # the same configuration (Worker.holds). So does the reset: Core, which
+        # is not recreated, is compared in the form its label is in and keeps
+        # that label. The Platform services are created anew and get the form
+        # dashnet writes now, as does Core when a migration recreates it.
+        fingerprints = self.fingerprints(stage, services, selection, doc)
         need(not self.q.get('requireUnchangedCore') or not release['coreMigration'], 'Core migration forbidden by reset preservation gate')
         if not release['coreMigration']:
+            recorded = (self.fingerprints(stage, services, selection, doc, pull_policy=True)
+                        if self.counts_pull_policy(live, selection) else fingerprints)
             for name in ['core', 'core_tor']:
                 if name in live:
-                    need(fingerprints[name] == live[name]['labels']['dashnet.config'], 'preserved Core fingerprint differs')
+                    need(recorded[name] == live[name]['labels']['dashnet.config'], 'preserved Core fingerprint differs')
+                    fingerprints[name] = recorded[name]
+        for name in selection:
+            overrides['services'][name]['labels']['dashnet.config'] = fingerprints[name]
         write(stage / '.dashnet-compose.json', overrides)
         self.preserved(b)
         write(self.state / 'prepared.json', {'anchor': self.q['anchorHeight'], 'genesisProtocolVersion': self.q.get('genesisProtocolVersion'), 'coreMigration': release['coreMigration'], 'coreFiles': core_files, 'coreFingerprints': {s: fingerprints[s] for s in ['core', 'core_tor'] if s in fingerprints}, 'images': self.desired(), 'platform': {s: {'image': services[s]['image']} for s in b['platform']}, 'files': {str(p.relative_to(stage)): digest(p) for p in stage.rglob('*') if p.is_file()}})
