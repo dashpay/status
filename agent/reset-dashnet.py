@@ -328,24 +328,37 @@ class Reset:
 
     @staticmethod
     def core_changes(before, after):
-        """Release-owned RPC access migrations; never credentials, chain or data.
+        """Release-owned RPC access migrations; never RPC identities or credentials.
 
         No UI/operator-supplied RPC permissions are accepted. These values come
         only from the selected immutable official helper's own migrations.
+
+        Only what the rendered output cannot show is judged on the options
+        here: who may call Core, with which secret, and what a new whitelist
+        asks of the running Core. Every other option under `core` is judged by
+        what it renders: render() refuses any difference in Core's and Tor's
+        Compose services and in every file of the live core/ directory beyond
+        the reviewed dash.conf compatibility lines. A helper migration that
+        adds or reshapes an option without changing anything Core runs with
+        (5.2's config format adds `core.local`, settings for local networks)
+        is therefore not a reason to refuse a reset. Such options reach the
+        live config with the rest of the target's config in apply(), never
+        before it; the review lists them as `coreOptions`.
         """
-        restored = copy.deepcopy(after)
+        rpc = after.get('rpc') if isinstance(after, dict) else None
+        new_users = rpc.get('users') if isinstance(rpc, dict) else None
         old_users = before['rpc']['users']
-        new_users = restored['rpc']['users']
-        need(set(old_users) == set(new_users), 'target release changes Core RPC identities')
+        need(isinstance(new_users, dict) and set(old_users) == set(new_users), 'target release changes Core RPC identities')
         changes = []
         for user, old in old_users.items():
-            previous, desired = old.get('whitelist'), new_users[user].get('whitelist')
+            new = new_users[user]
+            need(isinstance(new, dict) and type(new.get('password')) is type(old.get('password')) and new.get('password') == old.get('password'),
+                 'target release changes Core RPC credentials')
+            previous, desired = old.get('whitelist'), new.get('whitelist')
             if previous != desired:
                 need(isinstance(previous, list) and isinstance(desired, list) and desired and
                      all(isinstance(x, str) and re.fullmatch('[a-z][a-z0-9_]*', x) for x in desired), 'invalid release RPC whitelist migration')
                 changes.append({'user': user, 'added': sorted(set(desired) - set(previous)), 'removed': sorted(set(previous) - set(desired))})
-                new_users[user]['whitelist'] = previous
-        need(restored == before, 'target release changes preserved Core identity, image, credentials or non-RPC settings')
         return changes
 
     @staticmethod
@@ -485,7 +498,15 @@ class Reset:
         self.migration_guard(b, prepared)
         stage = self.state / 'render'
         doc = read(self.home / 'config.json')
-        doc['configs'][self.node]['core'] = read(stage / 'config.json')['configs'][self.node]['core']
+        # Only the reviewed RPC access enters the live options here. Whatever
+        # else the target helper's migration did to `core` belongs to the
+        # target's config format and arrives with the whole config in apply():
+        # a live config of the old format carrying new-format Core options is
+        # one neither helper is sure to read if the reset stops in between.
+        staged_users = read(stage / 'config.json')['configs'][self.node]['core']['rpc']['users']
+        for user, options in doc['configs'][self.node]['core']['rpc']['users'].items():
+            if options.get('whitelist') != staged_users[user].get('whitelist'):
+                options['whitelist'] = staged_users[user]['whitelist']
         overrides = read(self.home / '.dashnet-compose.json')
         for name, fingerprint in prepared['coreFingerprints'].items():
             overrides['services'][name]['labels']['dashnet.config'] = fingerprint
@@ -603,6 +624,10 @@ class Reset:
         current = read(self.home / 'config.json')['configs'][self.node]
         c = doc['configs'][self.node]
         migration = self.core_changes(current['core'], c['core'])
+        # For the review: which options under `core` the helper's migration
+        # touched. Whether any of it changes what Core runs with is render()'s.
+        core_options = sorted(k for k in set(current['core']) | set(c['core'])
+                              if (k in current['core']) != (k in c['core']) or current['core'].get(k) != c['core'].get(k))
         for change in migration:
             for method in change['added']:
                 help_text = self.rpc('help', method)
@@ -622,7 +647,7 @@ class Reset:
         raw = json.loads(self.compose(stage, 'config', '--format', 'json', override=False))['services']
         selection = set(raw) - {'dashmate_helper'}
         need(selection == set(b['platform']) | {'core', *(['core_tor'] if 'core_tor' in self.owned() else [])}, 'target release changes service selection')
-        return {'coreMigration': migration, 'sidecars': {s: raw[s]['image'] for s in selection if s in ['core_tor', 'gateway_rate_limiter', 'gateway_rate_limiter_redis']}}
+        return {'coreMigration': migration, 'coreOptions': core_options, 'sidecars': {s: raw[s]['image'] for s in selection if s in ['core_tor', 'gateway_rate_limiter', 'gateway_rate_limiter_redis']}}
 
     def render(self):
         release = self.release()
@@ -703,7 +728,10 @@ class Reset:
         write(stage / '.dashnet-compose.json', overrides)
         self.preserved(b)
         write(self.state / 'prepared.json', {'anchor': self.q['anchorHeight'], 'genesisProtocolVersion': self.q.get('genesisProtocolVersion'), 'coreMigration': release['coreMigration'], 'coreFiles': core_files, 'coreFingerprints': {s: fingerprints[s] for s in ['core', 'core_tor'] if s in fingerprints}, 'images': self.desired(), 'platform': {s: {'image': services[s]['image']} for s in b['platform']}, 'files': {str(p.relative_to(stage)): digest(p) for p in stage.rglob('*') if p.is_file()}})
-        return {'checks': {'coreSectionUnchanged': not bool(release['coreMigration']), 'coreChainPreserved': True, 'coreMigration': release['coreMigration'], 'nodeKeyUnchanged': True, 'genesisOnlyAnchorChanged': self.q.get('genesisProtocolVersion') is None, 'genesisProtocolVersion': int(new['consensus_params']['version']['app_version']),
+        # coreSectionUnchanged is about the options and says so exactly; with
+        # no coreMigration, what Core runs with is unchanged either way (the
+        # comparisons above), and coreOptions names what the release reshaped.
+        return {'checks': {'coreSectionUnchanged': not release['coreMigration'] and not release.get('coreOptions'), 'coreOptions': release.get('coreOptions', []), 'coreChainPreserved': True, 'coreMigration': release['coreMigration'], 'nodeKeyUnchanged': True, 'genesisOnlyAnchorChanged': self.q.get('genesisProtocolVersion') is None, 'genesisProtocolVersion': int(new['consensus_params']['version']['app_version']),
                            'anchor': self.q['anchorHeight'], 'epochTime': b['epochTime'], 'epochEnv': b['epochTime'], 'genesisChainId': new['chain_id']}, 'images': self.desired(), 'rendered': ['Target release Platform configuration and Compose templates', 'dashnet reset anchor and identity record']}
 
     def prewipe(self):
