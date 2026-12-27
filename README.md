@@ -133,7 +133,15 @@ reshapes without changing any of those does not refuse a reset, and the review n
 it (`coreOptions`; "Core config unchanged" is then not claimed). Such an option enters
 the live config with the target's whole config when the reset is applied, not before.
 RPC users and their passwords must stay as they are. `requireUnchangedCore` forbids a
-Core migration (a changed `dash.conf`, a restart), not an option that renders nothing. After withdrawing Platform, the controller migrates
+Core migration (a changed `dash.conf`, a restart), not an option that renders nothing.
+A reset onto Platform 5.2 from an earlier line is read as dashnet reads it: when Compose
+may pull (`pull_policy`, which 5.2 sets on every service) is no part of what Core runs
+with; fingerprint labels are compared and written in the form the devnet's own are in
+(dashnet's recipes before `79f69fec` counted `pull_policy`, the later ones leave it out);
+and the rendered genesis may carry `app_state`, which must be exactly the first protocol
+version its own `app_version` names. A selected PV is also written to dashmate's
+`initialProtocolVersion` option where the helper's migration put one, because 5.2 writes
+`app_state` from that option, and `app_state` is what Drive reads under Tenderdash 3. After withdrawing Platform, the controller migrates
 affected Core/Tor services together (up to 32 validators per batch), preserving Core image, chain, data
 mounts, credentials and identities. Mining pauses only in a quiet DKG window and
 stays paused across restart and fleet READY/sync checks, then resumes before final quorum-link verification so block production can drive convergence; an independent 15-minute

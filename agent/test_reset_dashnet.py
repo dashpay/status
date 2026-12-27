@@ -318,8 +318,10 @@ class PreparationCoreGuardTests(unittest.TestCase):
         core = {'docker': {'image': 'dashpay/dashd:23'}, 'rpc': {'port': 20002, 'users': users},
                 'tor': {'enabled': True, 'control': {'password': 'torpw'}}, 'devnet': {'name': 'mezcal'}}
         docker = lambda: {'docker': {'image': 'installed'}}
-        platform = {'drive': {'abci': {**docker(), 'epochTime': 3600}, 'tenderdash': {**docker(), 'genesis': {'initial_core_chain_locked_height': 100}}},
+        genesis = {'initial_core_chain_locked_height': 100, 'consensus_params': {'version': {'app_version': '16'}}}
+        platform = {'drive': {'abci': {**docker(), 'epochTime': 3600}, 'tenderdash': {**docker(), 'genesis': genesis}},
                     'dapi': {'rsDapi': docker()}, 'gateway': docker()}
+        self.platform52 = False   # the target helper is Platform 5.2's: pull_policy on every service, app_state in the genesis
         home = self.r.home
         (home / NODE / 'core/tor').mkdir(parents=True)
         (home / NODE / 'platform/drive/tenderdash').mkdir(parents=True)
@@ -356,7 +358,7 @@ class PreparationCoreGuardTests(unittest.TestCase):
         (base / NODE / 'core/tor/torrc').write_text('DataDirectory /var/lib/tor\nHashedControlPassword %s\n' % self.tor_hash(core['tor']['control']['password']))
 
     @staticmethod
-    def model(image='dashpay/dashd:23', command=('dashd',)):
+    def model(image='dashpay/dashd:23', command=('dashd',), pull_policy=None):
         services = {'core': {'image': image, 'command': list(command), 'labels': {},
                              'volumes': [{'type': 'volume', 'source': 'core_data', 'target': '/home/dash'},
                                          {'type': 'bind', 'source': '@HOME@/%s/core/dash.conf' % NODE, 'target': '/home/dash/.dashcore/dash.conf'}]},
@@ -364,7 +366,15 @@ class PreparationCoreGuardTests(unittest.TestCase):
                                  'volumes': [{'type': 'bind', 'source': '@HOME@/%s/core/tor/torrc' % NODE, 'target': '/etc/tor/torrc'}]}}
         for s in PLATFORM_SERVICES:
             services[s] = {'image': 'platform-' + s, 'labels': {}, 'volumes': []}
+        if pull_policy:   # Platform 5.2's compose files say it on every service
+            for service in services.values():
+                service['pull_policy'] = pull_policy
         return {'services': services}
+
+    @staticmethod
+    def app_state(version):
+        """As dashmate writes it from 5.2.0-dev.1 on: base64 of JSON.stringify({version: 1, initial_protocol_version})."""
+        return mod.base64.b64encode(json.dumps({'version': 1, 'initial_protocol_version': version}, separators=(',', ':')).encode()).decode()
 
     @staticmethod
     def compose(base, *args, override=True):
@@ -375,35 +385,72 @@ class PreparationCoreGuardTests(unittest.TestCase):
                     services[name]['labels'].update(extra.get('labels', {}))
         return json.dumps({'services': services})
 
-    def label_live(self):
-        """The fingerprint labels the live containers carry, by the algorithm render() uses."""
-        home, doc = self.r.home, mod.read(self.r.home / 'config.json')
-        services, labels = json.loads(self.compose(home))['services'], {}
+    def engine_labels(self, base, counting=False):
+        """dashnet's fingerprints of the home in `base`, written out here on its own
+        (Worker.fingerprints): plain, or counting `pull_policy` as its recipes before 79f69fec did."""
+        home, doc = self.r.home, mod.read(base / 'config.json')
+        services = json.loads(self.compose(base).replace(str(base), str(home)))['services']
+        labels = {}
         for name in ['core', 'core_tor', *PLATFORM_SERVICES]:
             model = json.loads(json.dumps(services[name])); model['labels'].pop('dashnet.config', None)
+            if not counting:
+                model.pop('pull_policy', None)
             files = {}
             for mount in model['volumes']:
                 source = Path(mount['source'])
                 if mount['type'] == 'bind' and source.is_relative_to(home):
-                    files[str(source.relative_to(home))] = mod.hashlib.sha256(self.r.normalized(source, source.read_bytes(), doc)).hexdigest()
+                    path = base / source.relative_to(home)
+                    files[str(source.relative_to(home))] = mod.hashlib.sha256(self.r.normalized(path, path.read_bytes(), doc)).hexdigest()
             entry = [model, files] + ([labels['core']] if name == 'core_tor' else [])
             labels[name] = mod.hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+        return labels
+
+    def label_live(self, counting=False):
+        """Gives the live home the fingerprint labels dashnet recorded for it."""
+        home = self.r.home
         overrides = mod.read(home / '.dashnet-compose.json')
-        for name, value in labels.items():
+        for name, value in self.engine_labels(home, counting).items():
             overrides['services'][name]['labels']['dashnet.config'] = value
         mod.write(home / '.dashnet-compose.json', overrides)
 
+    def live_on_platform52(self, counting, pinned=None):
+        """The live home as Platform 5.2 rendered it, with labels in one of dashnet's two forms.
+        pinned: the first protocol version dashmate's migration wrote into the options (a devnet that came from 5.1)."""
+        home = self.r.home
+        mod.write(home / '_model.json', self.model(pull_policy='never'))
+        genesis = mod.read(self.r.td / 'genesis.json')
+        genesis['app_state'] = self.app_state(int(genesis['consensus_params']['version']['app_version']))
+        mod.write(self.r.td / 'genesis.json', genesis)
+        if pinned:
+            doc = mod.read(home / 'config.json')
+            doc['configs'][NODE]['platform']['drive']['tenderdash']['initialProtocolVersion'] = pinned
+            mod.write(home / 'config.json', doc)
+            self.baseline['configHash'] = mod.digest(home / 'config.json')
+        self.label_live(counting)
+        self.platform52 = True
+
     def helper(self, stage, action):
         doc = mod.read(stage / 'config.json')
+        tenderdash = doc['configs'][NODE]['platform']['drive']['tenderdash']
         if action == 'migrate':
             doc['configFormatVersion'] = '5.2.0-dev.10'
+            # Migration 5.2.0-dev.4 pins a devnet's first protocol version to the one its genesis has. It runs
+            # once, when a home comes from an earlier format: a home 5.2 created never gets the option.
+            if self.platform52 and 'pull_policy' not in json.loads((self.r.home / '_model.json').read_text())['services']['core']:
+                tenderdash.setdefault('initialProtocolVersion', int(tenderdash['genesis']['consensus_params']['version']['app_version']))
             if self.options:
                 self.options(doc['configs'][NODE]['core'])
             mod.write(stage / 'config.json', doc)
             return
         self.core_files(stage, 'bbbb')
         genesis = mod.read(stage / NODE / 'platform/drive/tenderdash/genesis.json')
-        genesis['initial_core_chain_locked_height'] = doc['configs'][NODE]['platform']['drive']['tenderdash']['genesis']['initial_core_chain_locked_height']
+        genesis['initial_core_chain_locked_height'] = tenderdash['genesis']['initial_core_chain_locked_height']
+        genesis['consensus_params']['version']['app_version'] = tenderdash['genesis']['consensus_params']['version']['app_version']
+        genesis.pop('app_state', None)
+        if self.platform52:
+            # getEffectiveInitialProtocolVersion: the option when it is set, else the genesis app_version.
+            genesis['app_state'] = self.app_state(tenderdash.get('initialProtocolVersion', int(genesis['consensus_params']['version']['app_version'])))
+            mod.write(stage / '_model.json', self.model(pull_policy='never'))
         mod.write(stage / NODE / 'platform/drive/tenderdash/genesis.json', genesis)
         if self.rendered:
             self.rendered(stage)
@@ -532,6 +579,105 @@ class PreparationCoreGuardTests(unittest.TestCase):
         mod.write(self.r.home / '.dashnet-compose.json', overrides)
         self.baseline['configHash'] = mod.digest(self.r.home / 'config.json')
         self.refused('preserved Core fingerprint differs')
+
+    # -- a reset onto Platform 5.2 ---------------------------------------------------
+    # Its compose files say `pull_policy: never` on every service, and its dashmate writes the first
+    # protocol version into the genesis `app_state`. dashnet takes both (dash-network-go #54, #55).
+
+    def staged(self):
+        stage = self.r.state / 'render'
+        labels = {s: v['labels']['dashnet.config'] for s, v in mod.read(stage / '.dashnet-compose.json')['services'].items()}
+        return (labels, mod.read(stage / NODE / 'platform/drive/tenderdash/genesis.json'),
+                mod.read(stage / 'config.json')['configs'][NODE]['platform']['drive']['tenderdash'])
+
+    def live_labels(self):
+        return {s: v['labels']['dashnet.config'] for s, v in mod.read(self.r.home / '.dashnet-compose.json')['services'].items()}
+
+    def test_a_reset_from_platform_5_1_onto_5_2_is_prepared_with_core_as_it_is(self):
+        self.platform52 = True
+        checks = self.prepare()['checks']
+        labels, genesis, tenderdash = self.staged()
+        self.assertEqual((checks['coreMigration'], checks['genesisProtocolVersion']), ([], 16))
+        self.assertEqual(mod.read(self.r.state / 'prepared.json')['coreFiles'], [])
+        self.assertEqual({s: labels[s] for s in ['core', 'core_tor']}, {s: self.live_labels()[s] for s in ['core', 'core_tor']},
+                         'Core is not recreated and keeps its label')
+        self.assertEqual(labels, self.engine_labels(self.r.state / 'render'), 'every label is the one dashnet computes for this render')
+        self.assertEqual(genesis['app_state'], self.app_state(16))
+        self.assertEqual(tenderdash['initialProtocolVersion'], 16)
+
+    def test_a_reset_onto_5_2_that_selects_a_protocol_version_starts_the_chain_at_it(self):
+        # dashmate's migration pins the option to the version the chain had; app_state follows the option.
+        self.platform52 = True
+        checks = self.prepare(genesisProtocolVersion=17)['checks']
+        labels, genesis, tenderdash = self.staged()
+        self.assertEqual((checks['genesisProtocolVersion'], genesis['consensus_params']['version']['app_version']), (17, '17'))
+        self.assertEqual(genesis['app_state'], self.app_state(17), 'Drive reads the first version here under Tenderdash 3')
+        self.assertEqual(tenderdash['initialProtocolVersion'], 17)
+
+    def test_a_devnet_that_came_from_5_1_and_one_created_on_5_2_both_take_a_selected_version(self):
+        self.live_on_platform52(counting=False, pinned=16)   # upgraded from 5.1: the option is there, and says 16
+        self.prepare(genesisProtocolVersion=17)
+        labels, genesis, tenderdash = self.staged()
+        self.assertEqual((genesis['app_state'], tenderdash['initialProtocolVersion']), (self.app_state(17), 17))
+        self.assertEqual({s: labels[s] for s in ['core', 'core_tor']}, {s: self.live_labels()[s] for s in ['core', 'core_tor']})
+
+    def test_a_devnet_created_on_5_2_takes_a_selected_version_without_the_option(self):
+        self.live_on_platform52(counting=False)
+        self.prepare(genesisProtocolVersion=17)
+        labels, genesis, tenderdash = self.staged()
+        self.assertEqual(genesis['app_state'], self.app_state(17))
+        self.assertNotIn('initialProtocolVersion', tenderdash, 'an option the helper did not put there is not invented')
+
+    def test_fingerprint_labels_in_either_of_dashnets_forms_are_kept_in_that_form(self):
+        for counting in [True, False]:
+            with self.subTest(counting=counting):
+                self.live_on_platform52(counting)
+                self.assertEqual(self.engine_labels(self.r.home, True) == self.engine_labels(self.r.home, False), False)
+                self.prepare()
+                labels, _, _ = self.staged()
+                self.assertEqual({s: labels[s] for s in ['core', 'core_tor']}, {s: self.live_labels()[s] for s in ['core', 'core_tor']})
+                self.assertEqual(labels, self.engine_labels(self.r.state / 'render', counting))
+
+    def test_on_5_2_a_core_service_that_differs_in_more_than_pull_policy_is_still_refused(self):
+        self.platform52 = True
+        self.rendered = lambda stage: mod.write(stage / '_model.json', self.model(pull_policy='never', command=('dashd', '-reindex')))
+        self.refused('changes Core Compose service')
+        self.live_on_platform52(counting=False)
+        overrides = mod.read(self.r.home / '.dashnet-compose.json')
+        overrides['services']['core']['labels']['dashnet.config'] = self.engine_labels(self.r.home, True)['core_tor']   # neither form of Core
+        mod.write(self.r.home / '.dashnet-compose.json', overrides)
+        self.rendered = None
+        self.refused('preserved Core fingerprint differs')
+
+    def test_an_app_state_that_is_not_the_first_version_of_its_genesis_is_refused(self):
+        self.platform52 = True
+        def app_state(value):
+            def rendered(stage):
+                path = stage / NODE / 'platform/drive/tenderdash/genesis.json'
+                genesis = mod.read(path); genesis['app_state'] = value
+                mod.write(path, genesis)
+            return rendered
+        extra = mod.base64.b64encode(b'{"version":1,"initial_protocol_version":16,"more":true}').decode()
+        for value in [self.app_state(15), self.app_state(1), extra, '', 'not base64', None, 16]:
+            with self.subTest(value=value):
+                self.rendered = app_state(value)
+                self.refused('app_state is not the first protocol version')
+
+    def test_a_release_that_drops_the_app_state_of_a_live_genesis_is_refused(self):
+        self.live_on_platform52(counting=False)
+        self.platform52 = False   # a helper from before 5.2: no app_state, no pull_policy
+        self.refused('app_state is not the first protocol version')
+
+    def test_a_genesis_or_node_key_that_changes_beyond_the_reviewed_fields_is_refused(self):
+        def chain(stage):
+            path = stage / NODE / 'platform/drive/tenderdash/genesis.json'
+            genesis = mod.read(path); genesis['chain_id'] = 'dash-devnet-another'
+            mod.write(path, genesis)
+        for platform52 in [False, True]:
+            self.platform52, self.rendered = platform52, chain
+            self.refused('genesis changed beyond reviewed anchor/protocol')
+        self.rendered = lambda stage: mod.write(stage / NODE / 'platform/drive/tenderdash/node_key.json', {'id': 'another node'})
+        self.refused('node identity changed')
 
     def test_core_restart_puts_only_the_reviewed_whitelist_into_the_live_options(self):
         def options(core):

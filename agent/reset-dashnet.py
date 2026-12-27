@@ -92,6 +92,69 @@ class Reset:
             genesis['consensus_params']['version']['app_version'] = str(version)
         return genesis
 
+    def genesis_app_state(self, old, new):
+        """Whether the rendered genesis names its first protocol version as dashmate does.
+
+        Tenderdash 3 no longer hands Drive the genesis `app_version`, so from
+        Platform 5.2.0-dev.1 on dashmate writes a devnet's first protocol
+        version into `app_state` as well, taking it from that `app_version`;
+        Drive reads it at InitChain, which a reset makes it run again. So a
+        rendered `app_state` is never compared with the live one (a 5.1 genesis
+        has none; a reset that selects another PV changes it): it has to be
+        exactly the version the rendered `app_version` names. A release that
+        renders none is fine where the live genesis has none either.
+        """
+        if 'app_state' not in new:
+            return 'app_state' not in old
+        try:
+            version = new['consensus_params']['version']['app_version']
+            state = base64.b64decode(new['app_state'], validate=True)
+        except (KeyError, TypeError, ValueError):
+            return False
+        return (isinstance(version, str) and re.fullmatch('[1-9][0-9]*', version) is not None
+                and state == b'{"version":1,"initial_protocol_version":%d}' % int(version))
+
+    def fingerprints(self, base, services, selection, config, pull_policy=False):
+        """dashnet's fingerprint of what each service runs with (Worker.fingerprints).
+
+        With pull_policy, as its recipes before 79f69fec recorded it."""
+        out = {}
+        ssl = self.config / 'platform/gateway/ssl'
+        for name in selection:
+            model = copy.deepcopy(services[name])
+            (model.get('labels') or {}).pop('dashnet.config', None)
+            if not pull_policy:
+                model.pop('pull_policy', None)
+            files = {}
+            for mount in model.get('volumes', []):
+                source = Path(mount.get('source') or '/')
+                if mount.get('type') == 'bind' and source.is_relative_to(self.home) and not source.is_relative_to(ssl):
+                    relative = source.relative_to(self.home)
+                    path = base / relative
+                    content = lambda p: hashlib.sha256(self.normalized(p, p.read_bytes(), config)).hexdigest()
+                    files[str(relative)] = ({str(p.relative_to(path)): content(p) for p in sorted(path.rglob('*')) if p.is_file()}
+                                            if path.is_dir() else content(path) if path.exists() else None)
+            entry = [model, files]
+            if name == 'core_tor':
+                entry.append(out['core'])
+            out[name] = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+        return out
+
+    def counts_pull_policy(self, live, selection):
+        """Whether this devnet's recorded fingerprints count `pull_policy`.
+
+        Read from Core's label and the live home: true only when the label is
+        the counting form of what runs and not the plain one. A home whose
+        services set no `pull_policy` (every release before Platform 5.2) has
+        one form only."""
+        if 'core' not in live or live['core'].get('pull_policy') is None:
+            return False
+        config = read(self.home / 'config.json')
+        label = (live['core'].get('labels') or {}).get('dashnet.config')
+        names = [s for s in selection if s in live]
+        return (label == self.fingerprints(self.home, live, names, config, pull_policy=True)['core']
+                and label != self.fingerprints(self.home, live, names, config)['core'])
+
     def all_containers(self):
         ids = run(['docker', 'ps', '-aq']).split()
         return json.loads(run(['docker', 'inspect', *ids])) if ids else []
@@ -640,6 +703,16 @@ class Reset:
         c['platform']['drive']['abci']['epochTime'] = b['epochTime']
         c['platform']['drive']['tenderdash']['genesis']['initial_core_chain_locked_height'] = self.q['anchorHeight']
         self.genesis_protocol(c['platform']['drive']['tenderdash']['genesis'])
+        # From Platform 5.2 on dashmate has an option of its own for a devnet's
+        # first protocol version, and writes the genesis `app_state` (what Drive
+        # reads at InitChain under Tenderdash 3) from it before it looks at
+        # `app_version`. Its migration pins the option to the version the chain
+        # had, so a reset that selects another PV has to say it there as well,
+        # or the new chain starts at the old one. render() checks the result.
+        tenderdash = c['platform']['drive']['tenderdash']
+        version = ((tenderdash['genesis'].get('consensus_params') or {}).get('version') or {}).get('app_version')
+        if 'initialProtocolVersion' in tenderdash and isinstance(version, str) and re.fullmatch('[1-9][0-9]*', version):
+            tenderdash['initialProtocolVersion'] = int(version)
         write(stage / 'config.json', doc)
         self.helper(stage, 'render')
         need(read(stage / 'config.json') == doc, 'renderer changed configured target')
@@ -660,7 +733,9 @@ class Reset:
         old, new = read(self.td / 'genesis.json'), read(stage / rel / 'genesis.json')
         old['initial_core_chain_locked_height'] = self.q['anchorHeight']
         self.genesis_protocol(old)
-        need(old == new, 'genesis changed beyond reviewed anchor/protocol')
+        need(self.genesis_app_state(old, new), 'genesis app_state is not the first protocol version of its own app_version')
+        need({k: v for k, v in old.items() if k != 'app_state'} == {k: v for k, v in new.items() if k != 'app_state'},
+             'genesis changed beyond reviewed anchor/protocol')
         need(digest(self.td / 'node_key.json') == digest(stage / rel / 'node_key.json'), 'node identity changed')
         # Hashes use dashnet's exact Platform service/content fingerprint
         # algorithm; migrate Core/Tor fingerprints only for reviewed compatibility changes.
@@ -673,9 +748,15 @@ class Reset:
         write(stage / '.dashnet-compose.json', overrides)
         services = json.loads(self.compose(stage, 'config', '--format', 'json').replace(str(stage), str(self.home)))['services']
         live = json.loads(self.compose(self.home, 'config', '--format', 'json'))['services']
+        # When Compose may pull is no part of what a service runs with, and
+        # Compose leaves it out of its own configuration hash, so it recreates
+        # nothing for it. Platform 5.2 sets `pull_policy: never` on every
+        # service and no earlier release sets it; dashnet starts everything
+        # with --pull never either way and leaves it out of its fingerprints.
+        runs = lambda service: {k: v for k, v in service.items() if k != 'pull_policy'}
         for name in ['core', 'core_tor']:
             if name in live:
-                need(services[name] == live[name], 'target release changes Core Compose service')
+                need(runs(services[name]) == runs(live[name]), 'target release changes Core Compose service')
         # Keep salted credentials byte-identical; only the target release's
         # reviewed compatibility lines may change in Core's config.
         core_files = []
@@ -701,24 +782,15 @@ class Reset:
                 else:
                     rendered.write_bytes(path.read_bytes())
         selection = [s for s in ['core', 'core_tor', *b['platform']] if s in services]
-        fingerprints = {}
+        # dashnet records a fingerprint in one of two forms (dash-network-go
+        # #54, #55). Its recipes since 79f69fec leave `pull_policy` out. The
+        # recipe before them counted it, so a devnet that recipe created on
+        # Platform 5.2 carries labels that count it, and dashnet reads those as
+        # the same configuration (Worker.holds). The reset reads which form a
+        # devnet's labels are in and compares and writes in that form, so
+        # Core, which is not recreated, keeps the label it has.
+        fingerprints = self.fingerprints(stage, services, selection, doc, pull_policy=self.counts_pull_policy(live, selection))
         for name in selection:
-            model = copy.deepcopy(services[name])
-            (model.get('labels') or {}).pop('dashnet.config', None)
-            files = {}
-            ssl = self.config / 'platform/gateway/ssl'
-            for mount in model.get('volumes', []):
-                source = Path(mount.get('source') or '/')
-                if mount.get('type') == 'bind' and source.is_relative_to(self.home) and not source.is_relative_to(ssl):
-                    relative = source.relative_to(self.home)
-                    path = stage / relative
-                    content = lambda p: hashlib.sha256(self.normalized(p, p.read_bytes(), doc)).hexdigest()
-                    files[str(relative)] = ({str(p.relative_to(path)): content(p) for p in sorted(path.rglob('*')) if p.is_file()}
-                                            if path.is_dir() else content(path) if path.exists() else None)
-            entry = [model, files]
-            if name == 'core_tor':
-                entry.append(fingerprints['core'])
-            fingerprints[name] = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
             overrides['services'][name]['labels']['dashnet.config'] = fingerprints[name]
         need(not self.q.get('requireUnchangedCore') or not release['coreMigration'], 'Core migration forbidden by reset preservation gate')
         if not release['coreMigration']:
