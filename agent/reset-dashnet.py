@@ -328,24 +328,32 @@ class Reset:
 
     @staticmethod
     def core_changes(before, after):
-        """Release-owned RPC access migrations; never credentials, chain or data.
+        """Release-owned RPC access migrations; never RPC identities or credentials.
 
         No UI/operator-supplied RPC permissions are accepted. These values come
         only from the selected immutable official helper's own migrations.
+
+        Only what the rendered output cannot show is judged on the options
+        here: who may call Core, with which secret, and what a new whitelist
+        asks of the running Core. Every other option under `core` is judged by
+        what it renders: render() refuses any difference in Core's and Tor's
+        Compose services and in every file under core/ beyond the reviewed
+        dash.conf compatibility lines. A helper migration that adds or
+        reshapes an option without changing anything Core runs with (5.2's
+        config format adds `core.local`, settings for local networks) is
+        therefore not a reason to refuse a reset.
         """
-        restored = copy.deepcopy(after)
-        old_users = before['rpc']['users']
-        new_users = restored['rpc']['users']
-        need(set(old_users) == set(new_users), 'target release changes Core RPC identities')
+        old_users, new_users = before['rpc']['users'], (after.get('rpc') or {}).get('users')
+        need(isinstance(new_users, dict) and set(old_users) == set(new_users), 'target release changes Core RPC identities')
         changes = []
         for user, old in old_users.items():
-            previous, desired = old.get('whitelist'), new_users[user].get('whitelist')
+            new = new_users[user]
+            need(isinstance(new, dict) and new.get('password') == old.get('password'), 'target release changes Core RPC credentials')
+            previous, desired = old.get('whitelist'), new.get('whitelist')
             if previous != desired:
                 need(isinstance(previous, list) and isinstance(desired, list) and desired and
                      all(isinstance(x, str) and re.fullmatch('[a-z][a-z0-9_]*', x) for x in desired), 'invalid release RPC whitelist migration')
                 changes.append({'user': user, 'added': sorted(set(desired) - set(previous)), 'removed': sorted(set(previous) - set(desired))})
-                new_users[user]['whitelist'] = previous
-        need(restored == before, 'target release changes preserved Core identity, image, credentials or non-RPC settings')
         return changes
 
     @staticmethod

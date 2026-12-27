@@ -126,7 +126,10 @@ explicitly selected; epoch settings are preserved. Preparation resolves immutabl
 architecture-specific pins, stages the target release and canaries every validator.
 Preparation binds the exact validator instance IDs and addresses to the deployment
 plan and uses the target helper in an isolated copy of each dashmate home. Release-required Core RPC access and compatibility migrations are included in the
-same review/confirmation. After withdrawing Platform, the controller migrates
+same review/confirmation. Whether a release would change Core is decided on what it
+renders (Core's and Tor's Compose services and every file under `core/`), not on the
+helper's option tree: an option a config migration adds or reshapes without changing
+any of those does not refuse a reset. RPC users and their passwords must stay as they are. After withdrawing Platform, the controller migrates
 affected Core/Tor services together (up to 32 validators per batch), preserving Core image, chain, data
 mounts, credentials and identities. Mining pauses only in a quiet DKG window and
 stays paused across restart and fleet READY/sync checks, then resumes before final quorum-link verification so block production can drive convergence; an independent 15-minute

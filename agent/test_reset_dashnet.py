@@ -114,22 +114,52 @@ class ResetTests(unittest.TestCase):
         after = json.loads(json.dumps(before))
         after['rpc']['users']['drive_consensus']['whitelist'].append('getspecialtxes')
         self.assertEqual(mod.Reset.core_changes(before, after), [{'user':'drive_consensus','added':['getspecialtxes'],'removed':[]}])
-        for path, value in [('password','changed'), ('whitelist', None)]:
+        for path, value, reason in [('password','changed','RPC credentials'), ('whitelist', None, 'whitelist migration'),
+                                    ('whitelist', [], 'whitelist migration'), ('whitelist', ['getblockhash; stop'], 'whitelist migration')]:
             broken = json.loads(json.dumps(after))
             broken['rpc']['users']['drive_consensus'][path] = value
-            with self.assertRaises(mod.Fail):
+            with self.assertRaisesRegex(mod.Fail, reason):
                 mod.Reset.core_changes(before, broken)
+        for users in [{}, {'drive_consensus': before['rpc']['users']['drive_consensus'], 'intruder': {'password':'x', 'whitelist':['stop']}},
+                      {'renamed': before['rpc']['users']['drive_consensus']}, None]:
+            broken = json.loads(json.dumps(after))
+            broken['rpc']['users'] = users
+            with self.assertRaisesRegex(mod.Fail, 'RPC identities'):
+                mod.Reset.core_changes(before, broken)
+        for broken in [{}, {'rpc': None}, {'rpc': {}}]:
+            with self.assertRaisesRegex(mod.Fail, 'RPC identities'):
+                mod.Reset.core_changes(before, broken)
+
+    def test_release_options_that_render_nothing_for_core_do_not_refuse_a_reset(self):
+        # dashmate's config format 5.2.0-dev.10 adds this block to every config
+        # (`options.core.local ??= base.getStored('core.local')`). It is for
+        # local networks; nothing Core runs with on a devnet or testnet changes.
+        before = {'rpc': {'users': {'drive_consensus': {'password':'test-only', 'whitelist':['getblockhash'], 'lowPriority': False}}},
+                  'docker': {'image':'pinned-core'}, 'devnet': {'name':'sakura'}}
+        after = json.loads(json.dumps(before))
+        after['local'] = {'llmq': {'instantSend': 'llmq_test_instantsend', 'dip0024QuorumsHeight': None,
+                                   'params': {'test': None, 'testInstantSend': None, 'testV17': None, 'testDip0024': None, 'testPlatform': None}},
+                          'chain': {'profile': None, 'coreVersion': None, 'imageId': None}}
+        self.assertEqual(mod.Reset.core_changes(before, after), [])
+        self.assertNotIn('local', before, 'the options under comparison are not modified')
+        # The options are not where a change to what Core runs with is judged:
+        # render() compares Core's Compose service and every file under core/.
         after['devnet']['name'] = 'different-chain'
-        with self.assertRaisesRegex(mod.Fail, 'preserved Core identity'):
-            mod.Reset.core_changes(before, after)
+        after['docker']['image'] = 'another-core'
+        self.assertEqual(mod.Reset.core_changes(before, after), [])
+        after['rpc']['users']['drive_consensus']['whitelist'].append('getspecialtxes')
+        self.assertEqual(mod.Reset.core_changes(before, after), [{'user':'drive_consensus','added':['getspecialtxes'],'removed':[]}])
 
     def test_template_rpc_compatibility_flags_migrate_without_relaxing_data_or_auth_guards(self):
-        before = b'datadir=/data\nrpcauth=user:verified\nrpcwhitelist=drive:getblockhash\n'
+        before = b'datadir=/data\ndevnet=sakura\nrpcauth=user:verified\nrpcwhitelist=drive:getblockhash\n'
         after = before + b'# Release compatibility\ndeprecatedrpc=masternode_list_v0\n'
         self.assertEqual(mod.Reset.core_compatibility_options(before, after), [{'option':'deprecatedrpc','added':['masternode_list_v0'],'removed':[]}])
-        for setting in [b'datadir=/different', b'rpcpassword=changed', b'rpcbind=0.0.0.0', b'reindex=1']:
+        for setting in [b'datadir=/different', b'rpcpassword=changed', b'rpcbind=0.0.0.0', b'reindex=1', b'llmqinstantsend=llmq_test_instantsend']:
             with self.assertRaisesRegex(mod.Fail, 'preserved chain, data, credentials'):
                 mod.Reset.core_compatibility_options(before, after + setting + b'\n')
+        for was, now in [(b'devnet=sakura', b'devnet=different-chain'), (b'datadir=/data\n', b''), (b'rpcauth=user:verified', b'rpcauth=user:other')]:
+            with self.assertRaisesRegex(mod.Fail, 'preserved chain, data, credentials'):
+                mod.Reset.core_compatibility_options(before, after.replace(was, now))
 
     def test_core_migration_changes_only_reviewed_config_keeps_data_and_resumes(self):
         node = self.r.node
