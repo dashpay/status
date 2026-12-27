@@ -626,7 +626,8 @@ class Reset:
         migration = self.core_changes(current['core'], c['core'])
         # For the review: which options under `core` the helper's migration
         # touched. Whether any of it changes what Core runs with is render()'s.
-        core_options = sorted(k for k in set(current['core']) | set(c['core']) if current['core'].get(k) != c['core'].get(k))
+        core_options = sorted(k for k in set(current['core']) | set(c['core'])
+                              if (k in current['core']) != (k in c['core']) or current['core'].get(k) != c['core'].get(k))
         for change in migration:
             for method in change['added']:
                 help_text = self.rpc('help', method)

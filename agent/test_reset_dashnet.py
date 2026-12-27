@@ -126,9 +126,16 @@ class ResetTests(unittest.TestCase):
             broken['rpc']['users'] = users
             with self.assertRaisesRegex(mod.Fail, 'RPC identities'):
                 mod.Reset.core_changes(before, broken)
-        for broken in [{}, {'rpc': None}, {'rpc': {}}]:
+        for broken in [{}, {'rpc': None}, {'rpc': {}}, {'rpc': []}, None, [], 'core']:
             with self.assertRaisesRegex(mod.Fail, 'RPC identities'):
                 mod.Reset.core_changes(before, broken)
+        for entry in [None, [], 'test-only']:
+            with self.assertRaisesRegex(mod.Fail, 'RPC credentials'):
+                mod.Reset.core_changes(before, {'rpc': {'users': {'drive_consensus': entry}}})
+        # Equal in Python, not the same secret: 1 == True.
+        numeric = {'rpc': {'users': {'u': {'password': 1, 'whitelist': ['getblockhash']}}}}
+        with self.assertRaisesRegex(mod.Fail, 'RPC credentials'):
+            mod.Reset.core_changes(numeric, {'rpc': {'users': {'u': {'password': True, 'whitelist': ['getblockhash']}}}})
 
     def test_release_options_that_render_nothing_for_core_do_not_refuse_a_reset(self):
         # dashmate's config format 5.2.0-dev.10 adds this block to every config
@@ -442,6 +449,10 @@ class PreparationCoreGuardTests(unittest.TestCase):
             self.assertFalse(checks['coreSectionUnchanged'], 'the options did change; the review must not say they did not')
             self.assertEqual(mod.read(self.r.state / 'prepared.json')['coreFiles'], [])
         self.assertNotIn('local', mod.read(self.r.home / 'config.json')['configs'][NODE]['core'], 'preparation writes nothing into the live home')
+        # An option that arrives with no value is a changed option too.
+        self.options = lambda core: core.update(addedEmpty=None)
+        checks = self.prepare()['checks']
+        self.assertEqual((checks['coreOptions'], checks['coreSectionUnchanged']), (['addedEmpty'], False))
 
     def test_a_reviewed_whitelist_change_is_prepared_as_a_core_migration_beside_such_an_option(self):
         def options(core):
@@ -489,7 +500,7 @@ class PreparationCoreGuardTests(unittest.TestCase):
                 self.options = options
                 self.refused('preserved chain, data, credentials or network settings|tor-password-mismatch')
 
-    def test_a_changed_added_or_missing_file_of_core_is_refused_or_left_out(self):
+    def test_a_changed_or_missing_file_of_core_and_an_added_dash_conf_line_are_refused(self):
         def torrc(stage):
             with open(stage / NODE / 'core/tor/torrc', 'a') as f:
                 f.write('ControlPort 0.0.0.0:9051\n')
