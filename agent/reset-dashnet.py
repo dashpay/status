@@ -2,7 +2,9 @@
 """Platform-only reset of a dashnet-owned dashmate deployment.
 
 Renders the reviewed target release before wiping; the controller owns the
-fenced dashnet journal transition. Epoch settings are preserved; genesis PV can be selected explicitly. Only the two chain-data volumes are
+fenced dashnet journal transition. Epoch settings are preserved; genesis PV, a
+witness retention and the validators that prune witness sidecars can be
+selected explicitly. Only the two chain-data volumes are
 removed; Core, Tor, logs, certificates and all non-Platform containers stay.
 """
 import base64
@@ -24,6 +26,31 @@ import time
 PLATFORM = ['drive_abci', 'drive_tenderdash', 'rs_dapi', 'gateway',
             'gateway_rate_limiter', 'gateway_rate_limiter_metrics', 'gateway_rate_limiter_redis']
 DATA_MOUNTS = {'drive_abci': '/var/lib/dash/rs-drive-abci/db', 'drive_tenderdash': '/tenderdash'}
+
+# Protocol version 16 brought Tenderdash's consensus version 3 (witness sidecars).
+FULL_GENESIS_PV = 16
+
+
+def full_consensus_params(app_version, witness_retention):
+    """A devnet's complete consensus version 3 parameters, but for the retention.
+
+    Drive keeps the genesis values only when the genesis states consensus version
+    3 with every group; from any other genesis it installs its compiled set, whose
+    retention is 100,000 blocks. These are that set's values for a devnet on
+    protocol version 16 (activation_consensus_params in drive-abci), and what
+    /consensus_params answers on one. They are not the values of an ordinary
+    genesis: its block.max_bytes, for one, is twice as large."""
+    return {
+        'block': {'max_bytes': '1048576', 'max_gas': '57631392000', 'max_witness_bytes': '1048576',
+                  'witness_retention': str(witness_retention)},
+        'evidence': {'max_age_num_blocks': '100000', 'max_age_duration': '172800000000000', 'max_bytes': '0'},
+        'validator': {'pub_key_types': ['bls12381'], 'threshold': 0},
+        'version': {'app_version': app_version, 'consensus': '3'},
+        'synchrony': {'precision': '1000000000', 'message_delay': '70000000000'},
+        'timeout': {'propose': '50000000000', 'propose_delta': '5000000000', 'vote': '10000000000', 'vote_delta': '1000000000',
+                    'proposer_heartbeat': '1000000000', 'proposer_silence': '5000000000'},
+        'abci': {'recheck_tx': True},
+    }
 
 
 def tor_hash_matches(spec, password):
@@ -90,7 +117,29 @@ class Reset:
         if version is not None:
             need(type(version) is int and 1 <= version <= 0xffffffff, 'invalid Platform version (PV)')
             genesis['consensus_params']['version']['app_version'] = str(version)
+        retention = self.q.get('witnessRetention')
+        if retention is not None:
+            need(type(retention) is int and 1 <= retention <= 1000000, 'invalid witness retention')
+            genesis['consensus_params'] = full_consensus_params(genesis['consensus_params']['version']['app_version'], retention)
+        # Without a new retention a full genesis is carried over as it stands.
+        # Drive refuses one whose consensus version is not its protocol version's,
+        # and would do so only after the wipe.
+        stated = genesis['consensus_params']['version']
+        need(stated.get('consensus') is None or int(stated['app_version']) >= FULL_GENESIS_PV,
+             f'a genesis with a witness retention needs Platform version (PV) {FULL_GENESIS_PV} or later')
         return genesis
+
+    def prunes(self):
+        """Whether this validator is to prune witness sidecars; None keeps its setting."""
+        names = self.q.get('sidecarPruning')
+        if names is None:
+            return None
+        need(isinstance(names, list) and all(isinstance(n, str) for n in names), 'invalid sidecar pruning selection')
+        return self.node in names
+
+    def selected(self):
+        """What the operator chose beyond images and anchor; the review binds it."""
+        return {k: self.q.get(k) for k in ['genesisProtocolVersion', 'witnessRetention', 'sidecarPruning']}
 
     def genesis_app_state(self, old, new):
         """Whether the rendered genesis names its first protocol version as dashmate does.
@@ -717,6 +766,9 @@ class Reset:
         version = ((tenderdash['genesis'].get('consensus_params') or {}).get('version') or {}).get('app_version')
         if 'initialProtocolVersion' in tenderdash and isinstance(version, str) and re.fullmatch('[1-9][0-9]*', version):
             tenderdash['initialProtocolVersion'] = int(version)
+        if self.prunes() is not None:
+            need('sidecarPruning' in (tenderdash.get('storage') or {}), 'target release has no sidecar pruning option')
+            tenderdash['storage'].update(sidecarPruning=self.prunes(), sidecarRetention=0)
         write(stage / 'config.json', doc)
         self.helper(stage, 'render')
         need(read(stage / 'config.json') == doc, 'renderer changed configured target')
@@ -741,6 +793,10 @@ class Reset:
         need({k: v for k, v in old.items() if k != 'app_state'} == {k: v for k, v in new.items() if k != 'app_state'},
              'genesis changed beyond reviewed anchor/protocol')
         need(digest(self.td / 'node_key.json') == digest(stage / rel / 'node_key.json'), 'node identity changed')
+        if self.prunes() is not None:
+            lines = (stage / rel / 'config.toml').read_text().splitlines()
+            need(f'sidecar-pruning = {str(self.prunes()).lower()}' in lines and 'sidecar-retention = 0' in lines,
+                 'rendered sidecar pruning differs from the selection')
         # Hashes use dashnet's exact Platform service/content fingerprint
         # algorithm; migrate Core/Tor fingerprints only for reviewed compatibility changes.
         overrides = read(stage / '.dashnet-compose.json')
@@ -807,12 +863,13 @@ class Reset:
             overrides['services'][name]['labels']['dashnet.config'] = fingerprints[name]
         write(stage / '.dashnet-compose.json', overrides)
         self.preserved(b)
-        write(self.state / 'prepared.json', {'anchor': self.q['anchorHeight'], 'genesisProtocolVersion': self.q.get('genesisProtocolVersion'), 'coreMigration': release['coreMigration'], 'coreFiles': core_files, 'coreFingerprints': {s: fingerprints[s] for s in ['core', 'core_tor'] if s in fingerprints}, 'images': self.desired(), 'platform': {s: {'image': services[s]['image']} for s in b['platform']}, 'files': {str(p.relative_to(stage)): digest(p) for p in stage.rglob('*') if p.is_file()}})
+        write(self.state / 'prepared.json', {'anchor': self.q['anchorHeight'], **self.selected(), 'coreMigration': release['coreMigration'], 'coreFiles': core_files, 'coreFingerprints': {s: fingerprints[s] for s in ['core', 'core_tor'] if s in fingerprints}, 'images': self.desired(), 'platform': {s: {'image': services[s]['image']} for s in b['platform']}, 'files': {str(p.relative_to(stage)): digest(p) for p in stage.rglob('*') if p.is_file()}})
         # coreSectionUnchanged is about the options and says so exactly; with
         # no coreMigration, what Core runs with is unchanged either way (the
         # comparisons above), and coreOptions names what the release reshaped.
-        return {'checks': {'coreSectionUnchanged': not release['coreMigration'] and not release.get('coreOptions'), 'coreOptions': release.get('coreOptions', []), 'coreChainPreserved': True, 'coreMigration': release['coreMigration'], 'nodeKeyUnchanged': True, 'genesisOnlyAnchorChanged': self.q.get('genesisProtocolVersion') is None, 'genesisProtocolVersion': int(new['consensus_params']['version']['app_version']),
-                           'anchor': self.q['anchorHeight'], 'epochTime': b['epochTime'], 'epochEnv': b['epochTime'], 'genesisChainId': new['chain_id']}, 'images': self.desired(), 'rendered': ['Target release Platform configuration and Compose templates', 'dashnet reset anchor and identity record']}
+        return {'checks': {'coreSectionUnchanged': not release['coreMigration'] and not release.get('coreOptions'), 'coreOptions': release.get('coreOptions', []), 'coreChainPreserved': True, 'coreMigration': release['coreMigration'], 'nodeKeyUnchanged': True, 'genesisOnlyAnchorChanged': self.q.get('genesisProtocolVersion') is None and self.q.get('witnessRetention') is None, 'genesisProtocolVersion': int(new['consensus_params']['version']['app_version']),
+                           'anchor': self.q['anchorHeight'], 'epochTime': b['epochTime'], 'epochEnv': b['epochTime'], 'genesisChainId': new['chain_id'],
+                           'witnessRetention': new['consensus_params'].get('block', {}).get('witness_retention'), 'sidecarPruning': self.prunes()}, 'images': self.desired(), 'rendered': ['Target release Platform configuration and Compose templates', 'dashnet reset anchor and identity record']}
 
     def prewipe(self):
         b = self.baseline_record()
@@ -824,6 +881,7 @@ class Reset:
         prepared = read(self.state / 'prepared.json')
         need(not self.q.get('requireUnchangedCore') or not prepared.get('coreMigration'), 'Core migration forbidden by reset preservation gate')
         need(prepared.get('genesisProtocolVersion', self.q.get('genesisProtocolVersion')) == self.q.get('genesisProtocolVersion'), 'reviewed Platform version changed')
+        need(all(prepared.get(k) == v for k, v in self.selected().items() if k != 'genesisProtocolVersion'), 'reviewed witness settings changed')
         need(prepared['images'] == self.desired(), 'reviewed target images changed')
         for rel, value in prepared['files'].items():
             need(digest(self.state / 'render' / rel) == value, 'prepared files changed')
@@ -860,6 +918,7 @@ class Reset:
         prepared = read(self.state / 'prepared.json')
         need(not prepared.get('coreMigration') or (self.state / 'baseline-effective.json').exists(), 'required Core migration has not completed')
         need(prepared.get('genesisProtocolVersion', self.q.get('genesisProtocolVersion')) == self.q.get('genesisProtocolVersion'), 'reviewed Platform version changed')
+        need(all(prepared.get(k) == v for k, v in self.selected().items() if k != 'genesisProtocolVersion'), 'reviewed witness settings changed')
         need(prepared['anchor'] == self.q['anchorHeight'], 'prepared anchor changed')
         for rel, value in prepared['files'].items():
             need(digest(stage / rel) == value, 'prepared files changed')
@@ -925,6 +984,14 @@ class Reset:
         genesis = read(self.td / 'genesis.json')
         need(genesis == self.genesis_protocol(copy.deepcopy(genesis)), 'wrong reset Platform version')
         need(genesis['initial_core_chain_locked_height'] == self.q['anchorHeight'], 'wrong reset anchor')
+        if self.q.get('witnessRetention') is not None:
+            # What the chain runs with, not what its genesis says: Drive may
+            # replace the parameters at InitChain, and did for every ordinary genesis.
+            answer = json.loads(run(['nsenter','-t',str(td['State']['Pid']),'-n','curl','-fsS','--max-time','5','http://127.0.0.1:26657/consensus_params']))
+            params = answer.get('result', answer)['consensus_params']
+            expected = full_consensus_params(None, self.q['witnessRetention'])
+            del expected['version']['app_version']
+            need(params == expected, 'the chain does not run with the selected consensus parameters')
         env = dict(x.split('=',1) for x in owned['drive_abci']['Config']['Env'] if '=' in x)
         cfg_epoch = read(self.home / 'config.json')['configs'][self.node]['platform']['drive']['abci']['epochTime']
         parsed = run(['docker', 'exec', owned['drive_abci']['Id'], 'drive-abci', 'config'], timeout=60)

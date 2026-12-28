@@ -462,6 +462,7 @@ class PreparationCoreGuardTests(unittest.TestCase):
                 tenderdash.setdefault('initialProtocolVersion', int(stored['consensus_params']['version']['app_version']))
             if self.platform52:
                 doc['configFormatVersion'] = '5.2.0-dev.10'
+                tenderdash.setdefault('storage', {'sidecarPruning': False, 'sidecarRetention': 0})
             if self.options:
                 self.options(doc['configs'][NODE]['core'])
             mod.write(stage / 'config.json', doc)
@@ -475,6 +476,9 @@ class PreparationCoreGuardTests(unittest.TestCase):
             if 'app_state' not in stored:
                 genesis['app_state'] = self.app_state(tenderdash.get('initialProtocolVersion', int(stored['consensus_params']['version']['app_version'])))
             mod.write(stage / '_model.json', self.model(pull_policy='never'))
+            storage = tenderdash.get('storage', {})
+            (stage / NODE / 'platform/drive/tenderdash/config.toml').write_text('# Keep all witness sidecars unless pruning is enabled.\nsidecar-pruning = %s\n\nsidecar-retention = %d\n' % (
+                str(storage.get('sidecarPruning', False)).lower(), storage.get('sidecarRetention', 0)))
             (stage / NODE / 'platform/gateway/conf/envoy.yaml').write_text('listeners: as the target release renders them\n')
         (stage / NODE / 'platform/gateway/ssl/private.key').write_text('whatever a render leaves here is not what runs\n')
         mod.write(stage / NODE / 'platform/drive/tenderdash/genesis.json', genesis)
@@ -668,6 +672,85 @@ class PreparationCoreGuardTests(unittest.TestCase):
         del self.r.q['genesisProtocolVersion']
         self.prepare()
         self.assertEqual(self.staged()[1]['app_state'], self.app_state(16), 'and without a selected version the chain starts where it did')
+
+    def test_a_witness_retention_starts_the_chain_from_a_full_version_3_genesis(self):
+        self.platform52 = True
+        checks = self.prepare(genesisProtocolVersion=16, witnessRetention=500, sidecarPruning=[])['checks']
+        _, genesis, tenderdash = self.staged()
+        # As /consensus_params answers on a devnet at protocol version 16 (devnet-mezcal, Platform 5.2.0-dev.2,
+        # 2026-12-28), but for the retention and the app_version Tenderdash does not repeat.
+        live = json.loads('{"block":{"max_bytes":"1048576","max_gas":"57631392000","max_witness_bytes":"1048576","witness_retention":"100000"},'
+                          '"evidence":{"max_age_num_blocks":"100000","max_age_duration":"172800000000000","max_bytes":"0"},'
+                          '"validator":{"pub_key_types":["bls12381"],"threshold":0},"version":{"consensus":"3"},'
+                          '"synchrony":{"precision":"1000000000","message_delay":"70000000000"},'
+                          '"timeout":{"propose":"50000000000","propose_delta":"5000000000","vote":"10000000000","vote_delta":"1000000000",'
+                          '"proposer_heartbeat":"1000000000","proposer_silence":"5000000000"},"abci":{"recheck_tx":true}}')
+        live['block']['witness_retention'] = '500'
+        live['version']['app_version'] = '16'
+        self.assertEqual(genesis['consensus_params'], live)
+        self.assertEqual(tenderdash['genesis']['consensus_params'], live, 'the stored genesis is what the next render writes')
+        self.assertEqual(genesis['app_state'], self.app_state(16))
+        before = mod.read(self.r.td / 'genesis.json')
+        self.assertEqual({k: v for k, v in genesis.items() if k not in ['consensus_params', 'app_state', 'initial_core_chain_locked_height']},
+                         {k: v for k, v in before.items() if k not in ['consensus_params', 'app_state', 'initial_core_chain_locked_height']})
+        self.assertEqual((checks['witnessRetention'], checks['genesisOnlyAnchorChanged'], checks['genesisProtocolVersion']), ('500', False, 16))
+        prepared = mod.read(self.r.state / 'prepared.json')
+        self.assertEqual({k: prepared[k] for k in ['genesisProtocolVersion', 'witnessRetention', 'sidecarPruning']},
+                         {'genesisProtocolVersion': 16, 'witnessRetention': 500, 'sidecarPruning': []})
+
+    def test_sidecar_pruning_is_on_for_the_named_validators_and_off_for_the_others(self):
+        self.platform52 = True
+        toml = self.r.state / 'render' / NODE / 'platform/drive/tenderdash/config.toml'
+        for names, on in [([NODE], True), (['validators-999'], False), ([], False)]:
+            with self.subTest(names):
+                self.assertIs(self.prepare(sidecarPruning=names)['checks']['sidecarPruning'], on)
+                self.assertEqual(self.staged()[2]['storage'], {'sidecarPruning': on, 'sidecarRetention': 0})
+                self.assertIn('sidecar-pruning = %s\n' % str(on).lower(), toml.read_text())
+        # Not named: whatever the validator has stays.
+        doc = mod.read(self.r.home / 'config.json')
+        doc['configs'][NODE]['platform']['drive']['tenderdash']['storage'] = {'sidecarPruning': True, 'sidecarRetention': 900}
+        mod.write(self.r.home / 'config.json', doc)
+        self.baseline['configHash'] = mod.digest(self.r.home / 'config.json')
+        self.assertIsNone(self.prepare(sidecarPruning=None)['checks']['sidecarPruning'])
+        self.assertEqual(self.staged()[2]['storage'], {'sidecarPruning': True, 'sidecarRetention': 900})
+
+    def test_witness_settings_the_target_cannot_hold_are_refused_before_anything_is_wiped(self):
+        self.refused('no sidecar pruning option', sidecarPruning=[NODE])   # a release before 5.2
+        self.r.q['sidecarPruning'] = None
+        self.platform52 = True
+        self.refused('needs Platform version', genesisProtocolVersion=15, witnessRetention=500)
+        for value in [0, -1, True, '500', 1.5, 1000001]:
+            with self.subTest(value):
+                self.refused('invalid witness retention', genesisProtocolVersion=16, witnessRetention=value)
+        def unpruned(stage):
+            (stage / NODE / 'platform/drive/tenderdash/config.toml').write_text('sidecar-pruning = false\nsidecar-retention = 0\n')
+        self.rendered = unpruned
+        self.refused('rendered sidecar pruning differs', witnessRetention=None, sidecarPruning=[NODE])
+
+    def test_a_full_genesis_is_carried_over_and_cannot_go_below_its_protocol_version(self):
+        genesis = mod.read(self.r.td / 'genesis.json')
+        genesis['consensus_params'] = mod.full_consensus_params('16', 500)
+        mod.write(self.r.td / 'genesis.json', genesis)
+        doc = mod.read(self.r.home / 'config.json')
+        doc['configs'][NODE]['platform']['drive']['tenderdash']['genesis'] = genesis
+        mod.write(self.r.home / 'config.json', doc)
+        self.live_on_platform52(counting=False)
+        checks = self.prepare()['checks']
+        self.assertEqual((checks['witnessRetention'], checks['genesisOnlyAnchorChanged']), ('500', True))
+        self.assertEqual(self.staged()[1]['consensus_params'], mod.full_consensus_params('16', 500))
+        self.refused('needs Platform version', genesisProtocolVersion=15)
+
+    def test_a_confirmed_reset_runs_only_with_the_witness_settings_that_were_reviewed(self):
+        self.platform52 = True
+        self.prepare(genesisProtocolVersion=16, witnessRetention=500, sidecarPruning=[NODE])
+        mod.write(self.r.state / 'wipe-started.json', {'at': 1})
+        images = mod.read(self.r.state / 'prepared.json')['images']
+        for change in [{'witnessRetention': 100}, {'witnessRetention': None}, {'sidecarPruning': []}]:
+            for step in ['prewipe', 'apply']:
+                with self.subTest((change, step)), patch.dict(self.r.q, change), patch.object(self.r, 'preserved'), \
+                     patch.object(self.r, 'desired', return_value=images), patch.object(self.r, 'baseline_record', return_value=self.baseline):
+                    with self.assertRaisesRegex(mod.Fail, 'reviewed witness settings changed'):
+                        getattr(self.r, step)()
 
     def test_core_keeps_a_label_in_either_of_dashnets_forms_and_platform_gets_the_current_one(self):
         for counting in [True, False]:

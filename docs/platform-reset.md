@@ -12,8 +12,31 @@ including imported Tenderdash seeds. Preparation renders the choice without
 wiping; review shows previous and selected genesis PV. Confirmation remains
 required before the existing reset executor runs.
 
-The only admitted genesis deltas are the reviewed ChainLock anchor and explicit
-PV (`consensus_params.version.app_version`). Core, node keys and all other
+Two more options exist in the API only, for dashnet devnets, to test witness
+pruning without waiting for 100,000 blocks:
+
+- `options.witnessRetention` (blocks, `1..1000000`) starts the chain from a full
+  consensus version 3 genesis: every consensus parameter of a PV 16 devnet as
+  Drive would install it, with this `block.witness_retention`. It needs PV 16 or
+  later. Drive ignores a retention in a genesis that does not state all of them.
+  Verification compares what the running chain answers at `/consensus_params`.
+- `options.sidecarPruning` (a list of validator names) turns Tenderdash's
+  `sidecar-pruning` on for those validators and off for the others, with
+  `sidecar-retention` 0: they keep the chain's retention window. An empty list
+  turns it off everywhere.
+
+```
+{"action":"platform-reset","images":{"drive":"dashpay/drive:5.2.0-dev.2"},
+ "options":{"genesisProtocolVersion":16,"witnessRetention":500,"sidecarPruning":["validators-013"]}}
+```
+
+Both are kept by a later reset that does not name them and by dashnet's
+upgrades. Such a chain cannot be reset to a PV below 16; preparation says so.
+A retention of 100000 gives the ordinary behaviour back.
+
+The only admitted genesis deltas are the reviewed ChainLock anchor, explicit
+PV (`consensus_params.version.app_version`) and, with `witnessRetention`, the
+complete consensus parameters named above. Core, node keys and all other
 genesis fields retain their existing preservation checks. Native transition
 identity binds PV, and verified reset receipts update Connect's initial PV.
 Original deployment plans and pinned executors stay immutable.
