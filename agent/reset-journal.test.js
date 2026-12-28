@@ -142,6 +142,14 @@ test('reset PV is bound into native transition identity and verified Connect rec
   r.genesisProtocolVersion=16;
   await journal.prepare(r,{});
   assert.notEqual(r.nativePlanId,pv15);
+  const ordinary=r.nativePlanId;
+  const seen=new Set([ordinary]);
+  for (const options of [{witnessRetention:500},{witnessRetention:100},{sidecarPruning:[]},{sidecarPruning:['validators-001']}]) {
+    r.request={options}; await journal.prepare(r,{}); seen.add(r.nativePlanId);
+  }
+  assert.equal(seen.size,5,'the witness settings are part of the identity');
+  delete r.request; await journal.prepare(r,{});
+  assert.equal(r.nativePlanId,ordinary,'and leave it alone when none is chosen');
   journal.seal(r,observed,[]);
   r.review={platformVersion:{next:16}};
   await journal.begin(r); await journal.complete(r);

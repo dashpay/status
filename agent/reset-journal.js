@@ -110,7 +110,7 @@ export function createResetJournal({ dirs, ctx, client }) {
         desired[t.name][c] = image.pinned.split('@')[0] + '@' + platform.digest;
       }
     }
-    r.nativePlanId = hash([r.execId || r.id, d.plan.id, snapshot.data.revision, desired, r.genesisProtocolVersion ?? null]);
+    r.nativePlanId = hash([r.execId || r.id, d.plan.id, snapshot.data.revision, desired, r.genesisProtocolVersion ?? null, ...(r.request?.options?.witnessRetention != null || r.request?.options?.sidecarPruning ? [{ witnessRetention:r.request.options.witnessRetention ?? null, sidecarPruning:r.request.options.sidecarPruning ?? null }] : [])]);
     r.nativeImages = Object.fromEntries(d.plan.targets.filter((t) => t.role === 'validator').map((t) => [t.name, Object.fromEntries(RESET_COMPONENTS.map((c) => [c, desired[t.name][c]]))]));
     r.nativeArchitectures = Object.fromEntries(d.plan.targets.map((t) => [t.name, t.architecture]));
     store(r, 'target-images', desired);
