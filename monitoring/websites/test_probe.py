@@ -112,6 +112,54 @@ codes = lambda page: [x['code'] for x in page['problems']]
 COULD_NOT_READ = [{'code': 'unreachable', 'detail': 'Page could not be read'}]
 
 
+class FaucetCheckTests(unittest.TestCase):
+    SPEC = dict(site='faucet.example.org', path='/api/status', network='testnet', minBalance=4000)
+
+    def check(self, balance=4147.46593399, code=200, previous=None, body=None, headers=None, **extra):
+        raw = json.dumps({'status': 'ok', 'network': 'testnet', 'balance': balance, **extra}).encode() if body is None else body
+        return p.check_faucet(self.SPEC, previous, lambda url, _: (response(code), headers or {'content-type': 'application/json'}, raw), T0)
+
+    def test_enough_is_in_order_and_the_limit_itself_is_enough(self):
+        for balance in (4147.46593399, 4000, 4000.0):
+            page, keep = self.check(balance)
+            self.assertEqual((page['ok'], page['reachable'], page['problems'], keep), (True, True, [], {}))
+
+    def test_below_the_limit_is_low_and_counts_in_a_row(self):
+        page, keep = self.check(3999.99999999)
+        self.assertEqual(page['problems'], [{'code': 'low_balance', 'detail': '3999 tDASH, below 4000'}])
+        self.assertEqual((page['ok'], page['reachable'], page['failures'], page['unreachable']), (False, True, 1, 0))
+        page, keep = self.check(0, previous=keep)
+        self.assertEqual((page['failures'], page['problems'][0]['detail']), (2, '0 tDASH, below 4000'))
+        self.assertEqual(self.check(previous=keep)[1], {})
+
+    def test_an_empty_faucet_that_answers_with_an_error_is_named_as_low(self):
+        self.assertEqual(codes(self.check(0.33, code=503)[0]), ['low_balance'])
+        page = self.check(code=503)[0]
+        self.assertEqual((codes(page), page['reachable']), (['status'], False))
+
+    def test_an_answer_without_a_balance_on_testnet_is_never_enough(self):
+        for kw in (dict(network='mainnet'), dict(balance='5000'), dict(balance=None), dict(balance=True), dict(balance=-1), dict(balance=float('nan')),
+                   dict(body=b'<html>'), dict(body=b'[]'), dict(body=b'[' * 60000), dict(body=b' ' * (p.FAUCET_BYTES + 1))):
+            self.assertEqual(self.check(**kw)[0]['problems'], [{'code': 'no_balance'}], kw)
+
+    def test_a_challenge_and_no_answer_are_told_apart(self):
+        page = self.check(code=403, body=b'<html>', headers={'cf-mitigated': 'challenge'})[0]
+        self.assertEqual((codes(page), page['challenged'], page['challengedReadings']), (['challenged'], True, 1))
+        page = p.check_faucet(self.SPEC, None, refuse, T0)[0]
+        self.assertEqual((codes(page), page['unreachable']), (['unreachable'], 1))
+
+    def test_faucets_are_checked_beside_the_pages_under_their_own_site(self):
+        asked = []
+
+        def fetch(url, _):
+            asked.append(url)
+            return response(), {'content-type': 'application/json'}, b'{"network":"testnet","balance":12}'
+        shape, state = p.check_pages({}, pages=(), fetch=fetch, now=T0)
+        self.assertEqual(asked, ['https://faucet.thepasta.org/api/status'])
+        self.assertEqual([(x['site'], x['path'], codes(x)) for x in shape['pages']], [('faucet.thepasta.org', '/api/status', ['low_balance'])])
+        self.assertEqual(p.check_pages(state, pages=(), fetch=fetch, now=T0)[0]['pages'][0]['failures'], 2)
+
+
 class PageCheckTests(unittest.TestCase):
     def check(self, spec=DOWNLOAD, previous=None, now=T0, **kw):
         return p.check_page('dash.org', spec, previous, serve(**kw), now)
@@ -333,7 +381,7 @@ class PageCheckTests(unittest.TestCase):
         def fetch(url, _):
             asked.append(url)
             return response(), {'content-type': 'text/html'}, html_page()
-        shape, state = p.check_pages({}, fetch=fetch, now=T0)
+        shape, state = p.check_pages({}, faucets=(), fetch=fetch, now=T0)
         self.assertEqual(sorted(asked), sorted('https://www.dash.org' + s['path'] for s in p.SHAPE_PAGES))
         self.assertEqual([x['path'] for x in shape['pages']], [s['path'] for s in p.SHAPE_PAGES])
         self.assertEqual(set(state['pages']), set('dash.org' + s['path'] for s in p.SHAPE_PAGES))
@@ -342,7 +390,7 @@ class PageCheckTests(unittest.TestCase):
         self.assertEqual([x['path'] for x in shape['pages'] if x['ok']], ['/download/'])
         self.assertTrue(all(x['reachable'] for x in shape['pages']))
         # A damaged state file is no state: every page is read as for the first time.
-        self.assertEqual(len(p.check_pages('nonsense', fetch=fetch, now=T0)[0]['pages']), len(p.SHAPE_PAGES))
+        self.assertEqual(len(p.check_pages('nonsense', faucets=(), fetch=fetch, now=T0)[0]['pages']), len(p.SHAPE_PAGES))
 
     def test_a_page_too_large_slow_or_broken_to_read_is_not_in_order_and_costs_no_other_page(self):
         page, _ = self.check(body=b'x' * (p.JUDGE_BYTES + 1))
@@ -363,7 +411,7 @@ class PageCheckTests(unittest.TestCase):
                 with self.assertRaises(p.CollectorTrouble):
                     self.check()
                 with self.assertRaises(p.CollectorTrouble):
-                    p.check_pages({}, pages=(DOWNLOAD,), fetch=serve(), now=T0)
+                    p.check_pages({}, pages=(DOWNLOAD,), faucets=(), fetch=serve(), now=T0)
                 self.assertLess(time.monotonic() - started, 6, command)
             # A child still running when the wall clock runs out is judged by the processor time it got: one that
             # had most of its allowance and did not finish is the page's doing, and is that page not read.
@@ -388,7 +436,7 @@ class PageCheckTests(unittest.TestCase):
         # Each is judged or given up on inside the limits, never in order, and the page beside it is read as usual.
         for hostile in (b'<a ' * 30000, b'<a ' + b'b ' * 500000 + b'>'):
             started = time.monotonic()
-            shape, _ = p.check_pages({}, pages=(dict(DOWNLOAD, path='/hostile/'), DOWNLOAD), now=T0,
+            shape, _ = p.check_pages({}, pages=(dict(DOWNLOAD, path='/hostile/'), DOWNLOAD), faucets=(), now=T0,
                                      fetch=lambda url, _: (response(), {'content-type': 'text/html'}, hostile if url.endswith('/hostile/') else html_page()))
             self.assertLess(time.monotonic() - started, p.JUDGE_SECONDS)
             self.assertEqual([x['ok'] for x in shape['pages']], [False, True])
