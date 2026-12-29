@@ -31,6 +31,12 @@ MAX_BYTES = 4 * 1024 * 1024
 REQUEST_SECONDS = 25
 PROBE_REQUESTS = 5
 
+# Faucets read through their public status API, one request a run. `minBalance`
+# (tDASH): below it the faucet is not in order and wants a top-up. Its own site,
+# so that it has its own incident and its own row on the Remediation page.
+FAUCETS = (dict(site='faucet.thepasta.org', path='/api/status', network='testnet', minBalance=4000),)
+FAUCET_BYTES = 64 * 1024
+
 # Page checks. Each page is asked for at https://www.<site><path> (or at the
 # `host` it names) and must be that page: the address it ends at, its title, and a phrase or two of its own
 # text. The phrases are the page's content, not the menu every page carries.
@@ -94,7 +100,7 @@ JUDGE_MEMORY = 128 * 1024 * 1024
 JUDGE = [sys.executable, '-I', '-B', os.path.abspath(__file__), '--judge']
 JUDGES = 2
 JUDGING = threading.BoundedSemaphore(JUDGES)
-# Memory: two children of 128 MiB, the collector itself, and up to fourteen curl
+# Memory: two children of 128 MiB, the collector itself, and up to fifteen curl
 # processes stay under the unit's 512 MiB; the unit also has OOMPolicy=continue,
 # so that a child the kernel kills is one page not read and not the end of the run.
 # The longest a run can take: the two timing probes side by side (5 requests of
@@ -521,6 +527,11 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
                 # What the page says now is what it is compared with next time.
                 keep = {'baseline': tokens, 'baselineAt': at}
             page['problems'] = problems
+    return counted(page, keep, previous, at)
+
+
+def counted(page, keep, previous, at):
+    """Whether a reading is in order, and how many in a row were not. Returns (page, what to keep)."""
     page['ok'] = not page['problems']
     # One failed reading is not a fault yet. Two counts, for monitoring to file by:
     # `failures`, the readings in a row on which the page was not in order, and
@@ -544,15 +555,61 @@ def check_page(site, spec, previous, fetch=fetch_hop, now=None):
     return page, keep
 
 
-def check_pages(state, pages=SHAPE_PAGES, fetch=fetch_hop, now=None):
-    """All page checks. Returns (the report's `shape` section, the state to keep)."""
+def faucet_balance(spec, body):
+    """The balance a faucet's status answer gives for the network it should serve, or None."""
+    if len(body) > FAUCET_BYTES:
+        return None
+    try:
+        said = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(said, dict) or said.get('network') != spec['network']:
+        return None
+    balance = said.get('balance')
+    return balance if type(balance) in (int, float) and math.isfinite(balance) and 0 <= balance < 1e9 else None
+
+
+def check_faucet(spec, previous, fetch=fetch_hop, now=None):
+    """One faucet's public status: does it answer, and does it hold enough. Returns (page, what to keep), as check_page."""
+    now = time.time() if now is None else now
+    at = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).isoformat()
+    previous = kept(previous)
+    page = {'site': spec['site'], 'path': spec['path'], 'at': at, 'ok': False, 'reachable': False, 'problems': []}
+    try:
+        status, _, _, mitigated, body = fetch_page('https://%s%s' % (spec['site'], spec['path']), spec['site'], fetch)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+        said = str(e) if isinstance(e, ValueError) and PLAIN_ERROR.match(str(e)) else 'Probe could not complete'
+        page['problems'] = [{'code': 'unreachable', 'detail': said}]
+    else:
+        page['status'] = status
+        good = 200 <= status < 300
+        balance = faucet_balance(spec, body)
+        if mitigated == 'challenge' and not good:
+            page.update(challenged=True, problems=[{'code': 'challenged'}])
+        elif balance is not None and balance < spec['minBalance']:
+            # Also with an HTTP error: a faucet may answer 503 because it ran low, and that is the cause to name.
+            page['reachable'] = True
+            page['problems'] = [{'code': 'low_balance', 'detail': '%d tDASH, below %d' % (balance, spec['minBalance'])}]
+        elif not good:
+            page['problems'] = [{'code': 'status', 'detail': 'HTTP %d' % status}]
+        else:
+            page['reachable'] = True
+            page['problems'] = [] if balance is not None else [{'code': 'no_balance'}]
+    return counted(page, {}, previous, at)
+
+
+def check_pages(state, pages=SHAPE_PAGES, faucets=FAUCETS, fetch=fetch_hop, now=None):
+    """All page and faucet checks. Returns (the report's `shape` section, the state to keep)."""
     old = state.get('pages', {}) if isinstance(state, dict) and isinstance(state.get('pages'), dict) else {}
     site = lambda spec: spec.get('site', SHAPE_SITE)
     key = lambda spec: site(spec) + spec['path']
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(pages))) as pool:
-        results = list(pool.map(lambda spec: check_page(site(spec), spec, old.get(key(spec)), fetch, now), pages))
+    one = lambda spec: (check_faucet(spec, old.get(key(spec)), fetch, now) if 'minBalance' in spec
+                        else check_page(site(spec), spec, old.get(key(spec)), fetch, now))
+    specs = (*pages, *faucets)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(specs))) as pool:
+        results = list(pool.map(one, specs))
     return ({'at': stamp(), 'pages': [page for page, _ in results]},
-            {'schemaVersion': 1, 'pages': {key(spec): keep for spec, (_, keep) in zip(pages, results)}})
+            {'schemaVersion': 1, 'pages': {key(spec): keep for spec, (_, keep) in zip(specs, results)}})
 
 
 def write_private(path, value):

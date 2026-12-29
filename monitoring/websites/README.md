@@ -163,6 +163,24 @@ because each needs more than one page of HTML:
   follows the deployed revision, below). Until then the fault can be filed as
   known on the Remediation page.
 
+## Faucet balance
+
+The same run reads the public status API of the faucets in `FAUCETS`
+(`probe.py`), now `https://faucet.thepasta.org/api/status`, and files the
+result beside the pages, with the faucet as its own site: its own incident, and
+its own row (`website:faucet.thepasta.org`) on the Remediation page.
+
+- `low_balance`: it holds less than `minBalance` (4,000 tDASH). Named also when
+  the API answers with an HTTP error because of it. The detail is the balance in
+  whole tDASH and the limit.
+- `no_balance`: it answers, but not with a balance on testnet.
+- `unreachable`, `status`, `challenged`: as for a page.
+
+Two readings in a row make a fault, a warning (`critical` when it does not
+answer), and the first reading in order ends it. The check only reads. The
+address to pay a top-up to is not taken from the answer or shown in the fault:
+whoever tops the faucet up uses the one on record, not one a changed site names.
+
 ## Status-host installation
 
 Requires Python 3, curl with `%{json}` and systemd. Keep this separate from the

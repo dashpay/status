@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { GONE_AFTER_MS, JOB_FAILED_MAX_AGE_MS, QUEUE_WAIT_UNSEEN_MS, QUIET_SAMPLES,
   ciJobIgnored, deriveIssues, loadIncidentState, reconcile, saveIncidentState, validIgnoredCiJobs, wildcard } from './incidents.js';
 import { cycle } from './incident-service.js';
+import { createCi } from './ci.js';
 import { reconcileReleaseTasks, supersededBy } from './release-webhook.js';
 import { remediationView, HISTORY_MAX, HISTORY_MS } from './remediation.js';
 import { DEFAULT_SETTINGS } from '../shared/settings.js';
@@ -178,6 +179,79 @@ test('policy checks listed in settings are never filed; cases already filed for 
   assert.deepEqual(validIgnoredCiJobs(undefined), []);
   // A list damaged on disk ignores nothing: every failure stays visible.
   assert.equal(byCode(reconcile(null, deriveCi(now, { ...ciHost(now), recent: jobs }, { ignoredCiJobs: [{ workflow: 'Check PR milestone' }, { repo: 'only' }] }), now), 'job_failed').length, 5);
+});
+
+test('a job that failed in a run its pull request had left behind is never filed, and one filed before GitHub answered ends; the same job in a run that still counts is filed', () => {
+  // dashpay/platform's selector, which refuses a superseded run on purpose. `superseded` and `supersededCheck` are what ci.js adds to a job.
+  const selector = (runId, extra = {}) => failed(now, { name: 'Rust wallet tests / Select compatible runner image', workflow: 'Tests', runId, ...extra });
+  const superseded = { how: 'merged', pull: 7777, since: stamp(now - HOUR) };
+  const stale = selector(1, { superseded }), real = selector(2), asking = selector(3, { supersededCheck: 'pending' });
+  const cases = (s) => byCode(s, 'job_failed').map((i) => [i.evidence.runId, i.status, reason(i) || null]).sort();
+  const next = (s, recent, ms = now + MIN) => reconcile(s, deriveCi(ms, { ...ciHost(ms), recent }), ms);
+  // The refusal is no case. The same job failing for a pull request that still stands for its run is one.
+  // A failure GitHub is being asked about is neither yet, and once the answer is "not superseded" it is a fault.
+  const first = next(null, [stale, real, asking], now);
+  assert.deepEqual(cases(first), [[2, 'open', null]]);
+  assert.deepEqual(cases(next(first, [stale, real, asking])), [[2, 'open', null]]);
+  assert.deepEqual(cases(next(first, [stale, real, selector(3)])), [[2, 'open', null], [3, 'open', null]]);
+  // GitHub could not be asked in time, so the case was filed. A question that is in the air again ends nothing;
+  // the answer ends it as closed, with what GitHub said, and it does not come back.
+  const filed = next(null, [selector(1), real], now);
+  assert.deepEqual(cases(filed), [[1, 'open', null], [2, 'open', null]]);
+  assert.deepEqual(cases(next(filed, [selector(1, { supersededCheck: 'pending' }), real])), [[1, 'open', null], [2, 'open', null]]);
+  const answered = next(filed, [stale, real]);
+  assert.deepEqual(cases(answered), [[1, 'resolved', 'superseded_run'], [2, 'open', null]]);
+  const ended = byCode(answered, 'job_failed').find((i) => i.evidence.runId === 1);
+  assert.deepEqual([ended.resolutionEvidence, ended.revision], [{ reason: 'superseded_run', ...superseded }, 2]);
+  assert.deepEqual(cases(next(answered, [stale, real], now + 2 * MIN)), cases(answered));
+  // The case list shows it as closed, never as recovered, and names the pull request to an administrator only.
+  const shown = (full) => remediationView({ ...answered, control: { dispatch: 'off' } }, { full, now: now + MIN }).cases.find((c) => c.monitoring === 'resolved');
+  assert.deepEqual([shown(true).stage, shown(true).reason], ['closed', 'Pull request #7777 was merged before the job got that far; the run was out of date']);
+  assert.deepEqual([shown(false).stage, shown(false).reason], ['closed', 'The pull request was merged, closed or pushed to before the job got that far; the run was out of date']);
+  // Closed without a merge, or pushed to: the same ending. What is not a number or a time is left out of the record.
+  for (const how of ['closed', 'pushed'])
+    assert.deepEqual(byCode(next(filed, [selector(1, { superseded: { how, pull: '7777', since: 'yesterday' } }), real]), 'job_failed').find((i) => i.evidence.runId === 1).resolutionEvidence, { reason: 'superseded_run', how });
+  // Only those three words end a failure: anything else in the field is a fault as before.
+  for (const bad of [true, 'merged', {}, { how: 'superseded', pull: 1 }, { how: 'MERGED', pull: 1 }, ['merged'], null])
+    assert.deepEqual(cases(next(null, [selector(1, { superseded: bad })], now)), [[1, 'open', null]], JSON.stringify(bad));
+  // A job listed as a policy check ends as that, superseded or not.
+  const policy = reconcile(filed, deriveCi(now + MIN, { ...ciHost(now + MIN), recent: [stale, real] }, { ignoredCiJobs: [{ job: '* / Select compatible runner image' }] }), now + MIN);
+  assert.deepEqual(cases(policy), [[1, 'resolved', 'ignored_job'], [2, 'resolved', 'ignored_job']]);
+});
+
+test('from a runner\'s report to the sidecar: a superseded run opens no case and the same job in a live run does, and the sidecar asks GitHub nothing', async (t) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'incidents-superseded-'));
+  mkdirSync(join(dataDir, 'incidents'));
+  writeFileSync(join(dataDir, 'settings.json'), JSON.stringify({ ...DEFAULT_SETTINGS, networks: [] }));
+  // The sidecar makes its own reader of the CI files, on the real clock.
+  const at = Math.floor(Date.now() / 1000) * 1000, sec = (ms) => stamp(ms).replace(/\.\d{3}Z$/, 'Z'), sha = 'a'.repeat(40);
+  const job = (runId, pull) => ({ runner: `/runner/${runId}`, runnerName: `ms-a2-light-${runId}`, name: 'Rust wallet tests / Select compatible runner image', start: sec(at - 30_000), end: sec(at - 10_000), result: 'Failed',
+    repo: 'dashpay/platform', runId, attempt: 1, workflow: 'Tests', event: 'pull_request', headRef: `fix/${pull}`, ref: `refs/pull/${pull}/merge`, visibility: 'public', pool: 'light' });
+  const jobs = [job(1, 7777), job(2, 7778)];
+  // GitHub: both jobs failed in their third step; #7777 was merged an hour before, #7778 is open at the run's commit.
+  const listed = (j) => ({ id: j.runId, name: j.name, status: 'completed', conclusion: 'failure', head_sha: sha, created_at: sec(at - 3600_000), started_at: j.start, completed_at: j.end, runner_name: j.runnerName, labels: ['dash-x64-light'],
+    steps: [{ name: 'Run actions/checkout@v4', conclusion: 'success', started_at: j.start }, { name: 'Select provisioned pool or exact PR candidate', conclusion: 'failure', started_at: sec(at - 12_000) }] });
+  const pulls = { 7777: { state: 'closed', closed_at: sec(at - 3600_000), merged_at: sec(at - 3600_000), head: { sha, ref: 'fix/7777', repo: { full_name: 'dashpay/platform' } } },
+    7778: { state: 'open', closed_at: null, merged_at: null, head: { sha, ref: 'fix/7778', repo: { full_name: 'dashpay/platform' } } } };
+  const fetcher = async (url) => {
+    const headers = { 'x-ratelimit-remaining': '4999', 'x-ratelimit-reset': String(at / 1000 + 3600) };
+    const run = /\/actions\/runs\/(\d+)\/attempts\/1\/jobs/.exec(url), pull = /\/pulls\/(\d+)$/.exec(url);
+    if (run) return Response.json({ jobs: jobs.filter((j) => j.runId === Number(run[1])).map(listed) }, { headers });
+    if (/\/actions\/runs\/\d+\/attempts\/1$/.test(url)) return Response.json({ event: 'pull_request', head_sha: sha, created_at: sec(at - 2 * 3600_000), run_started_at: sec(at - 2 * 3600_000) }, { headers });
+    if (pull) return Response.json(pulls[pull[1]], { headers });
+    return Response.json({ workflow_runs: [] }, { headers });
+  };
+  const web = createCi({ dataDir, clock: () => at, fetcher, github: { id: 'cid', secret: 'sec' } });
+  const { id } = web.addReporter('pool');
+  const sidecar = t.mock.method(globalThis, 'fetch', async () => { throw new Error('the sidecar asks nobody'); });
+  const filed = async () => { await cycle({ dataDir, now: at }); return byCode(loadIncidentState(dataDir), 'job_failed').map((i) => [i.evidence.runId, i.status]); };
+  await web.tick();
+  web.ingest(id, { v: 1, at: sec(at), host: {}, runners: [], jobs });
+  // Reported, and GitHub not asked yet: neither is a case.
+  assert.deepEqual(await filed(), []);
+  await web.tick();
+  assert.deepEqual(await filed(), [[2, 'open']]);
+  assert.equal(sidecar.mock.callCount(), 0);
 });
 
 test('a disk or runner missing from a current report for ten minutes is gone; a deregistered reporter takes its cases with it', () => {

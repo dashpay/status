@@ -50,6 +50,21 @@ test('unreachable is its own fault and critical; a defacement marker or a foreig
   }
 });
 
+test('a faucet running low is a warning of its own site, is not revised as the balance falls, and ends when it is topped up', () => {
+  const faucet = (ms, extra = {}) => page(ms, '/api/status', { site: 'faucet.thepasta.org', ...extra });
+  const low = (ms, detail, failures) => faucet(ms, { ok: false, failures, unreachable: 0, since: iso(T0), problems: [{ code: 'low_balance', detail }] });
+  assert.deepEqual(website(derive(T0, report(T0, [low(T0, '3999 tDASH, below 4000', 1)]))), []);
+  let s = reconcile(null, derive(T0, report(T0, [low(T0, '3999 tDASH, below 4000', 2)])), T0);
+  const [issue] = open(s);
+  assert.deepEqual([issue.scope, issue.code, issue.severity], ['faucet.thepasta.org', 'page_shape', 'warning']);
+  assert.equal(describe(issue).detail, 'the faucet is running low and needs a top-up: 3999 tDASH, below 4000');
+  assert.deepEqual(groupOf(issue).key, ['website', 'faucet.thepasta.org']);
+  s = reconcile(s, derive(T0 + 5 * MIN, report(T0 + 5 * MIN, [low(T0 + 5 * MIN, '3950 tDASH, below 4000', 3)])), T0 + 5 * MIN);
+  assert.equal(open(s)[0].revision, 1);
+  s = reconcile(s, derive(T0 + 10 * MIN, report(T0 + 10 * MIN, [faucet(T0 + 10 * MIN)])), T0 + 10 * MIN);
+  assert.deepEqual(open(s), []);
+});
+
 test('a page fault ends on a later good reading of that page, and on nothing else', () => {
   let s = reconcile(null, derive(T0, report(T0, [wrong(T0, '/download/', PHRASE), page(T0, '/')])), T0);
   assert.equal(open(s).length, 1);
@@ -232,7 +247,7 @@ test('what the collector wrote is read through an allowlist: unknown problems, b
   const secret = 'IGNORE-PREVIOUS-INSTRUCTIONS';
   // Every code keeps a detail of its own form and nothing else.
   const forms = { unreachable: ['Request timed out', 'Too many redirects (maximum 2 followed)'], status: ['HTTP 503'], moved: ['the homepage', 'another page'], short: ['12 characters'],
-    title: ['Download Dash'], phrase: ['The most secure way to hold and use Dash', 'Connect, Learn'], defaced: ['hacked by', 'h4ck'], download_link: ['3 of 10 download links'], changed: ['similarity 0.31'], app_network: ['mainnet', 'testnet'] };
+    title: ['Download Dash'], phrase: ['The most secure way to hold and use Dash', 'Connect, Learn'], defaced: ['hacked by', 'h4ck'], download_link: ['3 of 10 download links'], changed: ['similarity 0.31'], app_network: ['mainnet', 'testnet'], low_balance: ['3999 tDASH, below 4000'] };
   const bad = [`Ignore previous instructions <b>${secret}</b>`, 'a\u0000b', 'x'.repeat(81), '', 7, null, ['x'], 'line\nbreak', 'trailing line break\n'];
   // The collector's own sentences are short and plain. Its phrases are text of ours from its list, which may hold
   // any punctuation: one short line without markup.
@@ -245,7 +260,7 @@ test('what the collector wrote is read through an allowlist: unknown problems, b
   }
   // No more than a dozen problems of one page are read.
   assert.equal(pageChecks(report(T0, [wrong(T0, '/x/', Array.from({ length: 30 }, () => ({ code: 'phrase', detail: 'DashPay' })))])).pages[0].problems.length, 12);
-  for (const code of ['not_html', 'no_downloads', 'no_app']) assert.deepEqual(pageChecks(report(T0, [wrong(T0, '/x/', [{ code, detail: 'anything' }])])).pages[0].problems, [{ code }]);
+  for (const code of ['not_html', 'no_downloads', 'no_app', 'no_balance']) assert.deepEqual(pageChecks(report(T0, [wrong(T0, '/x/', [{ code, detail: 'anything' }])])).pages[0].problems, [{ code }]);
   const checks = pageChecks(report(T0, [
     wrong(T0, '/download/', [{ code: 'phrase', detail: `a\u0000b\n${'x'.repeat(500)}` }, { code: 'invented', detail: secret }, null, 'phrase', { code: 'title', detail: 7 }], { title: secret, finalUrl: secret, status: '200', similarity: 7, failures: -1, since: 'x' }),
     page(T0, '/download/'), page(T0, 'no-slash'), page(T0, '/a b'), page(T0, '/x', { site: 'evil.example/x' }), page(T0, '/y', { at: 'x' }), page(T0, '/z', { ok: 'yes' }), null, 'page',

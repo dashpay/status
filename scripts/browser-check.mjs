@@ -39,7 +39,16 @@ settings.networks.push(structuredClone(legacyNetwork));
 settings.operators.push({ id: 42, login: 'fixture-operator', role: 'admin', networks: ['*'] });
 writeFileSync(join(dataDir, 'settings.json'), JSON.stringify(settings));
 
+// One failed job of a pull request's run as a pool runner reports it, and GitHub's side of it below: the pull request
+// was merged an hour before the job ran. The CI page marks it "superseded" for a member, and for nobody else.
+const hoursAgo = (h) => new Date(Date.now() - h * 3_600_000).toISOString().replace(/\.\d+Z$/, 'Z');
+const refused = { runner: 'r730-light-0000ff', runnerName: 'r730-light-0000ff', pool: 'light', name: 'Select compatible runner image', start: hoursAgo(0.3), end: hoursAgo(0.29), result: 'Failed',
+  repo: 'dashpay/platform', runId: 77, attempt: 1, workflow: 'Tests', event: 'pull_request', headRef: 'fix/fixture', ref: 'refs/pull/7/merge', visibility: 'public' };
 const fetcher = async (url) => {
+  if (url.includes('/actions/runs/77/attempts/1/jobs')) return Response.json({ jobs: [{ id: 770, name: refused.name, status: 'completed', conclusion: 'failure', head_sha: 'a'.repeat(40), created_at: hoursAgo(2), started_at: refused.start, completed_at: refused.end,
+    runner_name: refused.runnerName, labels: ['dash-x64-light'], steps: [{ name: 'Select provisioned pool or exact PR candidate', conclusion: 'failure', started_at: refused.start }] }] });
+  if (url.endsWith('/repos/dashpay/platform/pulls/7')) return Response.json({ state: 'closed', closed_at: hoursAgo(1.3), merged_at: hoursAgo(1.3), head: { sha: 'a'.repeat(40), ref: 'fix/fixture', repo: { full_name: 'dashpay/platform' } } });
+  if (url.endsWith('/repos/dashpay/platform/actions/runs/77/attempts/1')) return Response.json({ event: 'pull_request', created_at: hoursAgo(2), run_started_at: hoursAgo(2) });
   if (url.includes('access_token')) return Response.json({ access_token: 'fixture-token' });
   if (url.includes('api.github.com/users/octocat')) return Response.json({ id: 583231, login: 'octocat', name: 'The Octocat', type: 'User', avatar_url: 'data:,' });
   if (url.includes('hub.docker.com')) return Response.json({ results: [{ name: '4.2.0-beta.5', last_updated: at, images: [{ architecture: 'amd64' }, { architecture: 'arm64' }] }] });
@@ -185,7 +194,9 @@ try {
     runners: [],
     pools: [{ name: 'light', controller: 'r730', backend: 'proxmox-lxc', labels: ['self-hosted', 'Linux', 'X64', 'dash-x64-light'], size: 12, idle: 9, busy: 2, starting: 1, draining: false, at: hour(0),
       instances: [{ name: 'r730-light-0a1b2c', state: 'busy', since: hour(0.01) }, { name: 'r730-light-3d4e5f', state: 'busy', since: hour(0.02) }] }],
-    jobs: [0.5, 1, 2, 4, 6, 20].map((h, i) => ({ runner: `r730-light-00000${i}`, runnerName: `r730-light-00000${i}`, pool: 'light', name: i % 2 ? 'Validate PR title' : 'Lint', start: hour(h), end: hour(h - 0.01), result: i === 2 ? 'Failed' : 'Succeeded', repo: 'dashpay/dash', runId: 40 + i, attempt: 1, workflow: 'CI', visibility: 'public' })) });
+    jobs: [0.5, 1, 2, 4, 6, 20].map((h, i) => ({ runner: `r730-light-00000${i}`, runnerName: `r730-light-00000${i}`, pool: 'light', name: i % 2 ? 'Validate PR title' : 'Lint', start: hour(h), end: hour(h - 0.01), result: i === 2 ? 'Failed' : 'Succeeded', repo: 'dashpay/dash', runId: 40 + i, attempt: 1, workflow: 'CI', visibility: 'public' })).concat(refused) });
+  // The server asks GitHub about the failed job of the pull request, as it does once a minute.
+  await app.ci.tick();
   // The CI history: finished jobs as the org webhook delivers them, one of them in a private repository, and one waiting.
   const deliver = async (event, payload) => {
     const body = JSON.stringify({ organization: { login: 'dashpay' }, ...payload });
@@ -222,6 +233,7 @@ try {
     await page.getByText('Runner hosts').waitFor();
     const ciPage = await page.locator('body').innerText();
     assert.ok(ciPage.includes('mac-runner-fixture') && ciPage.includes('light pool') && ciPage.includes('r730-light-000000'), 'runners, pools and pool jobs');
+    assert.equal(ciPage.split('Failed · superseded').length - 1, 1, 'the one failed job whose pull request was merged before it ran says so');
     await page.screenshot({ path: `artifacts/ci-${label}.png`, fullPage: true });
     const fits = async (what) => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), `${label}: ${what} does not scroll sideways`);
     await page.goto(origin + '/ci/queue');
@@ -315,6 +327,7 @@ try {
   await anon.getByText('Public view').waitFor();
   const ciText = await anon.locator('body').innerText();
   assert.ok(ciText.includes('macOS host 1') && ciText.includes('Linux host 1 · light pool') && !ciText.includes('mac-runner-fixture') && !ciText.includes('fixture.lan') && !/r730|proxmox3/.test(ciText), 'public CI anonymised');
+  assert.ok(ciText.includes('Select compatible runner image') && !ciText.includes('superseded'), 'signed out, the failed job is listed and nothing is said of its pull request');
   await anon.screenshot({ path: 'artifacts/ci-public.png', fullPage: true });
   for (const path of ['queue', 'usage?by=file', 'workflows', 'failures', 'live']) {
     await anon.goto(`${origin}/ci/${path}`);
@@ -404,6 +417,69 @@ try {
       writeBoard();
       await heldFaults.waitFor({ state: 'detached', timeout: 20_000 });
       assert.match(await network.innerText(), /private-insight[\s\S]*private core is not running/);
+      // One node of the network set apart, with the network itself on Repair:
+      // an administrator gives the node a row of its own under its network,
+      // with no Repair to choose. Its fault stays in the incident, marked, and
+      // "Inherit" clears the row again.
+      board.issues.push(fault('soak', 'network', 'testnet', 'hp-masternode-2', 'host_health', 'warning', { reasons: ['private drive is behind'] }));
+      writeBoard();
+      const soakFault = network.locator('li', { hasText: 'private drive is behind' });
+      await soakFault.waitFor({ timeout: 20_000 });
+      await page.locator('[data-scopes-toggle]').click();
+      const networkRow = page.locator('[data-policy-row="network:testnet"]');
+      await networkRow.getByRole('button', { name: 'Repair', exact: true }).click();
+      await networkRow.locator('button[aria-pressed="true"]', { hasText: 'Repair' }).waitFor({ timeout: 10_000 });
+      const adder = page.locator('[data-node-add="testnet"]');
+      await adder.getByLabel('Node of testnet', { exact: true }).selectOption('hp-masternode-2');
+      // The console refuses (an end time that is past): what was chosen stays in the form, to be corrected.
+      const endTime = adder.getByLabel('End time for the node of testnet', { exact: true });
+      await endTime.fill('2020-01-01T00:00');
+      await adder.getByRole('button', { name: 'Set' }).click();
+      await page.locator('[data-policy-controls]').getByText('must be a time within the next year').waitFor({ timeout: 10_000 });
+      assert.deepEqual([await adder.getByLabel('Node of testnet', { exact: true }).inputValue(), await endTime.inputValue()], ['hp-masternode-2', '2020-01-01T00:00'], 'a refusal does not empty the form');
+      assert.equal(await page.locator('[data-policy-row="network:testnet:node:hp-masternode-2"]').count(), 0);
+      await endTime.fill('');
+      await adder.getByRole('button', { name: 'Set' }).click();
+      const nodeRow = page.locator('[data-policy-row="network:testnet:node:hp-masternode-2"]');
+      await nodeRow.waitFor({ timeout: 10_000 });
+      assert.equal(await adder.getByLabel('Node of testnet', { exact: true }).inputValue(), '', 'taken: the form is empty again');
+      assert.deepEqual(await nodeRow.getByRole('button').allInnerTexts(), ['Inherit (Repair)', 'Mute', 'Observe'], 'a node is never set to Repair by itself');
+      assert.equal(await nodeRow.getByRole('button', { name: 'Observe', exact: true }).getAttribute('aria-pressed'), 'true');
+      assert.equal(await adder.locator('option[value="hp-masternode-2"]').count(), 0, 'a node that has a row is not offered a second one');
+      // What the page says of repair has to hold whichever worker reads the answer, and the page cannot know which:
+      // it says what each of the two is told. With the switch off both are told the same, and one word does.
+      const told = network.locator('[data-incident-apart]');
+      await told.waitFor({ timeout: 10_000 });
+      assert.match(await told.innerText(), /hp-masternode-2 \(observe\)[\s\S]*apart\.fixing, which is off: it looks and repairs nothing[\s\S]*goes by fixing, which is off: it repairs nothing on this network\./);
+      assert.deepEqual([await network.locator('[data-fixing-rest]').count(), await network.locator('summary .tag', { hasText: /^observe$/ }).count()], [0, 1]);
+      // The switch on: the rest may be repaired by a worker that leaves the node out, and by no other.
+      page.once('dialog', (dialog) => dialog.accept());
+      await page.locator('[data-repair-switch]').click();
+      await network.locator('[data-fixing-rest]').waitFor({ timeout: 10_000 });
+      assert.deepEqual([await network.locator('[data-fixing-rest]').innerText(), await network.locator('[data-fixing-plain]').innerText()],
+        ['repair on for the rest, for a worker that leaves the nodes set apart out', 'observe for a worker that does not']);
+      assert.ok(!/repair on(?! for the rest, for a worker)/.test(await network.locator('summary').innerText()), 'nowhere a bare "repair on" for this incident');
+      assert.match(await page.locator('[data-policy-held]').innerText(), /With a node set apart, testnet is repaired only by a triage worker that leaves such nodes out; one that knows nothing of them repairs nothing there\./);
+      assert.match(await told.innerText(), /apart\.fixing, which is on: it repairs the rest and changes nothing on these nodes[\s\S]*goes by fixing, which is off: it repairs nothing on this network, the rest included/);
+      await page.screenshot({ path: 'artifacts/remediation-node-row-switch-on.png', fullPage: true });
+      page.once('dialog', (dialog) => dialog.accept());
+      await page.locator('[data-repair-switch]').click();
+      await network.locator('[data-fixing-rest]').waitFor({ state: 'detached', timeout: 10_000 });
+      assert.match(await soakFault.innerText(), /hp-masternode-2[\s\S]*private drive is behind[\s\S]*set apart: looked at, never repaired/);
+      assert.equal(await network.locator('li', { hasText: 'set apart' }).count(), 1, 'only that node\'s fault is marked');
+      assert.deepEqual(JSON.parse(readFileSync(join(dataDir, 'remediation-control.json'), 'utf8')).policy.targets, { 'network:testnet': 'repair', 'network:testnet:node:hp-masternode-2': 'observe' });
+      await page.screenshot({ path: 'artifacts/remediation-node-row.png', fullPage: true });
+      await nodeRow.getByRole('button', { name: /^Inherit/ }).click();
+      await nodeRow.waitFor({ state: 'detached', timeout: 10_000 });
+      await network.locator('[data-incident-apart]').waitFor({ state: 'detached', timeout: 10_000 });
+      assert.equal(await adder.locator('option[value="hp-masternode-2"]').count(), 1);
+      assert.equal(await network.locator('li', { hasText: 'set apart' }).count(), 0);
+      await networkRow.getByRole('button', { name: /^Inherit/ }).click();
+      await networkRow.locator('button[aria-pressed="true"]', { hasText: 'Inherit' }).waitFor({ timeout: 10_000 });
+      await page.locator('[data-scopes-toggle]').click();
+      board.issues.splice(board.issues.findIndex((i) => i.id === 'soak'), 1);
+      writeBoard();
+      await soakFault.waitFor({ state: 'detached', timeout: 20_000 });
       // The worker reports on the job through its own token; the page follows without a reload.
       const jobId = await job.getAttribute('data-incident');
       assert.equal((await workerSays(jobId, { state: 'needs_you', summary: 'Private worker report: the build needs a maintainer', slack: { channel: 'C0C5QSM5FFG', ts: '1764237600.000100' } })).status, 200);

@@ -21,11 +21,20 @@ const SCRIPT = readFileSync(new URL('./reset-remote.py', import.meta.url), 'utf8
 const REPOS = { drive:'drive', dapi:'rs-dapi', tenderdash:'tenderdash', gateway:'envoy', helper:'dashmate-helper' };
 const IMAGE = Object.fromEntries(Object.entries(REPOS).map(([c, repo]) => [c, new RegExp(`^((index\\.)?docker\\.io/)?dashpay/${repo}(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}|@sha256:[0-9a-f]{64})$`)]));
 
+// Tenderdash's witness sidecars (consensus version 3) arrived with this protocol version.
+const FULL_GENESIS_PV = 16;
+const SELECTED = ['witnessRetention', 'sidecarPruning'];
+
 export function validateReset(settings, q) {
   const n = settings.networks.find((x) => x.name === q.network);
   if (!n || n.chainType !== 'devnet' || n.kind === 'external') throw new Error('Platform reset applies to dashmate-managed devnets');
   const pv = q.options?.genesisProtocolVersion;
   if (pv != null && (!Number.isInteger(pv) || pv < 1 || pv > 0xffffffff)) throw new Error('Platform version (PV) must be an integer from 1 to 4294967295');
+  const { witnessRetention: retention, sidecarPruning: pruning } = q.options || {};
+  if (retention != null && (!Number.isInteger(retention) || retention < 1 || retention > 1_000_000)) throw new Error('witnessRetention must be an integer from 1 to 1000000 (blocks)');
+  if (retention != null && pv != null && pv < FULL_GENESIS_PV) throw new Error(`witnessRetention needs Platform version (PV) ${FULL_GENESIS_PV} or later`);
+  if (pruning != null && (!Array.isArray(pruning) || pruning.some((x) => typeof x !== 'string') || new Set(pruning).size !== pruning.length)) throw new Error('sidecarPruning must be a list of validator names');
+  if (n.kind !== 'dashnet' && SELECTED.some((key) => q.options?.[key] != null)) throw new Error('witnessRetention and sidecarPruning apply to dashnet devnets');
   if (n.kind === 'dashnet') {
     for (const key of ['requireUnchangedCore', 'preserveExplorer']) if (q.options?.[key] != null && typeof q.options[key] !== 'boolean') throw new Error(`${key} must be boolean`);
     if (q.options?.epochSeconds != null) throw new Error('native reset preserves epoch settings');
@@ -54,7 +63,7 @@ export function createReset({ ctx, dirs, pool, getSettings, journalImpl, explore
     const dir = join(dirs.private, 'resets', r.execId || r.id);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     // A re-prepare gets a new execution id, so the baseline is retaken.
-    const base = { config: r.network, exec: r.execId || r.id, coreChain: r.review?.coreChain || r.coreChain, genesisProtocolVersion:r.genesisProtocolVersion ?? r.request.options?.genesisProtocolVersion, requireUnchangedCore:r.request.options?.requireUnchangedCore === true, images: r.request.images, epochSeconds: r.epoch, ...extra };
+    const base = { config: r.network, exec: r.execId || r.id, coreChain: r.review?.coreChain || r.coreChain, genesisProtocolVersion:r.genesisProtocolVersion ?? r.request.options?.genesisProtocolVersion, witnessRetention:r.request.options?.witnessRetention, sidecarPruning:r.request.options?.sidecarPruning, requireUnchangedCore:r.request.options?.requireUnchangedCore === true, images: r.request.images, epochSeconds: r.epoch, ...extra };
     r.stages ??= {};
     r.stages[name] ??= {};
     const results = await mapLimit(hosts, parallel, async (h) => {
@@ -92,6 +101,8 @@ export function createReset({ ctx, dirs, pool, getSettings, journalImpl, explore
     const all = targets(r.network);
     const hpmns = all.filter((h) => h.resetRole === 'hpmn'), seeds = all.filter((h) => h.resetRole === 'seed');
     if (!hpmns.length) throw new Error('no HPMNs discovered for this network');
+    const strangers = (r.request.options?.sidecarPruning || []).filter((x) => !hpmns.some((h) => h.name === x));
+    if (strangers.length) throw new Error(`sidecarPruning names no validator of this network: ${strangers.join(', ')}`);
     let nativePlan;
     if (r.native) {
       const plan = readJSON(join(dirs.private, 'devnets', r.network, 'deployment.json'));
@@ -150,7 +161,7 @@ export function createReset({ ctx, dirs, pool, getSettings, journalImpl, explore
     const sb = base.filter((_, i) => all[i].resetRole === 'seed').map((x) => x.result);
     const uniq = (xs) => [...new Set(xs.map((x) => JSON.stringify(x ?? null)))].map((x) => JSON.parse(x));
     r.review = {
-      kind: 'platform-reset', genesisProtocolVersion:r.request.options?.genesisProtocolVersion, requireUnchangedCore:r.request.options?.requireUnchangedCore === true, preserveExplorer:r.request.options?.preserveExplorer === true, planId: `reset-${r.id}-${r.anchor.height}`, preparedAt: new Date().toISOString(), coreChain: network.coreNetwork,
+      kind: 'platform-reset', genesisProtocolVersion:r.request.options?.genesisProtocolVersion, witnessRetention:r.request.options?.witnessRetention, sidecarPruning:r.request.options?.sidecarPruning, requireUnchangedCore:r.request.options?.requireUnchangedCore === true, preserveExplorer:r.request.options?.preserveExplorer === true, planId: `reset-${r.id}-${r.anchor.height}`, preparedAt: new Date().toISOString(), coreChain: network.coreNetwork,
       platformVersion: { current: uniq(hb.map((x) => x.genesisProtocolVersion)), next: canary.result.checks.genesisProtocolVersion ?? r.genesisProtocolVersion ?? null },
       targets: r.targets, hpmns: hpmns.length, seeds: seeds.length, anchor: r.anchor, previousAnchor: uniq(hb.map((x) => x.anchor)),
       explorer: r.explorer, native: r.native, coreMigrationMode: r.native ? 'parallel-v1' : undefined, coreMigrations: r.coreMigrations, targetImages: r.nativeImages, requested: r.resolvedChoices, current: uniq(hb.map((x) => x.images)), next: r.native ? r.nativeImages[hpmns[0].name] : r.request.images, epoch: { current: uniq(hb.map((x) => x.epochTime)), next: r.native ? hb[0].epochTime : epoch },

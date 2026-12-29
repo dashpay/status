@@ -24,6 +24,16 @@ test('reset PV is an optional uint32 for native and managed devnets, never a sil
   }
 });
 
+test('a witness retention and pruning validators are checked, and only a dashnet devnet takes them', () => {
+  const settings = { networks: [{ name:'devnet-test', chainType:'devnet', kind:'dashnet' }, { name:'devnet-old', chainType:'devnet', kind:'managed' }] };
+  const check = (options, network = 'devnet-test') => () => validateReset(settings, { network, images:{drive:'dashpay/drive:new',dapi:'dashpay/rs-dapi:new',tenderdash:'dashpay/tenderdash:new'}, options });
+  for (const options of [{ witnessRetention:500 }, { witnessRetention:1, genesisProtocolVersion:16 }, { sidecarPruning:[] }, { sidecarPruning:['validators-013'] }]) assert.doesNotThrow(check(options));
+  for (const witnessRetention of [0, -1, 1.5, '500', true, 1_000_001]) assert.throws(check({ witnessRetention }), /witnessRetention must be/);
+  assert.throws(check({ witnessRetention:500, genesisProtocolVersion:15 }), /needs Platform version/);
+  for (const sidecarPruning of ['validators-013', true, [13], ['validators-013', 'validators-013']]) assert.throws(check({ sidecarPruning }), /list of validator names/);
+  for (const options of [{ witnessRetention:500 }, { sidecarPruning:[] }]) assert.throws(check(options, 'devnet-old'), /apply to dashnet devnets/);
+});
+
 test('native reset binds every deployed validator, canaries all, excludes wallet, and refuses replacement hosts', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'native-reset-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -36,14 +46,14 @@ test('native reset binds every deployed validator, canaries all, excludes wallet
   state();
   writeFileSync(join(work, 'deployment.json'), JSON.stringify({ targets: hosts.map((h) => ({ ...h, sshAddress: h.publicIp })) }));
   const calls = [];
-  let fail = null;
+  let fail = null, selected = [15, undefined, undefined];
   const pool = { exec: async (host, cmd, script) => {
     const [, stage, encoded] = /python3 - (\S+) (\S+)/.exec(cmd);
     const q = JSON.parse(Buffer.from(encoded, 'base64'));
     assert.equal(q.node, host.name);
     assert.match(script, /class Reset:/);
     assert.equal(q.epochSeconds, null);
-    assert.equal(q.genesisProtocolVersion, 15);
+    assert.deepEqual([q.genesisProtocolVersion, q.witnessRetention, q.sidecarPruning], selected);
     assert.deepEqual(q.images, {});
     calls.push([stage, host.name]);
     return JSON.stringify({ ok: fail !== `${stage}:${host.name}`, result: {
@@ -84,6 +94,16 @@ test('native reset binds every deployed validator, canaries all, excludes wallet
   assert.equal(r.review.explorer.installed, true);
   assert.equal(r.result.explorer.indexed, 8);
   assert.ok(!calls.some(([s,h]) => h === 'wallet-001' && ['wipe','apply','start'].includes(s)));
+  assert.deepEqual([r.review.witnessRetention, r.review.sidecarPruning], [undefined, undefined]);
+  // The witness settings reach every host in every stage (the pool compares them) and the review.
+  selected = [16, 500, ['validators-002']];
+  const w = { ...record(), id:'witness', request:{ network:name, action:'platform-reset', options:{ genesisProtocolVersion:16, witnessRetention:500, sidecarPruning:['validators-002'] } } };
+  await reset.prepareReset(w);
+  assert.deepEqual([w.review.witnessRetention, w.review.sidecarPruning], [500, ['validators-002']]);
+  await reset.executeReset(w);
+  assert.equal(committed, 2);
+  const stranger = { ...record(), id:'stranger', request:{ network:name, action:'platform-reset', options:{ sidecarPruning:['validators-002','validators-003'] } } };
+  await assert.rejects(reset.prepareReset(stranger), /no validator of this network: validators-003/);
 });
 
 test('release-required Core migration is reviewed, sequential, resumes and always restores mining', async (t) => {
