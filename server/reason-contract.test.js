@@ -51,6 +51,7 @@ const SITES = [
   ['container', 'container migrate exited; one-shot completed successfully'],
   ['container', 'container api-old exited (exit 137); superseded by a running x/api container', 'container worker exited (exit 1)', 'container idle exited', 'container fresh created',
     'container gateway exited; not expected to run on a Core-only devnet'],
+  ['tor_exit', 'Tor sidecar x-core_tor unhealthy: its check through an exit relay fails'],
   ['container', 'container sick unhealthy'],
   ['disk', 'disk / 91.3%', 'disk /mnt/data volume 99%'],
   ['memory', 'memory 95%'],
@@ -122,7 +123,7 @@ function bySentence(text) {
     [/^faucet balance /, 'faucet_balance'], [/^faucet /, 'faucet_http'],
     [/^quorum server /, 'quorums'], [/^explorer API /, 'explorer_api'], [/^explorer indexer (not running|restarting|unhealthy|health check)/, 'explorer_runtime'],
     [/^explorer (indexing heights|indexed height)/, 'explorer_heights'], [/^explorer indexer \d+ blocks behind/, 'explorer_lag'],
-    [/^mainnet /, 'mainnet'], [/^running images differ/, 'images'],
+    [/^mainnet /, 'mainnet'], [/^running images differ/, 'images'], [/^Tor sidecar \S+ unhealthy: its check through an exit relay/, 'tor_exit'],
   ];
   for (const [pattern, rule] of rules) if (pattern.test(text)) return faultKey(rule);
   return faultKey('unclassified', text.slice(0, 300));

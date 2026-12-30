@@ -13,7 +13,7 @@ export const REASON_CODES = Object.freeze({
   chain_ids: null, dapi_public: null, tls: null, consensus_round: null, memory: null, insight_query: null, insight: null,
   faucet_queue: null, faucet_wait: null, coinjoin: null, core_progress: null, platform_progress: null,
   faucet_balance: null, faucet_http: null, quorums: null, explorer_api: null, explorer_runtime: null,
-  explorer_heights: null, explorer_lag: null, mainnet: null, images: null,
+  explorer_heights: null, explorer_lag: null, mainnet: null, images: null, tor_exit: null,
   disk: 'mount', wallet: 'wallet name', container: 'container name', p2p: 'port', service: 'service name', scrapes: 'service name',
 });
 // Shown with the host, never a fault of its own (info, stopped, deploying).
