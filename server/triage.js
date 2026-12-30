@@ -61,6 +61,20 @@ const PUBLIC_MS = 5000;
 // How long a fault has to last before it counts (TRIAGE_SETTLE_SECONDS). Three
 // looks of monitoring: one failed sample of a probe is not an incident.
 export const SETTLE_SECONDS = 180;
+// A host whose only fault is its Tor sidecar's check through an exit relay
+// (`tor_exit`, shared/evaluate.js) waits this long instead. That check failed
+// for 4 to 12 minutes at a time, eighteen times in five weeks on four devnets,
+// and passed again with nothing done, Core at the tip throughout. A Tor that is
+// broken for another reason is seen 12 minutes later for it. With any other fault beside it, or with
+// Tor left behind by a restarted Core (the fault `container`), the host counts
+// after the ordinary wait. Never shorter than the ordinary wait, and no wait
+// where that is none.
+export const TOR_EXIT_SETTLE_SECONDS = 900;
+const TOR_EXIT = JSON.stringify(['tor_exit', '']);
+export function settleOf(issue, settleMs) {
+  const faults = issue?.code === 'host_health' && Array.isArray(issue.evidence?.faults) ? issue.evidence.faults : [];
+  return settleMs > 0 && faults.length > 0 && faults.every((f) => f === TOR_EXIT) ? Math.max(settleMs, TOR_EXIT_SETTLE_SECONDS * 1000) : settleMs;
+}
 // What the worker may say about an incident.
 //   working    a repair run has started
 //   fixed      the worker changed something and believes the fault is repaired
@@ -241,7 +255,7 @@ export function advance(previous, sorted, now, settleMs = 0) {
       if (now - Date.parse(p.up.since) >= settleMs) { p.level = severity; delete p.up; }
     } else { p.level = severity; delete p.up; }
     pending[id] = p;
-    if (now - Date.parse(p.since) < settleMs) continue;
+    if (now - Date.parse(p.since) < settleOf(s.issue, settleMs)) continue;
     const group = groupOf(s.issue), key = JSON.stringify(group.key);
     if (s.pile === 'muted') { if (group.separate || s.mode?.node) mutedIds.add(id); else mutedKeys.add(key); continue; }
     if (!groups.has(key)) groups.set(key, { group, items: [], modes: [] });
@@ -534,7 +548,8 @@ export function createTriage({ dataDir, clock = Date.now, hooks = null, hook = p
     const seen = sorted.filter((s) => full || s.issue.domain !== 'network' || visible.has(s.issue.scope));
     // New, and not there for long enough yet to count: listed nowhere, counted on their own.
     // (`settleMs > 0`: the look above stamps a fault a moment after `now` was read, and with no time to wait nothing waits.)
-    const waiting = new Set(Object.entries(triage.pending || {}).filter(([, p]) => settleMs > 0 && now - Date.parse(p.since) < settleMs).map(([id]) => id));
+    const issueOf = new Map(sorted.map((s) => [s.issue.id, s.issue]));
+    const waiting = new Set(Object.entries(triage.pending || {}).filter(([id, p]) => settleMs > 0 && now - Date.parse(p.since) < settleOf(issueOf.get(id), settleMs)).map(([id]) => id));
     // Without an account nothing of the policy shows: what is muted is counted
     // and listed as it would be with nothing muted.
     const pileSeen = (s) => (!full && s.pile === 'muted' ? 'new' : s.pile);

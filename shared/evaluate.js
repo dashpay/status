@@ -17,6 +17,20 @@ export function sidecarOf(container) {
   if (SIDECAR_REPOS[repo]) return SIDECAR_REPOS[repo];
   return repo === 'redis' && /rate_limiter_redis/.test(container.name || '') ? 'rate limiter store' : null;
 }
+// True when an unhealthy container is the Tor sidecar (the service `core_tor`,
+// which is also what proves the fault over in server/incidents.js) and the Core whose
+// network namespace it shares was started before it. Anything that cannot be
+// read (no Core container, no start time) is false: the ordinary fault.
+export function torExitOnly(container, containers) {
+  if (container?.service !== 'core_tor') return false;
+  const tor = Date.parse(container.startedAt);
+  // The probe lists stopped containers too (docker ps -a), and a Core that was
+  // replaced can leave its old container behind: only the running ones count.
+  const cores = (containers || []).filter((o) => o !== container && o.service === 'core' && o.running === true);
+  if (!Number.isFinite(tor) || cores.length !== 1) return false;
+  const core = Date.parse(cores[0].startedAt);
+  return Number.isFinite(core) && core <= tor;
+}
 const CORE_ROLES = new Set(['validator', 'masternode', 'seed', 'fullnode', 'web', 'wallet', 'miner', 'mixer']);
 
 export function tagOf(image) {
@@ -148,6 +162,13 @@ export function evaluateNetwork(network, state, settings, now = Date.now(), tags
         const idle = coreOnly && !replaced && COMPONENT_OF[k.repo] !== 'core' && sidecarOf(k) !== 'Tor' && !['core', 'core_tor', 'miner'].includes(k.service);
         if (completed) flag('container', 'info', `${why}; one-shot completed successfully`, k.name);
         else if (!k.running) flag('container', replaced || idle || k.state === 'created' ? 'info' : 'down', replaced ? `${why}; superseded by a running ${k.repo} container` : idle ? `${why}; not expected to run on a Core-only devnet` : why, k.name);
+        // The Tor sidecar's health check is the image's own: a fetch of a public
+        // site through an exit relay, a path Core never uses. It fails for minutes
+        // when the public Tor network is slow, with Tor itself fine. A fault of its
+        // own, which triage gives longer to pass (server/triage.js). Not so when
+        // Core started after its Tor, or when that cannot be read: Tor is then in
+        // the network namespace of a Core that is gone and never recovers by itself.
+        else if (k.health === 'unhealthy' && torExitOnly(k, d.containers)) flag('tor_exit', 'warn', `Tor sidecar ${k.name} unhealthy: its check through an exit relay fails`);
         else if (k.health === 'unhealthy') flag('container', 'warn', `container ${k.name} unhealthy`, k.name);
       }
       const s = d.system;

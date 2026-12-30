@@ -63,6 +63,9 @@ function hostProofs(row, network, settings, coreTip, platformTip, now) {
       && !v.restarting && v.health !== 'unhealthy' && v.health !== 'starting' && v.repo === k.repo && (k.service ? k.service === v.service : !v.service));
     prove('container', completed || replacement || (k.running === true && k.state === 'running' && !k.restarting && k.health !== 'unhealthy' && k.health !== 'starting'), k.name);
   }
+  // The Tor sidecar's own check passes again (shared/evaluate.js, torExitOnly).
+  const tor = list(d.containers).filter((k) => k.service === 'core_tor');
+  prove('tor_exit', tor.length === 1 && tor[0].running === true && tor[0].state === 'running' && !tor[0].restarting && tor[0].health === 'healthy');
   for (const disk of list(d.system?.disks)) {
     const used = pct(disk.used, disk.size); prove('disk', used !== null && used < t.diskWarnPercent, disk.mount);
   }

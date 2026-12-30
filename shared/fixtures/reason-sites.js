@@ -52,6 +52,9 @@ export function reasonSites(now) {
         { name: 'worker', repo: 'x/worker', state: 'exited', exitCode: 1, running: false },
         { name: 'idle', repo: 'x/idle', state: 'exited', running: false },
         { name: 'fresh', repo: 'x/fresh', state: 'created', running: false },
+        // Tor started after its Core, and only its own check through an exit relay fails.
+        { name: 'x-core', repo: 'x/core', service: 'core', state: 'running', running: true, startedAt: at(now - 3600_000) },
+        { name: 'x-core_tor', repo: 'osminogin/tor-simple', service: 'core_tor', state: 'running', running: true, startedAt: at(now - 3599_000), health: 'unhealthy' },
         { name: 'sick', repo: 'x/sick', state: 'running', running: true, health: 'unhealthy' },
       ],
       system: { disks: [{ mount: '/', used: 913, size: 1000 }, { mount: '/mnt/data volume', used: 99, size: 100 }, { mount: '/boot', used: 10, size: 100 }], memTotal: 100, memAvailable: 5 },
