@@ -35,9 +35,9 @@ def read(path):
 def command(args, timeout=20):
     return subprocess.check_output(args, timeout=timeout, stderr=subprocess.PIPE, text=True).strip()
 
-def get(url):
+def get(url, timeout=12):
     req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 Dash-Mainnet-Monitor', 'Accept': 'application/json'})
-    with urllib.request.urlopen(req, timeout=12) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read(4*1024*1024+1)
         if len(data) > 4*1024*1024: raise ValueError('oversized response')
         return json.loads(data)
@@ -92,17 +92,17 @@ def quorum(reference):
 
 def insight(reference):
     base = 'https://insight.dash.org/insight-api'
-    sync = get(base+'/sync'); listed = get(base+'/blocks?limit=1')
-    if listed['blocks']: latest = listed['blocks'][0]
+    sync = get(base+'/sync'); listed = get(base+'/blocks?limit=1')['blocks']
+    if listed: latest = listed[0]; block = get(base+'/block/'+latest['hash']); tx = get(base+'/tx/'+block['tx'][0])
     else:
         # Blocks are listed by UTC day, so the list is empty from 00:00 until the day's first block.
-        # The tip is then the last block of the day before, and only while Insight itself names it
-        # as its best block: an empty list with a newer best block is a failure, as it was.
-        day = datetime.date.fromisoformat(listed['pagination']['prev']).isoformat()
-        latest = get(base+'/blocks?limit=1&blockDate='+day)['blocks'][0]
-        if get(base+'/status?q=getBestBlockHash').get('bestblockhash') != latest['hash']:
-            raise ValueError('empty block list behind the best block')
-    block = get(base+'/block/'+latest['hash']); tx = get(base+'/tx/'+block['tx'][0])
+        # The tip is then the newest block of the day before, which must be at the height Insight says
+        # it has indexed: an empty list with a newer block is a failure. Three requests of 8 s instead
+        # of two of 12 s, so that this path has the same timeout budget as the other.
+        day = time.strftime('%Y-%m-%d', time.gmtime(time.time()-86400))
+        latest = get(base+'/blocks?limit=1&blockDate='+day, 8)['blocks'][0]
+        if sync.get('height') != latest['height']: raise ValueError('empty block list behind the indexed height')
+        block = get(base+'/block/'+latest['hash'], 8); tx = get(base+'/tx/'+block['tx'][0], 8)
     if block.get('hash') != latest['hash'] or tx.get('txid') != block['tx'][0]: raise ValueError('inconsistent indexed data')
     if not reference: return {'ok': None, 'reason': 'reference-unavailable'}
     # Compare a historical hash as well as height; a changing tip alone is not chain identity.

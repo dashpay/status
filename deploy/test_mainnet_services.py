@@ -89,44 +89,46 @@ class Tests(unittest.TestCase):
  def test_insight_after_midnight_before_the_first_block_of_the_day(self):
   import urllib.error
   base='https://insight.dash.org/insight-api'
-  # As read on 2026-12-30 between 00:01 and 00:12 UTC: no block since 23:59:49, today's list empty.
+  # As read on 2026-12-30 at 00:06 UTC: today's list empty, Insight at 2,597,068, the newest block of 12-29 (23:59:49).
   tip={'height':2597068,'hash':'0000000000000024022692633f15de62edaadc6b7516e6c77aac836015e83e80','time':1798588789}
-  def answers(today=(),best=tip['hash'],sync='finished',yesterday=(tip,)):
-   return {base+'/sync':{'status':sync,'height':tip['height']},
-    base+'/blocks?limit=1':{'blocks':list(today),'length':len(today),'pagination':{'prev':'2026-12-29','current':'2026-12-30','isToday':True}},
-    base+'/blocks?limit=1&blockDate=2026-12-29':{'blocks':list(yesterday),'length':len(yesterday),'pagination':{'prev':'2026-12-28','current':'2026-12-29','isToday':False}},
-    base+'/status?q=getBestBlockHash':{'bestblockhash':best},
+  def answers(today=(),indexed=tip['height'],sync='finished',yesterday=(tip,)):
+   return {base+'/sync':{'status':sync,'height':indexed},
+    base+'/blocks?limit=1':{'blocks':list(today),'length':len(today),'pagination':{'current':'2026-12-30','isToday':True}},
+    base+'/blocks?limit=1&blockDate=2026-12-29':{'blocks':list(yesterday),'length':len(yesterday),'pagination':{'current':'2026-12-29','isToday':False}},
     base+'/block/'+tip['hash']:{'hash':tip['hash'],'height':tip['height'],'tx':['coinbase']},
     base+'/tx/coinbase':{'txid':'coinbase'}}
-  def run(pages,core=tip['height'],corehash=tip['hash']):
+  def run(pages,core=tip['height'],corehash=tip['hash'],at=1798589169):
    asked=[]
-   def get(url):
-    asked.append(url[len(base):])
+   def get(url,timeout=12):
+    asked.append((url[len(base):],timeout))
     if pages.get(url) is None:raise urllib.error.HTTPError(url,503,'Service Unavailable',{},None)
     return pages[url]
-   with patch.object(s,'get',get),patch.object(s,'cli',return_value=corehash):
+   with patch.object(s,'get',get),patch.object(s,'cli',return_value=corehash),patch.object(s.time,'time',return_value=at):
     return s.sampled('insight',lambda:s.insight({'blocks':core})),asked
   healthy={'ok':True,'reason':'healthy','height':tip['height']}
   def same(sample,expected):self.assertEqual({k:v for k,v in sample.items() if k not in ('id','ms')},expected)
-  # The night that kept coming back: healthy, with the tip taken from the day before.
+  # The night that kept coming back: healthy, with the newest block of the day before as the tip.
   sample,asked=run(answers())
-  same(sample,healthy);self.assertIn('/status?q=getBestBlockHash',asked)
+  same(sample,healthy)
+  # Two requests as always, then three of 8 s where the day has two of 12 s: the same timeout budget.
+  self.assertEqual(asked,[('/sync',12),('/blocks?limit=1',12),('/blocks?limit=1&blockDate=2026-12-29',8),('/block/'+tip['hash'],8),('/tx/coinbase',8)])
+  # The day before is the UTC day before now, up to the last second of today.
+  self.assertEqual(run(answers(),at=1798588800)[1][2][0],'/blocks?limit=1&blockDate=2026-12-29')
+  self.assertEqual(run(answers(),at=1798675199)[1][2][0],'/blocks?limit=1&blockDate=2026-12-29')
   # During the day nothing is asked that was not asked before.
   sample,asked=run(answers(today=(tip,)))
-  same(sample,healthy);self.assertEqual(asked,['/sync','/blocks?limit=1','/block/'+tip['hash'],'/tx/coinbase'])
-  # An empty list while Insight has a newer best block is no midnight: it fails at once.
-  sample,_=run(answers(best='00000000000000newer'))
-  same(sample,{'ok':False,'reason':'probe-failed','errorClass':'ValueError'})
+  same(sample,healthy);self.assertEqual(asked,[('/sync',12),('/blocks?limit=1',12),('/block/'+tip['hash'],12),('/tx/coinbase',12)])
+  # An empty list while Insight has indexed past the day before is no midnight: it fails at once, and asks no more.
+  for indexed in [tip['height']+1,tip['height']-1,None]:
+   sample,asked=run(answers(indexed=indexed))
+   same(sample,{'ok':False,'reason':'probe-failed','errorClass':'ValueError'});self.assertEqual(len(asked),3)
   # A tip that is too old, a hash our Core does not have and a sync that is not finished fail as before.
   for sample in [run(answers(),core=tip['height']+7)[0],run(answers(),corehash='00000000000000other')[0],run(answers(sync='syncing'))[0]]:
    same(sample,{'ok':False,'reason':'stale-data','height':tip['height']})
   same(run(answers(),core=tip['height']+6)[0],healthy)
-  # No block the day before either, an answer without the day before, and an Insight that does not answer.
+  # No block the day before either, and an Insight that does not answer.
   same(run(answers(yesterday=()))[0],{'ok':False,'reason':'probe-failed','errorClass':'IndexError'})
-  for broken in [{'blocks':[]},{'blocks':[],'pagination':{'prev':'../status'}}]:
-   pages=answers();pages[base+'/blocks?limit=1']=broken
-   self.assertEqual(run(pages)[0]['reason'],'probe-failed')
-  for missing in ['/sync','/blocks?limit=1','/blocks?limit=1&blockDate=2026-12-29','/status?q=getBestBlockHash','/block/'+tip['hash'],'/tx/coinbase']:
+  for missing in ['/sync','/blocks?limit=1','/blocks?limit=1&blockDate=2026-12-29','/block/'+tip['hash'],'/tx/coinbase']:
    pages=answers();pages[base+missing]=None
    same(run(pages)[0],{'ok':False,'reason':'probe-failed','errorClass':'HTTPError'})
  def test_explorer_fails_on_lag_wrong_chain_and_status(self):
