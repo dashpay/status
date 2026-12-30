@@ -47,7 +47,19 @@ test('the evaluator tells a failing exit check from a Tor left behind by a resta
   assert.equal(torExitOnly(tor, [{ ...core, running: false, state: 'exited' }, tor]), false, 'Core not running');
   assert.equal(torExitOnly(tor, [{ ...core, startedAt: undefined }, tor]), false, 'no start time of Core');
   assert.equal(torExitOnly({ ...tor, startedAt: '' }, [core, tor]), false, 'no start time of Tor');
-  assert.equal(torExitOnly(tor, [core, { ...core, name: 'second' }, tor]), false, 'two Cores');
+  assert.equal(torExitOnly(tor, [core, { ...core, name: 'second' }, tor]), false, 'two running Cores');
+  // A Core that was replaced can leave its old container behind, exited (seen on
+  // two testnet hosts on 2026-12-30). It says nothing: the running one decides.
+  const left = { ...core, name: 'net_old-validators-013-core', state: 'exited', running: false, startedAt: '2026-03-30T09:37:22Z' };
+  assert.equal(torExitOnly(tor, [left, core, tor]), true, 'an exited Core beside the running one');
+  assert.equal(issueOf([left, core, tor]).evidence.faults.includes(TOR_EXIT), true);
+  // And with it, a running Core that started after its Tor is still the stale namespace.
+  const [core3, tor3] = stale();
+  assert.equal(torExitOnly(tor3, [left, core3, tor3]), false, 'an exited Core beside a Core restarted under its Tor');
+  assert.equal(torExitOnly(tor3, [{ ...left, startedAt: '2026-12-29T09:30:00Z' }, core3, tor3]), false);
+  const staleBeside = issueOf([left, core3, tor3]);
+  assert.equal(staleBeside.evidence.faults.includes('["container","net-validators-013-core_tor"]'), true);
+  assert.equal(staleBeside.evidence.faults.includes(TOR_EXIT), false);
   assert.equal(torExitOnly({ ...core, health: 'unhealthy' }, [core, tor]), false, 'another container');
   // Another container of the same image is not the sidecar: only the service `core_tor` is, which is what proves the fault over.
   const other = { ...tor, name: 'some-tor', service: 'tor' };

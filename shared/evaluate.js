@@ -24,8 +24,10 @@ export function sidecarOf(container) {
 export function torExitOnly(container, containers) {
   if (container?.service !== 'core_tor') return false;
   const tor = Date.parse(container.startedAt);
-  const cores = (containers || []).filter((o) => o !== container && o.service === 'core');
-  if (!Number.isFinite(tor) || cores.length !== 1 || cores[0].running !== true) return false;
+  // The probe lists stopped containers too (docker ps -a), and a Core that was
+  // replaced can leave its old container behind: only the running ones count.
+  const cores = (containers || []).filter((o) => o !== container && o.service === 'core' && o.running === true);
+  if (!Number.isFinite(tor) || cores.length !== 1) return false;
   const core = Date.parse(cores[0].startedAt);
   return Number.isFinite(core) && core <= tor;
 }
