@@ -446,6 +446,27 @@ class PageCheckTests(unittest.TestCase):
             self.assertEqual(codes(yappr_check(YAPPR[1], app_page('testnet', '/testing/', src=src))[0]), ['no_app'], src)
         self.assertEqual(codes(yappr_check(YAPPR[1], app_page('testnet', '/testing/', src='https://yap.pr/testing/_next/static/..\\..\\a.js'))[0]), ['no_app'])
 
+    def test_a_yappr_script_is_looked_for_where_the_page_s_base_puts_it(self):
+        testing = YAPPR[1]
+
+        def based(base, src):
+            body = app_page('testnet', '/testing/', src=src)
+            body, kind = (body.decode(), bytes) if isinstance(body, bytes) else (body, str)
+            self.assertIn('<head>', body)
+            body = body.replace('<head>', '<head>' + base, 1)
+            return codes(yappr_check(testing, body.encode() if kind is bytes else body)[0])
+        relative = '_next/static/chunks/main.js'
+        self.assertEqual(based('', relative), [])
+        self.assertEqual(based('<base target="_blank">', relative), [])
+        self.assertEqual(based('<base href="/testing/">', relative), [])
+        # A browser asks the other deployment for this script, whatever the page's own address is.
+        self.assertEqual(based('<base href="/staging/">', relative), ['no_app'])
+        self.assertEqual(based('<base href="https://evil.example/testing/">', relative), ['no_app'])
+        self.assertEqual(based('<base href="https://[broken/">', relative), ['no_app'])
+        # The first one counts, and it does not move an address written out from the root.
+        self.assertEqual(based('<base href="/staging/"><base href="/testing/">', relative), ['no_app'])
+        self.assertEqual(based('<base href="/staging/">', '/testing/_next/static/chunks/main.js'), [])
+
     def test_yappr_is_followed_for_one_redirect_inside_its_site(self):
         for target, asked, code in (('/other/', 2, 'unreachable'), ('https://yappr.pages.dev/', 1, 'unreachable')):
             calls = []

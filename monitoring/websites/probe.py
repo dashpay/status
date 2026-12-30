@@ -224,6 +224,7 @@ class PageText(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.parts, self.title_parts, self.links, self.scripts, self.metas = [], [], [], [], {}
+        self.base = None   # the first <base href>: a browser resolves every address on the page against it
         self._hidden = self._titles = 0
         self._in_title = False
 
@@ -233,6 +234,8 @@ class PageText(HTMLParser):
             src = dict(attrs).get('src')
             if tag == 'script' and src:
                 self.scripts.append(src)
+        elif tag == 'base' and self.base is None:
+            self.base = dict(attrs).get('href')
         elif tag == 'meta':
             a = dict(attrs)
             if a.get('name'):
@@ -313,9 +316,9 @@ def app_network(page):
         return None
 
 
-def own_script(src, final_url, spec, site):
+def own_script(src, final_url, spec, site, base=None):
     try:
-        url = urljoin(final_url, src.strip())
+        url = urljoin(urljoin(final_url, (base or '').strip()), src.strip())
         path = urlsplit(url).path
         # Plain characters and no step back up the path, written out or encoded: a browser would leave the page's own path by it.
         return (allowed(url, site) and re.fullmatch(re.escape(spec['path']) + r'_next/static/[A-Za-z0-9._/-]+', path) is not None
@@ -376,7 +379,7 @@ def content_problems(spec, site, final_url, body):
     if spec.get('app'):
         if app_network(page) != spec['app']:
             add('app_network', spec['app'])
-        if not any(own_script(src, final_url, spec, site) for src in page.scripts):
+        if not any(own_script(src, final_url, spec, site, page.base) for src in page.scripts):
             add('no_app')
         return problems, []  # no words: nothing to compare the next reading with
     return problems, words(text)
