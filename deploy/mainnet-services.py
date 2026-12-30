@@ -92,7 +92,16 @@ def quorum(reference):
 
 def insight(reference):
     base = 'https://insight.dash.org/insight-api'
-    sync = get(base+'/sync'); latest = get(base+'/blocks?limit=1')['blocks'][0]
+    sync = get(base+'/sync'); listed = get(base+'/blocks?limit=1')
+    if listed['blocks']: latest = listed['blocks'][0]
+    else:
+        # Blocks are listed by UTC day, so the list is empty from 00:00 until the day's first block.
+        # The tip is then the last block of the day before, and only while Insight itself names it
+        # as its best block: an empty list with a newer best block is a failure, as it was.
+        day = datetime.date.fromisoformat(listed['pagination']['prev']).isoformat()
+        latest = get(base+'/blocks?limit=1&blockDate='+day)['blocks'][0]
+        if get(base+'/status?q=getBestBlockHash').get('bestblockhash') != latest['hash']:
+            raise ValueError('empty block list behind the best block')
     block = get(base+'/block/'+latest['hash']); tx = get(base+'/tx/'+block['tx'][0])
     if block.get('hash') != latest['hash'] or tx.get('txid') != block['tx'][0]: raise ValueError('inconsistent indexed data')
     if not reference: return {'ok': None, 'reason': 'reference-unavailable'}
