@@ -218,7 +218,7 @@ exec command:
 restrict,from="127.0.0.1,::1",command="/usr/bin/python3 /path/dash-ci-gate.py --dir /runner --container name -- /path/vm-exec" ssh-ed25519 AAAA...
 ```
 
-`/api/ci/queue` also lists each pool host's load and speed (how long its jobs took in the last 14 days against the same
+`/api/ci/queue` also lists, for each pool host, the share of its CPUs another build would get and its speed (how long its jobs took in the last 14 days against the same
 jobs on other hosts; 100 is typical). dash-ci-pool uses them to give jobs to the fastest host with room. The endpoint is
 public, so a host is listed by a hash of its controller's name.
 

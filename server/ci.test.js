@@ -832,6 +832,9 @@ test('host priority and fbox: a pool standing by is no shortfall; sandboxes are 
   send({ ...pool, target: undefined }, 'nonsense');
   assert.equal(ci.summary().pools[0].status, 'offline', 'without a target its size counts');
   const [load] = ci.hostLoads({ 'r730-fast': 51 });
-  assert.deepEqual([load.key, load.speed, load.cpus], [hostKey('r730-fast'), 51, report().host.cpus]);
+  assert.deepEqual(Object.keys(load), ['key', 'share', 'speed']);
+  assert.deepEqual([load.key, load.speed], [hostKey('r730-fast'), 51]);
+  const loaded = (cpus, five) => { ci.ingest(id, { ...report(), host: { ...report().host, cpus, load: [0, five, 0] }, runners: [], pools: [pool] }); return ci.hostLoads()[0].share; };
+  assert.deepEqual([loaded(32, 0), loaded(32, 22), loaded(32, 70), loaded(32, null)], [1, 1, 0.4, null]);
   assert.ok(!JSON.stringify(ci.hostLoads()).includes('r730'));
 });

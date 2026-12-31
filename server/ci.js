@@ -81,6 +81,7 @@ const poolRunners = (p) => (p.idle || 0) + (p.busy || 0) + (p.starting || 0);
 const wanted = (p) => p.target ?? p.size ?? 0;
 const belowSize = (p) => !p.error && !p.draining && poolRunners(p) < wanted(p);
 // A host's key in the public queue feed: hosts are not named there, but one that knows its name finds itself.
+const BUILD_CPUS = 10; // what one build keeps busy
 export const hostKey = (controller) => sha256(controller).slice(0, 16);
 
 function cleanJob(j, hostId) {
@@ -762,13 +763,13 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     };
   }
 
-  // For the pools' own host priority: each controller's load now and how fast its host is
-  // (speeds(): pool name as in the job history -> speed, 100 being typical).
+  // For the pools' own host priority: how fast each controller's host is (speeds(): 100 is typical) and the
+  // share of its CPUs another build would get now. Rounded, and no more than that: the feed is public.
   function hostLoads(speeds = {}) {
     const now = clock(), out = new Map();
     for (const h of list(dirs.hosts)) {
       if (now - Date.parse(h.receivedAt) > STALE_MS) continue;
-      for (const p of h.pools || []) if (p.controller) out.set(p.controller, { key: hostKey(p.controller), load5: h.host?.load?.[1] ?? null, cpus: h.host?.cpus ?? null, speed: speeds[p.controller] ?? null });
+      for (const p of h.pools || []) if (p.controller) out.set(p.controller, { key: hostKey(p.controller), share: h.host?.cpus && h.host.load?.[1] != null ? Math.round(10 * Math.min(1, h.host.cpus / (h.host.load[1] + BUILD_CPUS))) / 10 : null, speed: speeds[p.controller] ?? null });
     }
     return [...out.values()];
   }
