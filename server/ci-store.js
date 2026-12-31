@@ -443,6 +443,36 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
     return { public: !full, at: isoOf(now()), window: w, days: STEP_DAYS, sec, steps: all.sort((a, b) => b.sec - a.sec).slice(0, limit).map((s) => ({ ...s, meanSec: s.runs ? s.sec / s.runs : null, share: sec ? s.sec / sec : null })) };
   }
 
+  // ---- how fast each pool host is ------------------------------------------------
+  // The same job takes longer on a slower host: every job's median time per host against the
+  // median over its hosts, weighted by how often it ran there. 100 is typical, 200 twice as fast.
+  const SPEED = { label: 'dash-x64-build', days: 14, minRuns: 3, minSec: 20, minJobs: 5 };
+  function speeds() {
+    const times = new Map();
+    for (const r of sql('SELECT runner, repo, wf, name, labels, s, e, c, ran FROM job WHERE e >= ? AND ran = 1 AND s IS NOT NULL').iterate(now() - SPEED.days * DAY)) {
+      if (str(r.c) !== 'success' || !labelsOf(r.labels).includes(SPEED.label)) continue;
+      const host = /^(.+)-build$/.exec(str(r.runner) || '')?.[1];
+      if (!host) continue;
+      const k = `${r.repo}|${r.wf}|${r.name}`;
+      if (!times.has(k)) times.set(k, new Map());
+      const hosts = times.get(k);
+      if (!hosts.has(host)) hosts.set(host, []);
+      hosts.get(host).push(r.e - r.s);
+    }
+    const sums = new Map();
+    for (const hosts of times.values()) {
+      const medians = [...hosts].filter(([, xs]) => xs.length >= SPEED.minRuns).map(([host, xs]) => [host, median(xs), xs.length]);
+      const typical = median(medians.map(([, m]) => m));
+      if (medians.length < 2 || typical < SPEED.minSec) continue;
+      for (const [host, m, n] of medians) {
+        const s = sums.get(host) || { time: 0, runs: 0, jobs: 0 };
+        s.time += (m / typical) * n; s.runs += n; s.jobs++;
+        sums.set(host, s);
+      }
+    }
+    return Object.fromEntries([...sums].filter(([, s]) => s.jobs >= SPEED.minJobs).map(([host, s]) => [host, Math.round(100 / (s.time / s.runs))]));
+  }
+
   // ---- failures ------------------------------------------------------------------
   function failures({ full = false, window = '7d', filters = {} } = {}) {
     const w = windowOf(window);
@@ -588,7 +618,7 @@ export function createCiStore({ path, historyPath = null, clock = Date.now, log 
 
   return {
     addJobs, addRuns, addRun, setRepos, setWorkflows, setCache, prune, tidy, meta, setMeta, sql, str, idOf,
-    usage, jobs, steps, failures, workflows, caches: ({ full = false } = {}) => ({ public: !full, at: isoOf(now()), limit: CACHE_LIMIT, repos: caches(full) }), signals, health,
+    usage, jobs, steps, failures, speeds, workflows, caches: ({ full = false } = {}) => ({ public: !full, at: isoOf(now()), limit: CACHE_LIMIT, repos: caches(full) }), signals, health,
     close: () => { prepared.clear(); db.close(); },
   };
 }

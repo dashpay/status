@@ -185,6 +185,9 @@ token. Each report carries:
 - per runner (native directory or Docker container, on the host or reached over
   SSH, e.g. in a VM): registration, runner version, listener/worker state, the
   running job and the size of `_diag`;
+- for a [dash-ci-pool](https://github.com/dashpay/dash-ci-pool) host (`DASH_CI_POOLS`), its pools and, from
+  `sandboxes.json` next to their status, the `fbox` sandboxes it hosts and the last day's totals. A worker that runs
+  without a pool is listed as `"sandboxes": ["/path/sandboxes.json"]` in the reporter's config;
 - every finished job, parsed from the listener log (`Runner_*.log`), with
   repository, workflow, run and branch taken from the job's worker log.
 
@@ -214,6 +217,10 @@ exec command:
 ```text
 restrict,from="127.0.0.1,::1",command="/usr/bin/python3 /path/dash-ci-gate.py --dir /runner --container name -- /path/vm-exec" ssh-ed25519 AAAA...
 ```
+
+`/api/ci/queue` also lists each pool host's load and speed (how long its jobs took in the last 14 days against the same
+jobs on other hosts; 100 is typical). dash-ci-pool uses them to give jobs to the fastest host with room. The endpoint is
+public, so a host is listed by a hash of its controller's name.
 
 The web adds queue times (GitHub job `created_at` → `started_at`) and the jobs
 currently waiting for a self-hosted runner. It gets these from the GitHub API for

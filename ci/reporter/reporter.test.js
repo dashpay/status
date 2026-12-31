@@ -110,6 +110,8 @@ test('reporter sends dash-ci-pool pools and each single-use runner job once', { 
     pools: { light: { size: 12, idle: 1, busy: 1, starting: 0, labels: ['self-hosted', 'Linux', 'X64', 'dash-x64-light'], backend: 'proxmox-lxc' } },
     instances: [{ name: 'r730-light-aaaaaa', pool: 'light', state: 'busy', since: now - 30 }, { name: 'r730-light-bbbbbb', pool: 'light', state: 'idle', since: now - 300 }] });
   writeFileSync(join(pool, 'status.json'), status(now));
+  writeFileSync(join(pool, 'sandboxes.json'), JSON.stringify({ time: now, host: 'r730', day: { started: 2, hours: 1.5, stopped_for_ci: 0 },
+    sandboxes: [{ id: 'fbx_1', name: 'x', os: 'linux', cpus: 8, memory_mib: 16384, state: 'running', created_at: now - 60, expires_at: now + 60, evict_at: null }] }));
   const ledgerJob = (runner, extra = {}) => JSON.stringify({ runner, pool: 'light', name: 'Lint', start: '2026-10-27T19:42:00Z', end: '2026-10-27T19:42:09Z', result: 'Succeeded', repo: 'dashpay/dash', runId: 123, attempt: 1, workflow: 'CI', ...extra }) + '\n';
   writeFileSync(join(pool, 'jobs.jsonl'), ledgerJob('r730-light-cccccc') + 'not json\n' + ledgerJob('r730-light-dddddd', { repo: undefined, result: 'Abandoned', end: null }));
 
@@ -134,6 +136,7 @@ test('reporter sends dash-ci-pool pools and each single-use runner job once', { 
     assert.deepEqual([light.name, light.controller, light.size, light.busy, light.backend, light.error], ['light', 'r730', 12, 1, 'proxmox-lxc', null]);
     assert.deepEqual(light.instances.map((i) => [i.name, i.state]), [['r730-light-aaaaaa', 'busy'], ['r730-light-bbbbbb', 'idle']]);
     assert.match(missing.error, /FileNotFoundError/);
+    assert.deepEqual([first.sandboxes.day.hours, first.sandboxes.live[0].id, first.sandboxes.live[0].memoryMib, first.sandboxes.live[0].evictAt], [1.5, 'fbx_1', 16384, null]);
     assert.deepEqual(first.jobs.map((j) => [j.runnerName, j.pool, j.result, j.repo ?? null, j.end ?? null]),
       [['r730-light-cccccc', 'light', 'Succeeded', 'dashpay/dash', '2026-10-27T19:42:09Z'], ['r730-light-dddddd', 'light', 'Abandoned', null, null]]);
 

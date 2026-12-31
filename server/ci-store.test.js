@@ -331,3 +331,14 @@ test('what needs a look: worst first, a few cases each, and no names for a visit
   assert.deepEqual([broken[0].id, broken[0].lines.length, broken[0].more], ['branch', 4, 2]);
   assert.deepEqual([lasted(59 * MIN), lasted(90 * MIN), lasted(72 * HOUR)], ['59 min', '1 h 30 min', '3 days']);
 });
+
+test('host speeds: the same jobs compared across hosts, slow hosts below 100', () => {
+  const s = open();
+  s.addRuns([run(100)], dash);
+  const on = (host, name, ran, more = {}) => Array.from({ length: 3 }, (_, i) => job({ name, ran, labels: ['dash-x64-build'], runner: `${host}-build-00000${i}`, ...more }));
+  for (const n of ['a', 'b', 'c', 'd', 'e']) s.addJobs([...on('fast', n, 8 * MIN), ...on('usual', n, 10 * MIN), ...on('slow', n, 20 * MIN)]);
+  // Neither failures, other labels, jobs seen on one host only, nor a host with too few jobs count.
+  s.addJobs([...on('slow', 'a', MIN, { conclusion: 'failure' }), ...on('slow', 'a', MIN, { labels: ['dash-x64-light'] }), ...on('fast', 'only-here', 99 * MIN), ...on('new', 'zzz', MIN)]);
+  assert.deepEqual(s.speeds(), { fast: 125, usual: 100, slow: 50 });
+  s.close();
+});

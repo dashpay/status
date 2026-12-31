@@ -7,9 +7,10 @@ import { SERIES, useTip } from '../viz.js';
 
 const STATUS = { busy: ['deploying', 'running a job'], idle: ['ok', 'idle'], offline: ['down', 'offline'], error: ['warn', 'reporter error'] };
 // A pool keeps `size` single-use runners ready; each takes one job and is replaced.
-const POOL_STATUS = { ok: ['ok', 'ready'], short: ['warn', 'below size'], draining: ['warn', 'draining'], offline: ['down', 'offline'], error: ['warn', 'reporter error'] };
+const POOL_STATUS = { ok: ['ok', 'ready'], short: ['warn', 'below size'], draining: ['warn', 'draining'], offline: ['down', 'offline'], error: ['warn', 'reporter error'], standby: ['ok', 'standing by'] };
 // A pool that is briefly short of its size stays 'ok': the server decides when that is a problem.
-const HEALTHY = new Set(['busy', 'idle', 'ok', 'draining']);
+const HEALTHY = new Set(['busy', 'idle', 'ok', 'draining', 'standby']);
+const SANDBOXES_SHOWN = 4;
 const POOL_JOBS_SHOWN = 4;
 const COMMON_LABELS = new Set(['self-hosted', 'Linux', 'X64', 'dash-ci-pool']);
 const RESULT = { Succeeded: 'lv-ok', Failed: 'lv-down', Canceled: 'text-dim', Abandoned: 'lv-warn' };
@@ -41,13 +42,14 @@ export default function CI() {
         <CiTabs />
       </div>
       {data.public && <div className="mt-2 text-[12px] text-dim">Public view: hosts are anonymised; branches, links and private repositories are left out. {session.user ? 'Your account has no access to more.' : 'Sign in for details.'}</div>}
-      <div className="mt-3 grid gap-2 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
+      <div className="mt-3 grid gap-2 grid-cols-2 md:grid-cols-4 xl:grid-cols-7">
         <Stat label="Runners online" value={`${t.online}/${t.runners}`} level={t.online + t.starting < t.runners && [...data.runners, ...data.pools].some((r) => !HEALTHY.has(r.status)) ? 'down' : 'ok'} sub={`${t.busy} busy now${t.starting ? ` · ${t.starting} starting` : ''}`} />
-        <Stat label="Waiting for a runner" value={data.queue ? t.queuedNow : '—'} level={t.queuedNow > 0 ? 'warn' : undefined}
+        <Stat label="Waiting for runner" value={data.queue ? t.queuedNow : '—'} level={t.queuedNow > 0 ? 'warn' : undefined}
           sub={t.oldestQueuedAt ? `oldest ${ago(t.oldestQueuedAt, now)}` : data.queue ? `checked ${ago(data.queue.at, now)} ago` : 'GitHub not polled yet'} />
         <Stat label="Jobs · 24h" value={t.jobs24h} sub={`${t.succeeded24h} ok · ${t.failed24h} failed${t.light24h ? ` · +${t.light24h} light` : ''}`} />
         <Stat label="Success · 24h" value={t.jobs24h ? pct((t.succeeded24h / t.jobs24h) * 100) : '—'} level={t.jobs24h && t.failed24h / t.jobs24h > 0.2 ? 'warn' : undefined} sub="of finished jobs, not light" />
         <Stat label="Utilisation · 24h" value={t.utilization24h != null ? pct(t.utilization24h * 100) : '—'} sub="busy time, all runners" />
+        <Stat label="Sandboxes now" value={t.sandboxes} sub={`fbox · ${t.sandboxHours24h} h / 24h`} />
         <Stat label="Queue time · 24h" value={secs(t.medianQueueSec24h)} sub={t.p90QueueSec24h != null ? `p90 ${secs(t.p90QueueSec24h)}` : 'median, public repos'} level={t.p90QueueSec24h > 900 ? 'warn' : undefined} />
       </div>
 
@@ -133,6 +135,7 @@ function HostCard({ h, now, bind }) {
       </div>
       {h.runners.map((r) => <RunnerRow key={r.name} r={r} now={now} bind={bind} />)}
       {h.pools.map((p, i) => <PoolRow key={`${p.name}|${i}`} p={p} now={now} bind={bind} />)}
+      {h.sandboxes && <SandboxRow s={h.sandboxes} now={now} />}
       <div className="px-3 py-1.5 border-t border-line text-faint text-[10.5px] mono">up {secs(h.uptimeSec)}{h.reporter ? ` · reporter v${h.reporter} · python ${h.python}` : ''}</div>
     </div>
   );
@@ -191,12 +194,36 @@ function PoolRow({ p, now, bind }) {
       </div>
       <div className="mt-1 text-[12px] text-dim">
         <span className="mono text-fg">{p.online}</span>/{p.size} online: <span className="mono text-fg">{p.busy}</span> running a job · <span className="mono text-fg">{p.idle}</span> waiting{p.starting ? <> · <span className="mono text-fg">{p.starting}</span> starting</> : null}
+        {p.target != null && p.target < p.size && <span title="Faster hosts have runners free, so this one keeps fewer waiting"> · wants {p.target} now</span>}
       </div>
       {p.running.slice(0, POOL_JOBS_SHOWN).map((i, n) => <JobLine key={i.name || `${i.since}|${n}`} job={i.job} start={i.since || i.job?.start} now={now} />)}
       {p.running.length > POOL_JOBS_SHOWN && <div className="mt-1 text-[12px] text-dim">+{p.running.length - POOL_JOBS_SHOWN} more running</div>}
       {p.error && <div className="mt-1 text-[11.5px] lv-warn mono truncate" title={p.error}>{p.error}</div>}
       <div className="mt-1.5"><HourStrip hours={p.hours} bind={bind} label={`${p.name} pool: busy share of its ${p.size} runners per hour, last 48 hours`} /></div>
       <div className="flex justify-between text-faint text-[10.5px] mono mt-0.5"><span>48h ago</span><span>busy share of {p.size} runners</span><span>now</span></div>
+    </div>
+  );
+}
+
+// fbox: sandboxes for agents, in the memory CI is not using. Visitors see sizes, not names.
+function SandboxRow({ s, now }) {
+  return (
+    <div className="px-3 py-2 border-t border-line">
+      <div className="flex items-center gap-2 flex-wrap text-[12px]">
+        <Dot level={s.live.length ? 'deploying' : 'ok'} className={s.live.length ? 'live' : ''} />
+        <span className="mono font-semibold">fbox sandboxes</span>
+        <span className="text-dim">{s.live.length ? `${s.live.length} running` : 'none running'}</span>
+        <span className="ml-auto text-dim text-[11px]">24h: <span className="mono text-fg">{s.day.started}</span> started · <span className="mono text-fg">{s.day.hours}</span> h{s.day.stoppedForCi ? <> · <span className="mono text-fg">{s.day.stoppedForCi}</span> stopped for CI</> : null}</span>
+      </div>
+      {s.live.slice(0, SANDBOXES_SHOWN).map((x, i) => (
+        <div key={x.id || i} className="mt-1 text-[12px] flex gap-2 min-w-0">
+          <span className="truncate">{x.name || x.os}</span>
+          <span className="text-dim mono shrink-0">{x.cpus} CPU · {Math.round((x.memoryMib || 0) / 1024)} GB</span>
+          {x.evictAt && <span className="lv-warn shrink-0">stopping for CI</span>}
+          <span className="mono text-dim shrink-0 ml-auto">{x.since ? ago(x.since, now) : ''}</span>
+        </div>
+      ))}
+      {s.live.length > SANDBOXES_SHOWN && <div className="mt-1 text-[12px] text-dim">+{s.live.length - SANDBOXES_SHOWN} more</div>}
     </div>
   );
 }

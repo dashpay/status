@@ -10,6 +10,7 @@ const TTL = { '24h': 30_000, '7d': 60_000, '30d': 120_000, '90d': 300_000 };
 const MAX_WAITING = 24, MAX_VISITORS = 16, MAX_KEPT = 200;
 const RESTART_MS = 30_000, ANSWER_MS = 60_000;
 const HEAP_MB = 224;
+const SPEEDS_MS = 3 * 3_600_000;
 
 export function createCiAnalytics({ dataDir, org = 'dashpay', token = null, github = null, clock = Date.now, log = () => {} }) {
   const waiting = new Map(), kept = new Map();
@@ -72,8 +73,18 @@ export function createCiAnalytics({ dataDir, org = 'dashpay', token = null, gith
     value.catch(() => { if (kept.get(key) === entry) kept.delete(key); });
     return value;
   }
+  // Host speeds move slowly and are read from a feed that hosts ask for every few seconds:
+  // answered at once with what is known, and worked out again every few hours.
+  let speeds = {}, speedsAt = 0;
+  function hostSpeeds() {
+    if (clock() - speedsAt > SPEEDS_MS) {
+      speedsAt = clock();
+      ask('speeds', { full: true }).then((v) => { speeds = v; }, () => { speedsAt = clock() - SPEEDS_MS + 300_000; });
+    }
+    return speeds;
+  }
   return {
-    start: thread, query,
+    start: thread, query, hostSpeeds,
     addJob: (job) => write('addJobs', [job]),
     addRun: (run, repo) => write('addRuns', [run], repo),
     close: () => { closed = true; worker?.postMessage({ close: true }); },

@@ -77,7 +77,11 @@ const isLight = (j) => j.pool === 'light';
 
 const poolKey = (p) => `${p.controller || ''}|${p.name}`;
 const poolRunners = (p) => (p.idle || 0) + (p.busy || 0) + (p.starting || 0);
-const belowSize = (p) => !p.error && !p.draining && poolRunners(p) < (p.size || 0);
+// With host priority a pool may want fewer runners than its size, or none, while faster hosts have some free.
+const wanted = (p) => p.target ?? p.size ?? 0;
+const belowSize = (p) => !p.error && !p.draining && poolRunners(p) < wanted(p);
+// A host's key in the public queue feed: hosts are not named there, but one that knows its name finds itself.
+export const hostKey = (controller) => sha256(controller).slice(0, 16);
 
 function cleanJob(j, hostId) {
   const start = ts(j?.start);
@@ -116,10 +120,21 @@ function cleanReport(b) {
     })),
     pools: (b.pools || []).filter((p) => typeof p?.name === 'string' && p.name).map((p) => ({
       name: str(p.name, 40), controller: str(p.controller, 40), backend: str(p.backend, 20), labels: Array.isArray(p.labels) ? p.labels.slice(0, 10).map((l) => str(l, 60)).filter(Boolean) : [],
-      size: int(p.size) != null ? Math.min(p.size, 1000) : null, idle: int(p.idle), busy: int(p.busy), starting: int(p.starting), draining: p.draining === true, at: ts(p.at), error: str(p.error, 300),
+      size: int(p.size) != null ? Math.min(p.size, 1000) : null, target: int(p.target), idle: int(p.idle), busy: int(p.busy), starting: int(p.starting), draining: p.draining === true, at: ts(p.at), error: str(p.error, 300),
       instances: Array.isArray(p.instances) ? p.instances.slice(0, 64).map((i) => ({ name: str(i?.name, 100), state: ['idle', 'busy', 'starting'].includes(i?.state) ? i.state : null, since: ts(i?.since) })).filter((i) => i.name && i.state) : [],
     })),
+    sandboxes: cleanSandboxes(b.sandboxes),
     jobs: b.jobs || [],
+  };
+}
+
+// fbox sandboxes: short-lived VMs for agents, in the memory CI is not using.
+function cleanSandboxes(s) {
+  if (!s || typeof s !== 'object' || !Array.isArray(s.live)) return null;
+  return {
+    at: ts(s.at), day: { started: int(s.day?.started) ?? 0, hours: num(s.day?.hours) ?? 0, stoppedForCi: int(s.day?.stopped_for_ci) ?? 0 },
+    live: s.live.slice(0, 64).map((x) => ({ id: str(x?.id, 40), name: str(x?.name, 64), os: str(x?.os, 20), cpus: int(x?.cpus), memoryMib: int(x?.memoryMib), state: str(x?.state, 20),
+      since: ts(x?.since), expires: ts(x?.expires), evictAt: ts(x?.evictAt) })).filter((x) => x.id),
   };
 }
 
@@ -572,6 +587,7 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
       }
       return hours;
     };
+    const fboxOf = (h) => (now - Date.parse(h.receivedAt) > STALE_MS ? null : h.sandboxes || null);
     const runners = [], pools = [];
     // Single-use runner names are never reused: a job whose end was missed matches no busy runner.
     const runningOn = runningJobs();
@@ -614,12 +630,12 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
         const idle = count('idle'), busy = count('busy'), starting = count('starting'), online = idle + busy;
         // A new runner starts as each one finishes its job: only a shortfall beyond those counts,
         // and only a large or a lasting one is a problem.
-        const short = belowSize(p) && (poolRunners(p) < size / 2 || live - (h.shortSince?.[poolKey(p)] ?? live) >= POOL_SHORT_MS);
-        const status = stale ? 'offline' : p.error ? 'error' : p.draining ? 'draining' : size && !online && !starting ? 'offline' : short ? 'short' : 'ok';
+        const short = belowSize(p) && (poolRunners(p) < wanted(p) / 2 || live - (h.shortSince?.[poolKey(p)] ?? live) >= POOL_SHORT_MS);
+        const status = stale ? 'offline' : p.error ? 'error' : p.draining ? 'draining' : size && !online && !starting ? (p.target === 0 ? 'standby' : 'offline') : short ? 'short' : 'ok';
         pools.push({
           host: h.id, hostLabel, receivedAt: h.receivedAt, stale, status, name: p.name, controller: p.controller, backend: p.backend, labels: p.labels,
           // A drained pool is emptied on purpose; one that shrank still counts the runners it has.
-          size, capacity: p.draining ? online + starting : Math.max(size, online + starting), online, idle, busy, starting, draining: p.draining, error: p.error,
+          size, target: p.target ?? null, capacity: p.draining ? online + starting : Math.max(size, online + starting), online, idle, busy, starting, draining: p.draining, error: p.error,
           // Oldest first, each with its job once GitHub has said which runner took it.
           running: stale ? [] : p.instances.filter((i) => i.state === 'busy').sort((a, b) => (a.since ? Date.parse(a.since) : Infinity) - (b.since ? Date.parse(b.since) : Infinity) || 0)
             .map((i) => ({ name: i.name, since: i.since, job: runningOn.get(i.name) || null })),
@@ -671,9 +687,10 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
         runners: capacity, online: online.length + sum('online'), starting: sum('starting'), busy: runners.filter((r) => r.status === 'busy').length + sum('busy'),
         jobs24h: real24h.length, succeeded24h: real24h.filter((j) => j.result === 'Succeeded').length, failed24h: real24h.filter((j) => j.result === 'Failed').length, light24h: day.length - real24h.length,
         utilization24h: capacity ? busySec / (capacity * 86_400) : null,
+        sandboxes: hosts.reduce((a, h) => a + (fboxOf(h)?.live.length || 0), 0), sandboxHours24h: Math.round(hosts.reduce((a, h) => a + (fboxOf(h)?.day.hours || 0), 0) * 10) / 10,
         medianQueueSec24h: median(dq), p90QueueSec24h: pctile(dq, 0.9), queuedNow: queued.length, oldestQueuedAt: queued[0]?.createdAt || null,
       },
-      hosts: hosts.map((h) => ({ id: h.id, label: regs[h.id]?.label || h.id, receivedAt: h.receivedAt, measuredAt: h.at, stale: now - Date.parse(h.receivedAt) > STALE_MS, reporter: h.reporter, python: h.python, ...h.host })).sort((a, b) => a.label.localeCompare(b.label)),
+      hosts: hosts.map((h) => ({ id: h.id, label: regs[h.id]?.label || h.id, receivedAt: h.receivedAt, measuredAt: h.at, stale: now - Date.parse(h.receivedAt) > STALE_MS, reporter: h.reporter, python: h.python, sandboxes: fboxOf(h), ...h.host })).sort((a, b) => a.label.localeCompare(b.label)),
       runners,
       pools,
       queue: gh.queue ? { ...gh.queue, queued: whole ? gh.queue.queued : undefined, total: queued.length, jobs: whole ? queued : queued.slice(0, 50) } : null,
@@ -713,12 +730,14 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     return {
       public: true, at: s.at, totals: s.totals,
       hosts: s.hosts.map((h) => ({ id: hostLabel.get(h.id), label: hostLabel.get(h.id), receivedAt: h.receivedAt, stale: h.stale, os: h.os, arch: h.arch, cpus: h.cpus,
-        load: h.load, memTotal: h.memTotal, memUsed: h.memUsed, uptimeSec: h.uptimeSec, disks: (h.disks || []).map((d) => ({ total: d.total, free: d.free })), docker: usage(h.docker) })),
+        load: h.load, memTotal: h.memTotal, memUsed: h.memUsed, uptimeSec: h.uptimeSec, disks: (h.disks || []).map((d) => ({ total: d.total, free: d.free })), docker: usage(h.docker),
+        // What agents work on is nobody else's business: sizes and times only.
+        sandboxes: h.sandboxes && { ...h.sandboxes, live: h.sandboxes.live.map(({ os, cpus, memoryMib, state, since }) => ({ os, cpus, memoryMib, state, since })) } })),
       runners: s.runners.map((r) => ({ host: hostLabel.get(r.host), hostLabel: hostLabel.get(r.host), name: runnerOf(r.name), status: r.status, stale: r.stale, receivedAt: r.receivedAt,
         kind: r.kind, version: r.version, day: r.day, hours: r.hours,
         job: r.job && (isPrivate(r.job) || r.job.visibility !== 'public' ? { name: null, repo: 'private repository', workflow: 'private workflow', start: r.job.start } : shown(r.job)) })),
       pools: s.pools.map((p) => ({ host: hostLabel.get(p.host), hostLabel: hostLabel.get(p.host), name: p.name, status: p.status, stale: p.stale, receivedAt: p.receivedAt, backend: p.backend, labels: p.labels,
-        size: p.size, capacity: p.capacity, online: p.online, idle: p.idle, busy: p.busy, starting: p.starting, draining: p.draining, running: p.running.map((i) => ({ since: i.since, job: i.job && !isPrivate(i.job) ? shown(i.job) : null })), day: p.day, hours: p.hours })),
+        size: p.size, target: p.target, capacity: p.capacity, online: p.online, idle: p.idle, busy: p.busy, starting: p.starting, draining: p.draining, running: p.running.map((i) => ({ since: i.since, job: i.job && !isPrivate(i.job) ? shown(i.job) : null })), day: p.day, hours: p.hours })),
       queue: s.queue && { at: s.queue.at, jobs: s.queue.jobs.filter((j) => !privateRepos.has(j.repo)).map((j) => ({ id: j.id, repo: j.repo, workflow: j.workflow, name: j.name, labels: j.labels, createdAt: j.createdAt })) },
       workflows: s.workflows.map((w) => ({ ...w, repo: repo(w.repo), workflow: masked(w.repo, w.workflow) })),
       daily: s.daily,
@@ -743,6 +762,17 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     };
   }
 
+  // For the pools' own host priority: each controller's load now and how fast its host is
+  // (speeds(): pool name as in the job history -> speed, 100 being typical).
+  function hostLoads(speeds = {}) {
+    const now = clock(), out = new Map();
+    for (const h of list(dirs.hosts)) {
+      if (now - Date.parse(h.receivedAt) > STALE_MS) continue;
+      for (const p of h.pools || []) if (p.controller) out.set(p.controller, { key: hostKey(p.controller), load5: h.host?.load?.[1] ?? null, cpus: h.host?.cpus ?? null, speed: speeds[p.controller] ?? null });
+    }
+    return [...out.values()];
+  }
+
   // Hosts that no longer report and runners that are offline, without adding up any job. Signed out: numbered, not named.
   function fleet({ full = false } = {}) {
     const now = clock(), regs = reporters(), hosts = list(dirs.hosts), stale = [], offline = [];
@@ -754,5 +784,5 @@ export function createCi({ dataDir, fetcher = fetch, clock = Date.now, github = 
     return { hosts: hosts.length, stale, offline };
   }
 
-  return { addReporter, removeReporter, authenticate, ingest, summary, publicSummary, poolCapacity, fleet, tick, reporters, repos };
+  return { addReporter, removeReporter, authenticate, ingest, summary, publicSummary, poolCapacity, hostLoads, fleet, tick, reporters, repos };
 }

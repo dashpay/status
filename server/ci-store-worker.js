@@ -7,7 +7,7 @@ import { createGithubApi } from './ci-github.js';
 import { createCiStore } from './ci-store.js';
 import { createRunSync } from './ci-runs.js';
 
-const QUERIES = new Set(['usage', 'jobs', 'steps', 'failures', 'workflows', 'caches', 'signals', 'health']);
+const QUERIES = new Set(['usage', 'jobs', 'steps', 'failures', 'workflows', 'caches', 'signals', 'health', 'speeds']);
 const log = (...a) => parentPort.postMessage({ log: a.map(String) });
 const { path, historyPath, org, token, github } = workerData;
 // What visitors were told before is thrown away when a repository turns private.
