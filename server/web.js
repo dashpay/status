@@ -831,7 +831,7 @@ export function createWeb({ dataDir, origin, auth: authDeps, fetcher = fetch, cl
     const window = typeof req.query.window === 'string' ? req.query.window : '7d';
     res.json(orgQueue.capacity({ full: seesInfrastructure(user(req)), window }));
   });
-  app.get('/api/ci/queue', (req, res) => res.json(seesInfrastructure(user(req)) ? orgQueue.summary({ full: true }) : cached('ci-queue', () => orgQueue.summary())));
+  app.get('/api/ci/queue', (req, res) => res.json({ ...(seesInfrastructure(user(req)) ? orgQueue.summary({ full: true }) : cached('ci-queue', () => orgQueue.summary())), hosts: cached('ci-loads', () => ci.hostLoads(ciHistory.hostSpeeds())) }));
   // The CI history (server/ci-store.js). Every answer is the public one unless the account sees the infrastructure pages.
   const word = (v, max = 40) => (typeof v === 'string' && v.length <= max ? v : undefined);
   const ciQuestion = (req) => ({ full: seesInfrastructure(user(req)), window: word(req.query.window),

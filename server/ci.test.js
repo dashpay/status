@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createCi } from './ci.js';
+import { createCi, hostKey } from './ci.js';
 import { createOrgQueue } from './ci-queue.js';
 
 const T0 = Date.parse('2026-09-29T12:00:00Z');
@@ -811,4 +811,30 @@ test('hour strip and daily chart: jobs count in the hours and on the UTC day the
   assert.equal(busy['2026-09-27T13:00Z'], 0.5);
   assert.equal(s.runners[0].day.busySec, 150 * 60);
   assert.deepEqual(Object.fromEntries(s.daily.filter((d) => d.succeeded).map((d) => [d.day, d.succeeded])), { '2026-09-24': 1, '2026-09-27': 1, '2026-09-28': 1, '2026-09-29': 1 });
+});
+
+test('host priority and fbox: a pool standing by is no shortfall; sandboxes are shown, without names to visitors', () => {
+  const ci = createCi({ dataDir: mkdtempSync(join(tmpdir(), 'ci-')), clock: () => T0 });
+  const { id } = ci.addReporter('r730');
+  const pool = { name: 'build', controller: 'r730-fast', backend: 'qemu-vm', labels: ['dash-x64-build'], size: 6, target: 0, idle: 0, busy: 0, starting: 0, draining: false, at: iso(T0), instances: [] };
+  const box = { id: 'fbx_1', name: 'secret-project', os: 'linux', cpus: 8, memoryMib: 16384, state: 'running', since: iso(T0 - 60_000), expires: iso(T0 + 60_000), evictAt: null };
+  const send = (p, sandboxes) => ci.ingest(id, { ...report(), runners: [], pools: [p], sandboxes });
+  send(pool, { at: iso(T0), day: { started: 7, hours: 12.5, stopped_for_ci: 1 }, live: [box, { nonsense: true }] });
+  const s = ci.summary();
+  assert.deepEqual([s.pools[0].status, s.pools[0].target, s.totals.runners], ['standby', 0, 6]);
+  assert.deepEqual([s.totals.sandboxes, s.totals.sandboxHours24h, s.hosts[0].sandboxes.live[0].name], [1, 12.5, 'secret-project']);
+  assert.deepEqual(s.hosts[0].sandboxes.day, { started: 7, hours: 12.5, stoppedForCi: 1 });
+  const pub = ci.publicSummary();
+  assert.ok(!/secret-project|fbx_1/.test(JSON.stringify(pub)));
+  assert.equal(pub.hosts[0].sandboxes.live[0].cpus, 8);
+  send({ ...pool, target: 4, idle: 1 }, null);
+  assert.deepEqual([ci.summary().pools[0].status, ci.summary().hosts[0].sandboxes], ['short', null]);
+  send({ ...pool, target: undefined }, 'nonsense');
+  assert.equal(ci.summary().pools[0].status, 'offline', 'without a target its size counts');
+  const [load] = ci.hostLoads({ 'r730-fast': 51 });
+  assert.deepEqual(Object.keys(load), ['key', 'share', 'speed']);
+  assert.deepEqual([load.key, load.speed], [hostKey('r730-fast'), 51]);
+  const loaded = (cpus, five) => { ci.ingest(id, { ...report(), host: { ...report().host, cpus, load: [0, five, 0] }, runners: [], pools: [pool] }); return ci.hostLoads()[0].share; };
+  assert.deepEqual([loaded(32, 0), loaded(32, 22), loaded(32, 70), loaded(32, null)], [1, 1, 0.4, null]);
+  assert.ok(!JSON.stringify(ci.hostLoads()).includes('r730'));
 });

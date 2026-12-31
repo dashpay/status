@@ -345,6 +345,21 @@ def add_meta(r, job, workers):
         pass
 
 
+def collect_sandboxes(path, now):
+    """The fbox sandboxes a host has now, and its totals for the last day; None if it hosts none."""
+    try:
+        with open(path) as f:
+            s = json.load(f)
+    except FileNotFoundError:
+        return None
+    if now - s['time'] > POOL_STALE:
+        return None
+    when = lambda t: iso(t) if t else None
+    return dict(at=iso(s['time']), day=s.get('day'),
+                live=[dict(id=x.get('id'), name=x.get('name'), os=x.get('os'), cpus=x.get('cpus'), memoryMib=x.get('memory_mib'), state=x.get('state'),
+                           since=when(x.get('created_at')), expires=when(x.get('expires_at')), evictAt=when(x.get('evict_at'))) for x in s.get('sandboxes', [])][:64])
+
+
 def collect_pool(directory, state, pending, now):
     """Pools of a dash-ci-pool controller; its newly finished jobs go to `pending`."""
     pools, error = [], None
@@ -356,7 +371,7 @@ def collect_pool(directory, state, pending, now):
         instances = [] if stale else status.get('instances', [])
         for name, p in sorted(status.get('pools', {}).items()):
             counts = dict(idle=0, busy=0, starting=0) if stale else {k: p.get(k) for k in ('idle', 'busy', 'starting')}
-            pools.append(dict(controller=status.get('host'), name=name, backend=p.get('backend'), labels=p.get('labels', []), size=p.get('size'),
+            pools.append(dict(controller=status.get('host'), name=name, backend=p.get('backend'), labels=p.get('labels', []), size=p.get('size'), target=p.get('target'),
                               draining=status.get('draining') is True, at=iso(status['time']),
                               error='dash-ci-pool has not updated its status for %d min' % (age // 60) if stale else None,
                               instances=[dict(name=i['name'], state=i['state'], since=iso(i['since'])) for i in instances if i.get('pool') == name][:64],
@@ -518,6 +533,12 @@ def collect(config, state, now):
             pools += collect_pool(directory, state, pending, now)
         except Exception as e:
             pools.append(dict(name=os.path.basename(directory.rstrip('/')) or 'dash-ci-pool', error=describe(e)))
+    sandboxes = None
+    for path in [os.path.join(d, 'sandboxes.json') for d in config.get('pools', [])] + config.get('sandboxes', []):
+        try:
+            sandboxes = sandboxes or collect_sandboxes(path, now)
+        except Exception:  # extra detail: never at the cost of the report
+            pass
     del pending[:-MAX_PENDING]
     try:
         host = host_metrics()
@@ -530,7 +551,7 @@ def collect(config, state, now):
             slow['docker'] = dict(error=str(e)[:200])
         slow['dockerAt'] = now
     host['docker'] = slow.get('docker')
-    return dict(v=1, reporter=REPORTER_VERSION, python=platform.python_version(), at=iso(now), host=host, runners=runners, pools=pools)
+    return dict(v=1, reporter=REPORTER_VERSION, python=platform.python_version(), at=iso(now), host=host, runners=runners, pools=pools, sandboxes=sandboxes)
 
 
 def post(config, payload):
