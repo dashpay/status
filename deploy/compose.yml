@@ -31,4 +31,13 @@ services:
       STATUS_MODE: agent
       STATUS_DATA_DIR: /data
       AGENT_PRIVATE_DIR: /agent
+    # The only container that may use the host's AWS role. It talks to web through
+    # /data, never over the network, so it has a bridge of its own, and
+    # deploy/metadata-guard.sh lets the metadata service answer that bridge only.
+    networks: [agent]
     volumes: ["/srv/dash-status/data:/data", "/srv/dash-status/agent:/agent"]
+networks:
+  agent:
+    driver_opts:
+      # metadata-guard.sh names this interface.
+      com.docker.network.bridge.name: dash-agent

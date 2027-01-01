@@ -472,6 +472,33 @@ images, the running one and the one before, and writes one line per run to
 on `127.0.0.1:3002`. Operation history and agent state survive redeploys; an
 agent restart during a running operation marks it interrupted (resumable).
 
+### AWS credentials on the host
+
+The host's role is for the agent alone. The metadata service allows two hops, so
+without a rule any container could take it. The agent has a bridge of its own
+(`dash-agent`, [deploy/compose.yml](deploy/compose.yml)) and
+[deploy/metadata-guard.sh](deploy/metadata-guard.sh) drops what any other
+container on a Docker network sends to the metadata service. A container with
+`network_mode: host` is the host as far as the network goes and is not held by
+it, so none of the compose files may use that (a test checks it). Install it once, **after** a full
+rollout of a revision that has the bridge, or the agent loses its access too:
+
+```sh
+sudo cp /opt/dash-status/src/deploy/dash-status-metadata-guard.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now dash-status-metadata-guard
+sudo /opt/dash-status/src/deploy/metadata-guard.sh status
+```
+
+Once the unit is installed, `deploy.sh` sets the rule after every rollout by the
+network the running agent is on: on with the bridge, off without it. So going
+back to a revision from before the bridge, by hand or after a failed rollout,
+does not cut the agent off. When the rule cannot be set, the script ends with
+exit code 3 and leaves the healthy stack running. A revision from before the
+bridge has no guard script either, so a reboot on it comes up without the rule:
+that is meant, its agent needs the access. Docker does not depend on the unit,
+so that a firewall error does not take the console down. Coming forward again from such a revision uses its
+older `deploy.sh`; afterwards run `sudo systemctl restart dash-status-metadata-guard`.
+
 ### Separate Mainnet observer
 
 Mainnet is report-only and never an EC2/support-fleet target. On the authorized
