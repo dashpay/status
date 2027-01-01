@@ -472,6 +472,24 @@ images, the running one and the one before, and writes one line per run to
 on `127.0.0.1:3002`. Operation history and agent state survive redeploys; an
 agent restart during a running operation marks it interrupted (resumable).
 
+### AWS credentials on the host
+
+The host's role is for the agent alone. The metadata service allows two hops, so
+without a rule any container could take it. The agent has a bridge of its own
+(`dash-agent`, [deploy/compose.yml](deploy/compose.yml)) and
+[deploy/metadata-guard.sh](deploy/metadata-guard.sh) drops what any other
+container sends to the metadata service. Install it once, **after** a full
+rollout of a revision that has the bridge, or the agent loses its access too:
+
+```sh
+sudo cp /opt/dash-status/src/deploy/dash-status-metadata-guard.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now dash-status-metadata-guard
+sudo /opt/dash-status/src/deploy/metadata-guard.sh status
+```
+
+Before going back to a revision without the bridge, run
+`sudo systemctl disable --now dash-status-metadata-guard`.
+
 ### Separate Mainnet observer
 
 Mainnet is report-only and never an EC2/support-fleet target. On the authorized

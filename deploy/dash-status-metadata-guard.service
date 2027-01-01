@@ -1,0 +1,14 @@
+[Unit]
+Description=Only the status agent's containers reach the instance metadata service
+# Before Docker, so that no container starts without the rule.
+Before=docker.service
+After=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/dash-status/src/deploy/metadata-guard.sh on
+ExecStop=/opt/dash-status/src/deploy/metadata-guard.sh off
+
+[Install]
+WantedBy=multi-user.target
