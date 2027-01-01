@@ -23,7 +23,14 @@ export async function cycle({ dataDir, ci, now = Date.now() }) {
   // dashboard operations, so their expected downtime is not filed as new.
   const activity = recognizeActivity({ settings, states, previous: previous?.activity, now });
   const websites = readJSON(join(dataDir, 'websites', 'report.json'));
-  const derived = deriveIssues({ settings, states, operations, maintenance, activity, ci: (ci || createCi({ dataDir })).summary({ admin: true, whole: true }), aws, websites, now });
+  // The organisation's queue as the web process last saved it (ci-queue.js, within a second of
+  // every change): the jobs that wait or run now, and those of the last day that ended. Only read
+  // to tell a runner stopped for a release build from one that is down; when it cannot be read,
+  // such a stop is filed as before.
+  const orgQueue = readJSON(join(dataDir, 'ci', 'org-queue.json'));
+  const ciJobs = orgQueue?.jobs && typeof orgQueue.jobs === 'object'
+    ? [...Object.values(orgQueue.jobs), ...(Array.isArray(orgQueue.done) ? orgQueue.done : [])] : null;
+  const derived = deriveIssues({ settings, states, operations, maintenance, activity, ci: (ci || createCi({ dataDir })).summary({ admin: true, whole: true }), ciJobs, aws, websites, now });
   const state = reconcile(previous, derived, now);
   state.maintenance = maintenance;
   state.activity = activity;

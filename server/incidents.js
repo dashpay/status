@@ -117,6 +117,33 @@ export const PAGE_FAILURES = 2; // readings in a row before a page that is wrong
 export const EGRESS_MAX_AGE_MS = 2 * 3600_000; // four collections of the data transfer report
 export const BLOCKLIST_MAX_AGE_MS = 30 * 60_000; // three passes of the agent over the network ACLs
 export const BLOCKLIST_APPLY_MS = 10 * 60_000; // a change to the block list is applied within a minute or two
+// A runner that is stopped on purpose while a Platform release build needs its host's memory
+// (the service dash-ci-release-yield there): it stops the container between two jobs while a
+// release job waits or runs, and starts it again when none does, after five hours at the latest.
+// The reporter can only say that the container has exited, which is also what a crashed runner
+// looks like, so the stop is no fault only while the organisation's queue shows such a job, or
+// showed one until a few minutes ago (the service hears of the end from its host's allocator,
+// two minutes later on 2026-12-29). Anything else about the runner, and every other runner, is
+// judged as before.
+// The service stops the runner only between two jobs: while GitHub still has a job running on it
+// (`runner`, its name there), an exited container is a runner that died, and is filed.
+export const RELEASE_YIELD = [{ host: 'ubuntu-runner-1', container: 'dash-ci-runner-2', runner: 'ubuntu-runner-2' }];
+export const RELEASE_YIELD_LIMIT_MS = 5 * 3600_000;
+export const RELEASE_YIELD_RETURN_MS = 5 * 60_000;
+const RELEASE_LABEL = /^platform-release-/i;
+// The release job that explains a stop measured at `at`, or null. `jobs` are the jobs of the
+// organisation's queue (ci-queue.js), active and finished; without them nothing is explained.
+export function releaseNeed(jobs, at) {
+  if (!Array.isArray(jobs) || !Number.isFinite(at)) return null;
+  return jobs.find((j) => {
+    if (!j || j.repo !== 'dashpay/platform') return false;
+    if (!(Array.isArray(j.labels) && j.labels.some((l) => RELEASE_LABEL.test(String(l)))) && !RELEASE_LABEL.test(String(j.runner || ''))) return false;
+    const made = Date.parse(j.createdAt || j.queuedAt || j.startedAt);
+    if (!Number.isFinite(made) || at - made > RELEASE_YIELD_LIMIT_MS || made > at) return false;
+    if (j.status === 'in_progress' || j.status === 'queued') return true;
+    return at - Date.parse(j.completedAt) <= RELEASE_YIELD_RETURN_MS; // false without an end
+  }) || null;
+}
 // What the agent says of a pass, in words (agent/aws-blocklist.js): of the whole account, and of one ACL (the last two). Any other error is its name.
 const BLOCKLIST_ERRORS = { NoTaggedNetworkAcl: 'no network ACL is tagged for the block list (tag DashStatusBlocklist = managed): nothing is applied',
   NetworkAclNotTagged: 'a network ACL that holds denies is no longer tagged for the block list', ShadowedByLowerRule: 'a deny is behind a lower rule that allows the address, and does nothing',
@@ -197,7 +224,7 @@ function passedLater(passed, job) {
   return next ? { reason: 'later_run_passed', ...next } : null;
 }
 
-export function deriveIssues({ settings, states, ci, aws, websites = null, operations = [], maintenance = {}, activity = null, now = Date.now() }) {
+export function deriveIssues({ settings, states, ci, ciJobs = null, aws, websites = null, operations = [], maintenance = {}, activity = null, now = Date.now() }) {
   const issues = [], sources = {}, checks = {}, samples = {}, suppressions = {}, heldInstances = new Set();
   // Where a target that is absent can be told from a target that was not
   // looked at: only a complete, current inventory says "it is not there". The
@@ -352,7 +379,12 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
       const rk = `${key}:runner:${r.name}`;
       const valid = source(rk, measuredAt, fresh(r.receivedAt, now, 180_000) && r.receivedAt === h.receivedAt, 180_000);
       check('ci', h.id, r.name, 'runner_offline', rk, valid && ['idle', 'busy'].includes(r.status));
-      if (valid && ['offline', 'error'].includes(r.status)) add('ci', h.id, r.name, 'runner_offline', 'warning', rk, { busy: !!r.job, status: r.status, sharedHumanHost: true }, measuredAt);
+      // Stopped to make room for a release build: not filed, and not counted as recovered either
+      // (the check above stays unclear), so a case that was open before the build stays open.
+      const yields = RELEASE_YIELD.find((y) => y.host === h.id && y.container === r.container);
+      const yielding = !!yields && r.status === 'error' && r.containerState?.status === 'exited' && !!releaseNeed(ciJobs, Date.parse(measuredAt))
+        && !ciJobs.some((j) => j?.status === 'in_progress' && j.runner === yields.runner);
+      if (valid && ['offline', 'error'].includes(r.status) && !yielding) add('ci', h.id, r.name, 'runner_offline', 'warning', rk, { busy: !!r.job, status: r.status, sharedHumanHost: true }, measuredAt);
     }
   }
   source('ci:queue:monitor', iso(now), true, 180_000);
