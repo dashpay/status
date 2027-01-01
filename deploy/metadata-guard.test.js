@@ -14,6 +14,8 @@ test('the metadata guard names the bridge that only the agent is on', () => {
   assert.equal(read('./metadata-guard.sh').match(/^bridge=(\S+)/m)?.[1], bridge);
   const agent = compose.slice(compose.indexOf('\n  agent:\n'), compose.indexOf('\nnetworks:\n'));
   assert.match(agent, /\n {4}networks: \[agent\]\n/);
+  for (const f of readdirSync(new URL('.', import.meta.url)).filter(f => f.endsWith('compose.yml')))
+    assert.doesNotMatch(read(`./${f}`), /network_mode|^\s*(privileged|pid):/m, `${f}: the guard does not hold a container on the host's network`);
   const uses = readdirSync(new URL('.', import.meta.url)).filter(f => f.endsWith('compose.yml'))
     .flatMap(f => read(`./${f}`).match(/^ {4}networks:.*$/gm) || []);
   assert.deepEqual(uses, ['    networks: [agent]'], 'no other service joins a network by name');

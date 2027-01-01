@@ -1,7 +1,8 @@
 #!/bin/sh
 # Only the agent's bridge may reach the instance metadata service, which hands
-# out the host's AWS role. Every other container is refused, one added later
-# too. The host itself is not affected: its traffic is not forwarded.
+# out the host's AWS role. Every other container on a Docker network is refused,
+# one added later too. The host itself is not affected, its traffic is not
+# forwarded; nor is a container with network_mode: host, so there must be none.
 # Usage: metadata-guard.sh on|off|status      (root; README, "AWS credentials on the host")
 set -eu
 bridge=dash-agent   # deploy/compose.yml, networks.agent

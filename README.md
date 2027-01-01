@@ -478,7 +478,9 @@ The host's role is for the agent alone. The metadata service allows two hops, so
 without a rule any container could take it. The agent has a bridge of its own
 (`dash-agent`, [deploy/compose.yml](deploy/compose.yml)) and
 [deploy/metadata-guard.sh](deploy/metadata-guard.sh) drops what any other
-container sends to the metadata service. Install it once, **after** a full
+container on a Docker network sends to the metadata service. A container with
+`network_mode: host` is the host as far as the network goes and is not held by
+it, so none of the compose files may use that (a test checks it). Install it once, **after** a full
 rollout of a revision that has the bridge, or the agent loses its access too:
 
 ```sh
