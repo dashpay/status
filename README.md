@@ -487,8 +487,11 @@ sudo systemctl daemon-reload && sudo systemctl enable --now dash-status-metadata
 sudo /opt/dash-status/src/deploy/metadata-guard.sh status
 ```
 
-Before going back to a revision without the bridge, run
-`sudo systemctl disable --now dash-status-metadata-guard`.
+Once the unit is installed, `deploy.sh` sets the rule after every rollout by the
+network the running agent is on: on with the bridge, off without it. So going
+back to a revision from before the bridge, by hand or after a failed rollout,
+does not cut the agent off. Coming forward again from such a revision uses its
+older `deploy.sh`; afterwards run `sudo systemctl restart dash-status-metadata-guard`.
 
 ### Separate Mainnet observer
 

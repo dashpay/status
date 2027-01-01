@@ -111,12 +111,30 @@ compose() {
   # shellcheck disable=SC2086 # deliberate word splitting of fixed option lists
   docker compose $env_file $files "$@"
 }
+# The metadata guard (README, "AWS credentials on the host") follows the agent
+# that runs, not the revision asked for: a rollout that went back, or a web-only
+# one, may leave an agent without the bridge, and the rule would take its AWS
+# access. Going back can also remove the script, so a copy is kept.
+guard_unit=${GUARD_UNIT:-/etc/systemd/system/dash-status-metadata-guard.service}
+if [ -f deploy/metadata-guard.sh ]; then cp deploy/metadata-guard.sh "$tmp/metadata-guard.sh"; fi
+guard() {
+  [ -f "$guard_unit" ] && [ -f "$tmp/metadata-guard.sh" ] || return 0
+  agent=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=agent | head -n 1)
+  # No agent, or no answer about it: nobody's access is at stake, leave the rule.
+  [ -n "$agent" ] || return 0
+  networks=$(docker inspect --format '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$agent") || return 0
+  case " $networks" in *" ${project}_agent "*) want=on ;; *) want=off ;; esac
+  sh "$tmp/metadata-guard.sh" "$want" || echo "WARNING: the metadata guard could not be turned $want" >&2
+}
 # The key helper serves one read per request and runs no operation, so a
 # web-only rollout may replace it together with web.
 roll() {
   # shellcheck disable=SC2086 # deliberate word splitting of a fixed service list
   if [ "$only" = web ]; then compose up -d --no-deps --pull never $web_services
   else compose up -d --pull never --remove-orphans; fi
+  rolled=$?
+  guard
+  return $rolled
 }
 # Web answers, and every container of the stack is running and passes its own
 # check: web's health endpoint does not consult the key socket or the agent.
