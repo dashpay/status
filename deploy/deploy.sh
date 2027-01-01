@@ -89,6 +89,8 @@ fi
 if [ -n "${DEPLOY_CHECK:-}" ]; then echo "checks passed for $image (${new}); nothing was changed"; exit 0; fi
 
 install -d -o 1000 -g 1000 -m 0750 /srv/dash-status/data
+# Mounted by itself (read-only in web), so it has to be there first.
+[ -d /srv/dash-status/data/ops ] || install -d -o 1000 -g 1000 -m 0755 /srv/dash-status/data/ops
 install -d -o 1000 -g 1000 -m 0700 /srv/dash-status/agent /srv/dash-status/agent/devnets
 # Preserve the optional sidecars on every rollout: each is on wherever its
 # directory exists. Leaving a file out would drop what it gives web and, on a

@@ -6,12 +6,13 @@ import { reviewedRollout, rolloutArgs, rolloutFor, trackRollout } from '../share
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { COMPONENTS, COMPONENT_REPOS, CORE_ONLY_REFUSAL as CORE_ONLY, adminFor, coreOnlyHeld, operatorFor, readJSON, validateDevnetDefaults, writeAtomic } from '../shared/settings.js';
 import { createDevnets, validateDevnetRequest } from './devnets.js';
 import { createReset, validateReset } from './reset.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const NETWORK = /^[a-z][a-z0-9-]{0,62}$/;
 const ACTIONS = new Set(['upgrade', 'deploy', 'enroll', 'doctor']);
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'rejected']);
 const REPO_COMPONENT = Object.fromEntries(Object.entries(COMPONENT_REPOS).flatMap(([c, r]) => [[r, c], [`index.docker.io/${r}`, c]]));
@@ -125,12 +126,27 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
   const running = new Map();
   const live = new Map(); // id -> record object owned by a running run()
   let shuttingDown = false; // set by shutdown(): stopped operations are interrupted, not failed
+  const refused = new Set(); // op file and mtime, so that a refused record is logged once
   const seen = new Map(); // op file -> { mtime, status } so tick() skips unchanged records
   const recordPath = (id) => join(ops, `${id}.json`);
   const logPath = (id) => join(ops, `${id}.log`);
   const load = (id) => readJSON(recordPath(id));
   const save = (r) => { r.updatedAt = new Date().toISOString(); writeAtomic(recordPath(r.id), JSON.stringify(r)); onChange(r); return r; };
   const write = (id, line) => appendFileSync(logPath(id), `${new Date().toISOString().slice(11, 19)} ${line}\n`);
+
+  // What a record names is used as a path and as a program, so a record counts
+  // only when it has the shape this agent writes: its own id, a plain network
+  // name, and a program in the agent's private directory.
+  const priv = [dirs.private, work].filter(Boolean).map((d) => resolve(d) + sep);
+  const ownProgram = (p) => p === undefined || p === binary || (typeof p === 'string' && resolve(p) === p && priv.some((d) => p.startsWith(d)));
+  const recordProblem = (r, id) => {
+    if (!UUID.test(id) || r.id !== id) return 'id';
+    if (!NETWORK.test(r.network) || r.request?.network !== r.network) return 'network';
+    if (r.attempt !== undefined && !Number.isSafeInteger(r.attempt)) return 'attempt';
+    if (r.execId !== undefined && !(typeof r.execId === 'string' && r.execId.startsWith(id) && /^(\.\d+)?$/.test(r.execId.slice(id.length)))) return 'execId';
+    if (!ownProgram(r.binary) || !ownProgram(r.artifacts?.bin)) return 'program';
+    return null;
+  };
 
   // An agent restart leaves a dashnet runner claim behind; mark it resumable.
   for (const f of readdirSync(ops).filter((f) => f.endsWith('.json'))) {
@@ -419,6 +435,11 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
       const r = readJSON(path);
       seen.set(f, { mtime, status: r?.status });
       if (!r || running.has(r.network) || !['queued', 'confirmed'].includes(r.status)) continue;
+      const problem = recordProblem(r, f.slice(0, -5));
+      if (problem) {
+        if (!refused.has(`${f} ${mtime}`)) { refused.add(`${f} ${mtime}`); log(`operation record ${f} not run: unexpected ${problem}`); }
+        continue;
+      }
       if ([...running.keys()].includes(r.network)) continue;
       // Accepted before the devnet was declared Core only: it does not reach the engine.
       if (r.request?.action !== 'delete-devnet' && coreOnlyHeld(devnets.registry(), r.network)) {
@@ -433,6 +454,7 @@ export function createOps({ settings: getSettings, dirs, key, pool, binary, onCh
   }
 
   function handle(s, q) {
+    if (!q || !UUID.test(q.id) || !NETWORK.test(q.network)) throw new Error('invalid request');
     // `token` is audit detail only (the API token a bot acted through); access is the account's.
     const actor = q.actor && Number.isInteger(q.actor.id) ? { id: q.actor.id, login: String(q.actor.login).slice(0, 39), ...(/^[a-f0-9]{8}$/.test(q.actor.token) ? { token: q.actor.token } : {}) } : null;
     const who = actor?.token ? `${actor.login} (API token ${actor.token})` : actor?.login;
