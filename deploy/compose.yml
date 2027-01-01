@@ -22,7 +22,9 @@ services:
       STATUS_DATA_DIR: /data
       PUBLIC_ORIGIN: https://status.testnet.networks.dash.org
     ports: ["127.0.0.1:3006:3001"]
-    volumes: ["/srv/dash-status/data:/data"]
+    # Operation records are the agent's: web asks for an operation through
+    # /data/requests and only reads what became of it.
+    volumes: ["/srv/dash-status/data:/data", "/srv/dash-status/data/ops:/data/ops:ro"]
   agent:
     <<: *common
     mem_limit: 768m
