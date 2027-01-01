@@ -490,7 +490,11 @@ sudo /opt/dash-status/src/deploy/metadata-guard.sh status
 Once the unit is installed, `deploy.sh` sets the rule after every rollout by the
 network the running agent is on: on with the bridge, off without it. So going
 back to a revision from before the bridge, by hand or after a failed rollout,
-does not cut the agent off. Coming forward again from such a revision uses its
+does not cut the agent off. When the rule cannot be set, the script ends with
+exit code 3 and leaves the healthy stack running. A revision from before the
+bridge has no guard script either, so a reboot on it comes up without the rule:
+that is meant, its agent needs the access. Docker does not depend on the unit,
+so that a firewall error does not take the console down. Coming forward again from such a revision uses its
 older `deploy.sh`; afterwards run `sudo systemctl restart dash-status-metadata-guard`.
 
 ### Separate Mainnet observer
