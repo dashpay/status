@@ -292,6 +292,11 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
       const held = !exempt && (suppressed || activity?.hosts?.[activityKey(n.name, h)]?.held === true);
       const id = check('network', n.name, h.name, 'host_health', hk, valid, hi, {
         kind: 'host', suppressed: held, exempt, healthyRules: valid ? hostProofs(row, n, settings, coreTip, platformTip, now) : [],
+        // The containers Docker listed, by the fault each would be, when the probe could say: a probe that could not
+        // list them reports none (`containers` null, the failure among its `errors`) and is still a probe that
+        // succeeded. Only a listing says that a container is not there (lapsed, in reconcile).
+        listed: valid && Array.isArray(row.data.containers) && Array.isArray(row.data.errors) && row.data.errors.length === 0
+          ? row.data.containers.filter(object).map((k) => faultKey('container', String(k.name))) : null,
         sampleKey: idFor('network', n.name, resource, 'explorer_sample', identity), maxLagBlocks: settings.thresholds.platformLagBlocks,
       });
       if (fresh(h.probe?.at, now, max) && text(resource)) {
@@ -697,6 +702,24 @@ export function reconcile(previous, derived, now = Date.now()) {
     return quiet;
   };
   const settled = (quiet) => new Set(Object.entries(quiet).filter(([, v]) => v.n >= QUIET_SAMPLES).map(([f]) => f));
+  // A hold takes nothing off a case: while it lasts nothing is proven and no
+  // quiet sample counts. A host therefore comes out of an operation with the
+  // containers the operation itself started and removed, above all the
+  // engine's `dashnet-<id>-<host>-render` helper, read in the second it was
+  // being removed. Nothing can prove such a container healthy, so after the
+  // hold it took QUIET_SAMPLES to drop it: ten minutes, while triage counts a
+  // fault after three. A host in order was filed as a critical incident 23
+  // minutes after the operation that built it (three times in nine days).
+  // `heldFaults` are the container faults of a case that were read under a
+  // hold and never outside one. The first valid observation after the hold
+  // decides about them: one it reports is a fault like any other from then
+  // on, and one whose container Docker no longer lists is dropped at once. A
+  // probe that could not list the containers drops nothing, a container that
+  // was read outside a hold takes its quiet samples as before, and no other
+  // kind of fault is touched: a report without it need not have looked.
+  const heldOnly = (issue) => (Array.isArray(issue?.heldFaults) ? issue.heldFaults.filter(text) : []);
+  const lapsed = (issue, check) => new Set(Array.isArray(check?.listed) && positive(issue, check) ? heldOnly(issue).filter((f) => !check.listed.includes(f)) : []);
+  const containerFault = (f) => f.startsWith('["container",');
   // Why an open case is over although nothing recovered. Checked before holds
   // and exclusions: neither keeps alive a case whose subject no longer exists.
   // (A network's own collector and discovery cases always have a check while
@@ -758,7 +781,7 @@ export function reconcile(previous, derived, now = Date.now()) {
   const close = (issue, at, evidence) => {
     issue.status = 'resolved'; issue.resolvedAt = iso(now); if (at) issue.observedAt = at;
     if (evidence) issue.resolutionEvidence = evidence; else delete issue.resolutionEvidence;
-    issue.suppressed = false; delete issue.missingSince; delete issue.quiet; delete issue.absentAt;
+    issue.suppressed = false; delete issue.missingSince; delete issue.quiet; delete issue.absentAt; delete issue.heldFaults;
     revise(issue);
   };
   const signature = (issue) => issue.code === 'host_health' ? JSON.stringify(knownFaults(issue))
@@ -779,11 +802,15 @@ export function reconcile(previous, derived, now = Date.now()) {
     const issue = { ...old, ...current, observedAt, status: 'open', firstSeen: old?.firstSeen || iso(now), lastSeen: iso(now), resolvedAt: null,
       lastFaultAt: observedAt, suppressed: maintenance || awaitingPostMaintenance };
     delete issue.resolutionEvidence; // a reopened fault cannot retain an earlier classification correction
-    delete issue.missingSince; delete issue.quiet; delete issue.absentAt;
+    delete issue.missingSince; delete issue.quiet; delete issue.absentAt; delete issue.heldFaults;
+    // Container faults read under a hold only, as far as the case still has them (lapsed, above).
+    let under = [];
     if (old?.status === 'open' && current.code === 'host_health') {
       const proofs = healthyRules(old, check), incoming = knownFaults(current), oldFaults = knownFaults(old);
-      const quiet = quietFaults(old, check, incoming), dropped = settled(quiet);
-      const retained = oldFaults.filter((f) => !proofs.has(f) && !incoming.includes(f) && !dropped.has(f));
+      const quiet = quietFaults(old, check, incoming), dropped = settled(quiet), over = lapsed(old, check);
+      const retained = oldFaults.filter((f) => !proofs.has(f) && !incoming.includes(f) && !dropped.has(f) && !over.has(f));
+      // Reported outside a hold, it is a fault like any other from now on.
+      under = heldOnly(old).filter((f) => retained.includes(f) || (issue.suppressed && incoming.includes(f)));
       const waiting = Object.fromEntries(retained.map((f) => [f, quiet[f]]));
       if (retained.length) issue.quiet = waiting;
       const faults = [...new Set([...incoming, ...retained])].sort();
@@ -794,6 +821,11 @@ export function reconcile(previous, derived, now = Date.now()) {
       issue.evidence = { ...current.evidence, faults, faultLevels, reasons: kept.map(([r]) => r), reasonFaults: kept.map(([, f]) => f) };
       if (retained.some((f) => (faultLevels[f] || old.severity) === 'critical')) issue.severity = 'critical';
     }
+    if (current.code === 'host_health' && issue.suppressed) {
+      const had = old?.status === 'open' ? knownFaults(old) : [];
+      under = [...new Set([...under, ...knownFaults(current).filter((f) => containerFault(f) && !had.includes(f))])];
+    }
+    if (under.length) issue.heldFaults = under.sort();
     if (maintenance) issue.suppressedUntil = iso(now);
     // Opened or reopened; or changed: released from a hold, another severity,
     // other faults. A fault that only lasts is not revised.
@@ -812,11 +844,12 @@ export function reconcile(previous, derived, now = Date.now()) {
     if (check?.kind === 'host') {
       // Recovered when every fault is either proven healthy or has stayed
       // unreported through enough valid samples.
-      const proofs = healthyRules(issue, check), quiet = quietFaults(issue, check, []), dropped = settled(quiet);
+      const proofs = healthyRules(issue, check), quiet = quietFaults(issue, check, []), dropped = settled(quiet), over = lapsed(issue, check);
       issue.quiet = quiet;
       const unproven = knownFaults(issue).filter((f) => !proofs.has(f));
-      clear = clear && unproven.every((f) => dropped.has(f));
-      if (clear && unproven.length) evidence = { reason: 'quiet', samples: QUIET_SAMPLES, faults: unproven.slice(0, 30) };
+      clear = clear && unproven.every((f) => dropped.has(f) || over.has(f));
+      if (clear && unproven.length) evidence = unproven.every((f) => dropped.has(f)) ? { reason: 'quiet', samples: QUIET_SAMPLES, faults: unproven.slice(0, 30) }
+        : { reason: 'absent_after_hold', faults: unproven.slice(0, 30) };
     }
     // An omitted failed job proves nothing. A later attempt of the same job, or
     // a later run of it on the same branch, that passed after the failure does.

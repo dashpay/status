@@ -68,6 +68,7 @@ Three kinds of case still wait for their own proof and can stay open: an
 | `left_queue` | `queue_wait`: GitHub recorded the job starting on one of our runners; or the job is not among the queued jobs of a current listing that is whole for its repository (every page answered, none cut short, not cut for display, every queued job counted whatever its labels), for a run the poller still follows, in two listings in a row (one listing can miss a run that changes status between its two requests). Then it started, finished or was cancelled. A case that does not record when its run began cannot use the listing. |
 | `later_attempt_passed`, `later_run_passed` | `job_failed`: a later attempt of the same run, or a later run (a higher run id) of the same workflow job on the same refs, passed after the failure. An older run that was slow to pass does not count. The refs are the head branch and the run's own ref, so pull requests from two forks with the same branch name stay apart, except under `pull_request_target`, where the ref is the base branch. Such a failure is not filed at all when the pass is already on record, and a pass still on record wins over expiry. |
 | `quiet` | `host_health`: every fault is either proven healthy by its own rule or has gone unreported through `QUIET_SAMPLES` (10) consecutive valid probes of the host. A fault such as a task container that was removed has no state that could prove it healthy. On a host that stays faulty the same count drops such a fault from the evidence. |
+| `absent_after_hold` | `host_health`: what was left is a container that was read only while the host was held for a recognised change (below), and Docker's listing in the first valid probe after the hold no longer has it. |
 | `verified_control_signal` | A verified scale-in control alarm (below). |
 
 **Closed**: the case is over without a recovery. No repair is implied.
@@ -157,6 +158,25 @@ Expected downtime is held, never resolved and never hidden. A held issue stays
 open, marked `suppressed`, and is not revised. Triage puts it in its `held`
 pile, so it opens no incident and wakes nobody. When the hold ends, a fault
 that is still present is revised with fresh evidence and is new to triage.
+
+Under a hold nothing is proven and no quiet sample counts, so a host comes out
+of an operation with the containers the operation itself started and removed,
+above all the engine's `dashnet-<id>-<host>-render` helper, read in the second
+it was being removed. Nothing proves a container that is gone healthy: it took
+`QUIET_SAMPLES` (ten cycles, ten minutes) after the hold to drop it, triage
+counts a fault after three, and a host in order was filed as a critical
+incident 23 minutes after the operation that built it. A case therefore keeps
+the container faults that were read under a hold and never outside one
+(`heldFaults`). The first valid probe after the hold decides about them: a
+container it reports as a fault is a fault like any other from then on, and
+one that Docker no longer lists is dropped at once; a case with nothing else
+ends as `absent_after_hold`. A probe that could not list the containers (it
+succeeds, with `containers` null and the failure among its `errors`) drops
+nothing, and neither does a host that cannot be observed. A container that was
+a fault before the hold takes its quiet samples as ever, and no other kind of
+fault is ended this way: a report without it need not have looked. A host left
+with nothing but its Tor sidecar's exit check then waits the fifteen minutes of
+that check (`TRIAGE.md`), not three.
 
 | Signal | Holds | Ends |
 | --- | --- | --- |
