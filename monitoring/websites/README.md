@@ -68,7 +68,7 @@ that ends at `www.` is reported as `moved`), and two things more:
 | Check | Reported as |
 |---|---|
 | The page's `yappr-contract-config` meta tag, which the build writes from its effective settings, names the network above | `app_network` |
-| At least one script is the app's own, on the same site below the page's own path (`/testing/_next/static/…`). This tells `/testing/` from `/staging/` | `no_app` |
+| At least one script is the app's own, on the page's own host below the page's own path (`/testing/_next/static/…`). This tells `/testing/` from `/staging/` | `no_app` |
 
 A rollback of Yappr to a build from before mainnet, or from before that meta tag,
 reports `app_network` on the pages built from it for as long as it lasts: file it

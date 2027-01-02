@@ -319,9 +319,10 @@ def app_network(page):
 def own_script(src, final_url, spec, site, base=None):
     try:
         url = urljoin(urljoin(final_url, (base or '').strip()), src.strip())
-        path = urlsplit(url).path
+        host, path = urlsplit(url).hostname, urlsplit(url).path
         # Plain characters and no step back up the path, written out or encoded: a browser would leave the page's own path by it.
-        return (allowed(url, site) and re.fullmatch(re.escape(spec['path']) + r'_next/static/[A-Za-z0-9._/-]+', path) is not None
+        # The host is the page's own too: the same path at `www.` can be another deployment.
+        return (allowed(url, site) and host == urlsplit(final_url).hostname and re.fullmatch(re.escape(spec['path']) + r'_next/static/[A-Za-z0-9._/-]+', path) is not None
                 and '..' not in path.split('/'))
     except ValueError:
         return False

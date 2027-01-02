@@ -441,6 +441,11 @@ class PageCheckTests(unittest.TestCase):
             page, _ = yappr_check(root, app_page('mainnet', '/', src=src))
             self.assertEqual(codes(page), ['no_app'], src)
         self.assertTrue(yappr_check(root, app_page('mainnet', '/', src='https://yap.pr/_next/static/a.js'))[0]['ok'])
+        # `www.` is another host, for a script written out and for one that a <base href> sends there.
+        self.assertEqual(codes(yappr_check(root, app_page('mainnet', '/', src='https://www.yap.pr/_next/static/a.js'))[0]), ['no_app'])
+        based = app_page('mainnet', '/', src='_next/static/a.js')
+        self.assertTrue(yappr_check(root, based)[0]['ok'])
+        self.assertEqual(codes(yappr_check(root, based.replace(b'<head>', b'<head><base href="https://www.yap.pr/">'))[0]), ['no_app'])
         for step in ('..', '%2e%2e', '%2E.'):
             src = 'https://yap.pr/testing/_next/static/' + '/'.join([step] * 3) + '/_next/static/a.js'
             self.assertEqual(codes(yappr_check(YAPPR[1], app_page('testnet', '/testing/', src=src))[0]), ['no_app'], src)
