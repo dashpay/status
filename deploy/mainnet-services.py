@@ -137,8 +137,10 @@ def seed_height(host):
                           '-H', 'content-type: application/grpc', '-H', 'te: trailers', '--data-binary', '@-',
                           f'https://{host}/org.dash.platform.dapi.v0.Core/getBestBlockHeight'],
                          input=bytes(5), timeout=20, check=True, capture_output=True).stdout
-    # One uncompressed gRPC message whose only field is the height, number 1, a varint.
-    if len(raw) < 7 or raw[0] != 0 or int.from_bytes(raw[1:5], 'big') != len(raw)-5 or raw[5] != 8 or raw[-1] > 127:
+    # One uncompressed gRPC message whose only field is the height, number 1, a varint: every byte of it
+    # but the last has the high bit set. Anything after it would be read into the height and hide a stop.
+    if len(raw) < 7 or raw[0] != 0 or int.from_bytes(raw[1:5], 'big') != len(raw)-5 or raw[5] != 8 \
+            or raw[-1] > 127 or any(byte < 128 for byte in raw[6:-1]):
         raise ValueError('height unavailable')
     return sum((byte & 127) << 7*n for n, byte in enumerate(raw[6:]))
 

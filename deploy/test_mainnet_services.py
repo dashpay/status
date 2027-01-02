@@ -194,7 +194,7 @@ class Tests(unittest.TestCase):
   with answer(bytes.fromhex('000000000508fffe9d01')) as run:
    self.assertEqual(s.seed_height('seed-1.example'),2588543)
    self.assertEqual(run.call_args.kwargs['input'],bytes(5));self.assertTrue(run.call_args.kwargs['check'])
-  for raw in ['','0000000000','000000000508fffe9d','010000000508fffe9d01','000000000510fffe9d01','000000000508fffe9d81']:
+  for raw in ['','0000000000','000000000508fffe9d','010000000508fffe9d01','000000000510fffe9d01','000000000508fffe9d81','000000000708fffe9d011001']:
    with answer(bytes.fromhex(raw)),self.assertRaises(ValueError):s.seed_height('seed-1.example')
  def test_seed_that_stands_still_is_not_healthy(self):
   now=s.time.time()
