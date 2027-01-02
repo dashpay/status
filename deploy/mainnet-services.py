@@ -22,7 +22,7 @@ CHANNEL = 'C0AMAE6E82F'
 EXPLORER = 'explorer.mainnet.networks.dash.org'
 # Platform blocks the Explorer may be behind; the console's default platformLagBlocks.
 EXPLORER_LAG = 10
-# Core blocks a seed may be behind; the same as for Insight.
+# Core blocks a seed may be away from the reference; the same as for Insight.
 SEED_LAG = 6
 
 def atomic(path, data):
@@ -142,7 +142,9 @@ def seed_height(host):
     if not 7 <= len(raw) <= 11 or raw[0] != 0 or int.from_bytes(raw[1:5], 'big') != len(raw)-5 or raw[5] != 8 \
             or raw[-1] > 127 or any(byte < 128 for byte in raw[6:-1]):
         raise ValueError('height unavailable')
-    return sum((byte & 127) << 7*n for n, byte in enumerate(raw[6:]))
+    height = sum((byte & 127) << 7*n for n, byte in enumerate(raw[6:]))
+    if height >= 2**32: raise ValueError('height unavailable')
+    return height
 
 def seed(host, reference):
     expires = tls(host); count = bootstrap(host); height = seed_height(host)
@@ -150,7 +152,8 @@ def seed(host, reference):
     if expires-time.time() <= 36*3600: return dict(result, ok=False, reason='certificate-expiring')
     if not reference: return dict(result, ok=None, reason='reference-unavailable')
     # A seed that stands still goes on answering, with the masternode list of the day it stopped.
-    ok = reference['blocks']-height <= SEED_LAG
+    # Both ways, as for Insight: a height far ahead is no height of this chain.
+    ok = abs(reference['blocks']-height) <= SEED_LAG
     return dict(result, ok=ok, reason='healthy' if ok else 'stale-data')
 
 def sampled(label, fn):

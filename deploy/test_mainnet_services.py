@@ -194,7 +194,7 @@ class Tests(unittest.TestCase):
   with answer(bytes.fromhex('000000000508fffe9d01')) as run:
    self.assertEqual(s.seed_height('seed-1.example'),2588543)
    self.assertEqual(run.call_args.kwargs['input'],bytes(5));self.assertTrue(run.call_args.kwargs['check'])
-  for raw in ['','0000000000','000000000508fffe9d','010000000508fffe9d01','000000000510fffe9d01','000000000508fffe9d81','000000000708fffe9d011001','000000000708ffffffffff01','0000000836'+'08'+'ff'*2100+'01']:
+  for raw in ['','0000000000','000000000508fffe9d','010000000508fffe9d01','000000000510fffe9d01','000000000508fffe9d81','000000000708fffe9d011001','000000000708ffffffffff01','000000000608fffe9d8110','0000000836'+'08'+'ff'*2100+'01']:
    with answer(bytes.fromhex(raw)),self.assertRaises(ValueError):s.seed_height('seed-1.example')
  def test_seed_that_stands_still_is_not_healthy(self):
   now=s.time.time()
@@ -206,6 +206,7 @@ class Tests(unittest.TestCase):
   self.assertEqual(check(2598887,{'blocks':2598894}),(False,'stale-data'))
   self.assertEqual(check(2588543,{'blocks':2598894}),(False,'stale-data'))
   self.assertEqual(check(2598900,{'blocks':2598894}),(True,'healthy'))
+  self.assertEqual(check(2598901,{'blocks':2598894}),(False,'stale-data'))
   self.assertEqual(check(2598894,None),(None,'reference-unavailable'))
   self.assertEqual(check(2598894,{'blocks':2598894},3600),(False,'certificate-expiring'))
  def test_stale_monitor_does_not_fake_service_recovery(self):
