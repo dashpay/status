@@ -104,6 +104,13 @@ test('a service whose container stopped under the hold and was removed without a
     assert.deepEqual([issue.status, issue.severity, issue.evidence.faults], ['open', 'critical', [key(render.name)]]);
     assert.deepEqual(other.incidents().map((e) => e.severity), ['critical']);
   }
+  // The same for a container of that name that is no fault at all (a compose container that was only created
+  // reads as information): listed as something else, the mark is gone, and the old reading takes the quiet samples.
+  const created = run();
+  created.step(0, [render], { held: true });
+  assert.equal(created.step(1, [{ ...render, service: 'render', state: 'created' }], { held: true }).heldFaults, undefined);
+  issue = created.step(2, []);
+  assert.deepEqual([issue.status, issue.suppressed, issue.evidence.faults], ['open', false, [key(render.name)]]);
 });
 
 test('a host that cannot be observed when the hold ends, or whose probe could not list the containers, drops nothing', () => {

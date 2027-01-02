@@ -302,6 +302,9 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
         listed: valid && Array.isArray(row.data.containers) && Array.isArray(row.data.errors) && row.data.errors.length === 0
           ? row.data.containers.filter(object).map((k) => faultKey('container', String(k.name))) : null,
         helpers: list(row.data.containers).filter(engineHelper).map((k) => faultKey('container', k.name)),
+        // Every container this report names, whatever the probe is worth otherwise: a name that is reported as
+        // anything but the helper loses the helper's mark (unmarked, in reconcile).
+        named: list(row.data.containers).filter((k) => text(k.name)).map((k) => faultKey('container', k.name)),
         sampleKey: idFor('network', n.name, resource, 'explorer_sample', identity), maxLagBlocks: settings.thresholds.platformLagBlocks,
       });
       if (fresh(h.probe?.at, now, max) && text(resource)) {
@@ -724,6 +727,9 @@ export function reconcile(previous, derived, now = Date.now()) {
   // and not replaced has no other rule that would report it. And no other
   // kind of fault is touched: a report without it need not have looked.
   const heldOnly = (issue) => (Array.isArray(issue?.heldFaults) ? issue.heldFaults.filter(text) : []);
+  // The mark is for the helper as it was read, never for its name: a container of that name that a report
+  // lists as anything else (a service, stopped, only created) takes the mark away, fault or no fault.
+  const marked = (issue, check) => heldOnly(issue).filter((f) => !(Array.isArray(check?.named) && check.named.includes(f)) || (Array.isArray(check?.helpers) && check.helpers.includes(f)));
   const lapsed = (issue, check) => new Set(Array.isArray(check?.listed) && positive(issue, check) ? heldOnly(issue).filter((f) => !check.listed.includes(f)) : []);
   // Why an open case is over although nothing recovered. Checked before holds
   // and exclusions: neither keeps alive a case whose subject no longer exists.
@@ -817,7 +823,8 @@ export function reconcile(previous, derived, now = Date.now()) {
       const retained = oldFaults.filter((f) => !proofs.has(f) && !incoming.includes(f) && !dropped.has(f) && !over.has(f));
       // Reported outside a hold, it is a fault like any other from now on. So is a container of that name that
       // is reported under the hold and is no helper any more (a service, or stopped): the name alone is nothing.
-      under = heldOnly(old).filter((f) => retained.includes(f) || (issue.suppressed && incoming.includes(f) && helpers.includes(f)));
+      const still = marked(old, check);
+      under = still.filter((f) => retained.includes(f) || (issue.suppressed && incoming.includes(f) && helpers.includes(f)));
       const waiting = Object.fromEntries(retained.map((f) => [f, quiet[f]]));
       if (retained.length) issue.quiet = waiting;
       const faults = [...new Set([...incoming, ...retained])].sort();
@@ -845,6 +852,7 @@ export function reconcile(previous, derived, now = Date.now()) {
     // An excluded host's cases stay as they are. Exclusion is not an ending.
     const over = excluded(issue) ? null : ended(issue, check);
     if (over) { close(issue, null, over); continue; }
+    if (issue.heldFaults) { const still = marked(issue, check); if (still.length) issue.heldFaults = still; else delete issue.heldFaults; }
     issue.suppressed = suppressed(issue, check);
     if (issue.suppressed) { issue.suppressedUntil = iso(now); continue; }
     let clear = positive(issue, check), clearAt = check?.observedAt, evidence = check?.resolutionEvidence;
