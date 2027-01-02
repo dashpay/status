@@ -479,6 +479,18 @@ class PageCheckTests(unittest.TestCase):
         gone = lambda url, _: (response(302), {'location': '/'}, b'') if url.endswith('/testing/') else (response(), {'content-type': 'text/html'}, app_page('testnet', '/testing/'))
         self.assertEqual(p.check_page('yap.pr', YAPPR[1], None, gone, T0)[0]['problems'], [{'code': 'moved', 'detail': 'the homepage'}])
 
+    def test_a_yappr_page_that_ends_at_www_is_not_at_its_own_address(self):
+        for spec, network in zip(YAPPR, ('mainnet', 'testnet', 'testnet', 'mainnet')):
+            own, www = ('https://%s%s' % (h, spec['path']) for h in (spec['host'], 'www.' + spec['host']))
+
+            def fetch(url, _):
+                return (response(301), {'location': www}, b'') if url == own else (response(), {'content-type': 'text/html'}, app_page(network, spec['path']))
+            page, _ = p.check_page(spec['site'], spec, None, fetch, T0)
+            self.assertEqual((page['problems'], page['ok']), ([{'code': 'moved', 'detail': 'another host'}], False))
+        # dash.org names no host: its pages are read at www and may end at either.
+        apex = lambda url, _: (response(301), {'location': 'https://dash.org/download/'}, b'') if 'www.' in url else (response(), {'content-type': 'text/html'}, html_page())
+        self.assertEqual(p.check_page('dash.org', DOWNLOAD, None, apex, T0)[0]['problems'], [])
+
     def test_the_longest_run_stays_inside_the_time_the_unit_allows(self):
         unit = Path(__file__).with_name('dash-status-websites.service').read_text()
         allowed = int(next(line.split('=')[1] for line in unit.splitlines() if line.startswith('TimeoutStartSec=')))

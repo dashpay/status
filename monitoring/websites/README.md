@@ -62,7 +62,8 @@ A page is in order when all of this holds:
 Yappr is an app the browser draws. The only text in its HTML is the word
 "Yappr", so a least length, phrases and a comparison with the last good reading
 have nothing to work on and are left out. Reachability, HTML, address, title and
-defacement markers are checked as on any page, and two things more:
+defacement markers are checked as on any page (the address with its host: a page
+that ends at `www.` is reported as `moved`), and two things more:
 
 | Check | Reported as |
 |---|---|

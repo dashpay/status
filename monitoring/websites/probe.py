@@ -341,6 +341,8 @@ def content_problems(spec, site, final_url, body):
 
     if not same_page(final_url, spec['path']):
         add('moved', 'the homepage' if same_page(final_url, '/') else 'another page')
+    elif spec.get('host') and urlsplit(final_url).hostname != spec['host']:
+        add('moved', 'another host')  # a page that names its host is that host's: `www.` in front of it is another address
     page = PageText()
     page.feed(body.decode('utf-8', errors='replace'))
     page.close()
