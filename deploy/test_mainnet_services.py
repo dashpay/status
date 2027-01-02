@@ -185,6 +185,29 @@ class Tests(unittest.TestCase):
   # No reference: the report is old, its node is catching up, or it has no height.
   for summary,age in [({'platformHeight':1011,'platformSyncing':False},300),({'platformHeight':1011,'platformSyncing':True},0),({'platformSyncing':False},0),({},0)]:
    self.assertEqual(collected(summary,age),(None,'reference-unavailable',1000))
+ def test_seed_height_reads_the_grpc_answer(self):
+  class Done:pass
+  def answer(raw):
+   done=Done();done.stdout=raw
+   return patch.object(s.subprocess,'run',return_value=done)
+  # As seed-1 answered on 2027-01-02, standing still at the last block before v24.
+  with answer(bytes.fromhex('000000000508fffe9d01')) as run:
+   self.assertEqual(s.seed_height('seed-1.example'),2588543)
+   self.assertEqual(run.call_args.kwargs['input'],bytes(5));self.assertTrue(run.call_args.kwargs['check'])
+  for raw in ['','0000000000','000000000508fffe9d','010000000508fffe9d01','000000000510fffe9d01','000000000508fffe9d81']:
+   with answer(bytes.fromhex(raw)),self.assertRaises(ValueError):s.seed_height('seed-1.example')
+ def test_seed_that_stands_still_is_not_healthy(self):
+  now=s.time.time()
+  def check(height,reference,left=5*86400):
+   with patch.object(s,'tls',return_value=now+left),patch.object(s,'bootstrap',return_value=3000),patch.object(s,'seed_height',return_value=height):
+    got=s.seed('seed-1.example',reference);return got['ok'],got['reason']
+  self.assertEqual(check(2598894,{'blocks':2598894}),(True,'healthy'))
+  self.assertEqual(check(2598888,{'blocks':2598894}),(True,'healthy'))
+  self.assertEqual(check(2598887,{'blocks':2598894}),(False,'stale-data'))
+  self.assertEqual(check(2588543,{'blocks':2598894}),(False,'stale-data'))
+  self.assertEqual(check(2598900,{'blocks':2598894}),(True,'healthy'))
+  self.assertEqual(check(2598894,None),(None,'reference-unavailable'))
+  self.assertEqual(check(2598894,{'blocks':2598894},3600),(False,'certificate-expiring'))
  def test_stale_monitor_does_not_fake_service_recovery(self):
   with tempfile.TemporaryDirectory() as d,patch.object(s,'ROOT',pathlib.Path(d)):
    s.atomic(s.ROOT/'alerts.json',{'insight':{'thread':'old','at':1,'failures':3}})
