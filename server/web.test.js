@@ -462,6 +462,7 @@ test('the repair switch is administrator-only, CSRF-protected, off by default, a
     const adminTriage = await (await w.req('/api/remediation/triage')).json();
     assert.equal(adminTriage.control.policy.targets['network:testnet'], 'repair');
     assert.ok(Array.isArray(adminTriage.catalog?.networks), 'admin view carries policy target catalog');
+    assert.deepEqual(adminTriage.catalog.websites.filter((s) => s.startsWith('yap')), ['yap.pr', 'yappr.pages.dev']);
     // The page asks for this answer every few seconds and after every click.
     // Its catalog must not be built from the CI summary (hour strips over every
     // job: seconds of the one thread on the live data), and the list of
