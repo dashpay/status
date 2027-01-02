@@ -38,6 +38,7 @@ before the console that lists it is deployed.
 ## What it needs on the host
 
 - Python 3, standard library only.
+- `curl` with HTTP/2, for the seeds' height.
 - Docker, and the mainnet Core container `dashmate_dbb2a15d_mainnet-core-1` for
   the reference chain and quorum list (`docker exec … dash-cli`).
 - The npm tree from `mainnet-services-runtime/` in
