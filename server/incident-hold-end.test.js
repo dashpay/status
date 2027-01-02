@@ -20,10 +20,12 @@ const host = (ms, containers, data = {}, probe = {}) => ({ name: 'wallet-001', i
 const network = (ms, hosts) => ({ generatedAt: stamp(ms), discovery: { at: stamp(ms), error: null }, hosts, endpoints: [] });
 // The container faults the case of wallet-001 had: the engine's helper in the
 // second it is removed, and the Explorer's API between two images.
-const render = { name: 'dashnet-76f35f2c53-wallet-001-render', state: 'removing', running: false };
-const apiDown = { name: 'devnet-services-explorer-api-1', repo: 'pshenmic/platform-explorer-api', state: 'exited', exitCode: 1, running: false };
-const apiUp = { name: 'devnet-services-explorer-api-1', repo: 'pshenmic/platform-explorer-api', state: 'running', running: true, restarting: false, restarts: 0 };
-const coreDown = { name: 'devnet-core-1', repo: 'dashpay/dashd', state: 'exited', exitCode: 1, running: false };
+const render = { name: 'dashnet-76f35f2c53-wallet-001-render', state: 'removing', running: false, service: null, restartPolicy: 'no' };
+const apiDown = { name: 'devnet-services-explorer-api-1', repo: 'pshenmic/platform-explorer-api', service: 'explorer-api', state: 'exited', exitCode: 1, running: false };
+const apiUp = { name: 'devnet-services-explorer-api-1', repo: 'pshenmic/platform-explorer-api', service: 'explorer-api', state: 'running', running: true, restarting: false, restarts: 0 };
+const coreUp = { name: 'devnet-core-1', repo: 'dashpay/dashd', service: 'core', state: 'running', running: true, restarting: false, restarts: 0 };
+const coreDown = { ...coreUp, state: 'exited', exitCode: 1, running: false };
+const torDown = { name: 'devnet-core_tor-1', repo: 'dashpay/tor', service: 'core_tor', state: 'exited', exitCode: 1, running: false };
 const HELD = { lifecycle: { status: 'services' } };
 const key = (name) => JSON.stringify(['container', name]);
 const INSIGHT = JSON.stringify(['insight_query', '']);
@@ -42,14 +44,14 @@ function run() {
   return { step, incidents: () => triage.episodes.filter((e) => e.kind === 'Network') };
 }
 
-test('a container read only while its host was held, and gone from Docker\'s listing after the hold, ends with the hold; no incident opens', () => {
+test('the engine\'s helper, read while it was removed under a hold and gone from Docker\'s listing after it, ends with the hold; no incident opens', () => {
   const { step, incidents } = run();
   let issue = step(0, [render], { held: true });
   assert.deepEqual([issue.status, issue.suppressed, issue.severity, issue.revision], ['open', true, 'critical', undefined]);
   issue = step(1, [apiDown], { held: true });
   assert.deepEqual(issue.evidence.faults, [key(render.name), key(apiDown.name)], 'under a hold the case keeps every fault it read');
   issue = step(2, [apiUp], { held: true });
-  assert.deepEqual([issue.status, issue.suppressed, issue.heldFaults], ['open', true, [key(render.name), key(apiDown.name)]], 'a hold ends nothing');
+  assert.deepEqual([issue.status, issue.suppressed, issue.heldFaults], ['open', true, [key(render.name)]], 'a hold ends nothing; only the helper is marked');
   // The hold is over, and the newest report is still the one taken under it: that is no observation of the host after the change.
   issue = step(3, [apiUp], { probeAt: 2 });
   assert.equal(issue.status, 'open', 'a sample measured during the hold ends nothing');
@@ -67,13 +69,41 @@ test('a host that is still down when the hold ends is released as before: open, 
   const issue = step(2, [coreDown]);
   assert.deepEqual([issue.status, issue.suppressed, issue.severity, issue.revision], ['open', false, 'critical', 1]);
   assert.deepEqual([issue.evidence.faults, issue.evidence.reasons], [[key(coreDown.name)], ['container devnet-core-1 exited (exit 1)']], 'the case says what the host has now, not the helper the operation removed');
-  assert.equal(issue.heldFaults, undefined, 'reported outside a hold, it is a fault like any other');
+  assert.equal(issue.heldFaults, undefined);
   step(3, [coreDown]); step(4, [coreDown]);
   assert.deepEqual(incidents(), [], 'not before it has lasted');
   step(5, [coreDown]);
   assert.deepEqual(incidents().map((e) => [e.title, e.severity, e.revision]), [['devnet-sotol', 'critical', 1]], 'three minutes after the hold, as before');
-  // And it is not taken for over when the container is deleted: that takes the quiet samples, as for any fault read outside a hold.
-  assert.equal(step(6, []).status, 'open');
+});
+
+test('a service whose container stopped under the hold and was removed without a replacement is still reported: only the helper is dropped', () => {
+  // Core runs, its Tor sidecar exited during the operation and is gone afterwards. No rule reports a sidecar
+  // that is missing, so its last reading is all there is: it stays for the quiet samples, as before.
+  const { step, incidents } = run();
+  step(0, [render, coreUp, torDown], { held: true });
+  let issue = step(1, [coreUp, torDown], { held: true });
+  assert.deepEqual(issue.heldFaults, [key(render.name)]);
+  issue = step(2, [coreUp]);
+  assert.deepEqual([issue.status, issue.suppressed, issue.severity, issue.evidence.faults.includes(key(torDown.name))], ['open', false, 'critical', true]);
+  for (let minute = 3; minute <= 5; minute++) issue = step(minute, [coreUp]);
+  assert.equal(issue.status, 'open');
+  assert.deepEqual(incidents().map((e) => [e.severity, (Date.parse(e.openedAt) - now) / MIN]), [['critical', 5]], 'an incident three minutes after the hold, as before');
+  // A container that only bears the helper's name, or is a compose service, or is not being removed, is no helper.
+  for (const lookalike of [{ ...render, service: 'render' }, { ...render, state: 'exited', exitCode: 1 }, { ...render, name: 'core-render' }, { ...render, name: 'dashnet-76f35f2c53-wallet-001-core' }]) {
+    const other = run();
+    other.step(0, [lookalike], { held: true });
+    issue = other.step(1, []);
+    assert.deepEqual([issue.status, issue.heldFaults], ['open', undefined], JSON.stringify(lookalike));
+  }
+  // The helper's name read again under the same hold on something that is no helper: the mark goes, the fault stays.
+  for (const lookalike of [{ ...render, service: 'render', state: 'exited', exitCode: 1 }, { ...render, state: 'exited', exitCode: 1 }]) {
+    const other = run();
+    assert.deepEqual(other.step(0, [render], { held: true }).heldFaults, [key(render.name)]);
+    assert.equal(other.step(1, [lookalike], { held: true }).heldFaults, undefined, JSON.stringify(lookalike));
+    for (let minute = 2; minute <= 5; minute++) issue = other.step(minute, []);
+    assert.deepEqual([issue.status, issue.severity, issue.evidence.faults], ['open', 'critical', [key(render.name)]]);
+    assert.deepEqual(other.incidents().map((e) => e.severity), ['critical']);
+  }
 });
 
 test('a host that cannot be observed when the hold ends, or whose probe could not list the containers, drops nothing', () => {
@@ -86,22 +116,21 @@ test('a host that cannot be observed when the hold ends, or whose probe could no
   for (let minute = 2; minute <= 4; minute++) step(minute, [], failed);
   assert.deepEqual(incidents().map((e) => e.severity), ['critical'], 'and it is an incident three minutes after the hold');
   // A probe that succeeded and could not list the containers (agent/probe.py: `containers` null, the failure
-  // among its `errors`) reports no container fault. That is not Docker saying that the container is gone.
+  // among its `errors`) reports no container fault. That is not Docker saying that the helper is gone.
   const partial = run();
-  partial.step(0, [render, coreDown], { held: true });
+  partial.step(0, [render], { held: true });
   for (let minute = 1; minute <= 4; minute++) {
     issue = partial.step(minute, null, { data: { errors: ['docker: timed out'] } });
-    assert.deepEqual([issue.status, issue.suppressed, issue.severity, issue.evidence.faults.includes(key(coreDown.name))], ['open', false, 'critical', true]);
+    assert.deepEqual([issue.status, issue.suppressed, issue.evidence.faults], ['open', false, [key(render.name)]]);
   }
-  assert.deepEqual(partial.incidents().map((e) => e.severity), ['critical']);
-  // The same host with a listing that has neither container: that is what ends the case.
+  // The same host with a listing that does not have the helper: that is what ends the case.
   const other = run();
-  other.step(0, [render, coreDown], { held: true });
+  other.step(0, [render], { held: true });
   issue = other.step(1, []);
   assert.deepEqual([issue.status, issue.resolutionEvidence.reason], ['resolved', 'absent_after_hold']);
 });
 
-test('only a container is ended this way: a check that failed under the hold and was not made after it stays open', () => {
+test('no other kind of fault is ended this way: a check that failed under the hold and was not made after it stays open', () => {
   // agent/probe.py gives the Insight query `ok: null`, and no error, when it could not be made; the evaluator
   // reports only `false`. A report without the fault is then no report that the query works.
   const { step, incidents } = run();
@@ -117,16 +146,15 @@ test('only a container is ended this way: a check that failed under the hold and
   assert.equal(step(6, [], { data: insight(true) }).status, 'resolved');
 });
 
-test('a container that was read before the hold is not ended by the hold: it takes the quiet samples, as before', () => {
+test('a helper that was read outside a hold is not ended by a hold: it takes the quiet samples, as before', () => {
   const { step } = run();
-  let issue = step(0, [coreDown]);
-  assert.deepEqual([issue.suppressed, issue.revision], [false, 1]);
-  issue = step(1, [coreDown, render], { held: true });
-  assert.deepEqual(issue.heldFaults, [key(render.name)], 'only what the hold added');
+  let issue = step(0, [render]);
+  assert.deepEqual([issue.suppressed, issue.revision, issue.heldFaults], [false, 1, undefined]);
+  issue = step(1, [render], { held: true });
+  assert.equal(issue.heldFaults, undefined, 'it was a fault before the hold');
   step(2, [], { held: true });
-  // After the hold both containers are gone. Nothing can prove the one that was down before the hold healthy.
   issue = step(3, []);
-  assert.deepEqual([issue.status, issue.suppressed, issue.evidence.faults.includes(key(coreDown.name))], ['open', false, true]);
+  assert.deepEqual([issue.status, issue.suppressed, issue.evidence.faults], ['open', false, [key(render.name)]]);
   for (let minute = 4; minute < 3 + QUIET_SAMPLES - 1; minute++) assert.equal(step(minute, []).status, 'open');
   issue = step(3 + QUIET_SAMPLES - 1, []);
   assert.deepEqual([issue.status, issue.resolutionEvidence.reason], ['resolved', 'quiet']);

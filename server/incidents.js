@@ -112,6 +112,10 @@ export const JOB_FAILED_MAX_AGE_MS = 24 * 3600_000; // the producer sees finishe
 export const QUEUE_WAIT_UNSEEN_MS = 24 * 3600_000; // GitHub itself gives up on a job queued for a day
 export const GONE_AFTER_MS = 10 * 60_000; // a target missing from complete inventories this long is gone
 export const QUIET_SAMPLES = 10; // healthy samples before a host fault with no proof of its own is dropped
+// The engine's own helper on a host (`dashnet-<id>-<host>-render`: it renders the configuration during an operation
+// and is removed), as a probe reads it in the second of its removal: by its name, in Docker's state `removing`, and
+// of no compose service. Every service of a node is a compose service, so none of them is ever taken for it.
+const engineHelper = (k) => text(k?.name) && /^dashnet-[0-9a-f]{6,}-.+-render$/.test(k.name) && k.state === 'removing' && k.running !== true && !text(k.service);
 export const WEBSITE_MAX_AGE_MS = 15 * 60_000; // three collections of the website probe
 export const PAGE_FAILURES = 2; // readings in a row before a page that is wrong or unreachable is a fault
 export const EGRESS_MAX_AGE_MS = 2 * 3600_000; // four collections of the data transfer report
@@ -297,6 +301,7 @@ export function deriveIssues({ settings, states, ci, aws, websites = null, opera
         // succeeded. Only a listing says that a container is not there (lapsed, in reconcile).
         listed: valid && Array.isArray(row.data.containers) && Array.isArray(row.data.errors) && row.data.errors.length === 0
           ? row.data.containers.filter(object).map((k) => faultKey('container', String(k.name))) : null,
+        helpers: list(row.data.containers).filter(engineHelper).map((k) => faultKey('container', k.name)),
         sampleKey: idFor('network', n.name, resource, 'explorer_sample', identity), maxLagBlocks: settings.thresholds.platformLagBlocks,
       });
       if (fresh(h.probe?.at, now, max) && text(resource)) {
@@ -704,22 +709,22 @@ export function reconcile(previous, derived, now = Date.now()) {
   const settled = (quiet) => new Set(Object.entries(quiet).filter(([, v]) => v.n >= QUIET_SAMPLES).map(([f]) => f));
   // A hold takes nothing off a case: while it lasts nothing is proven and no
   // quiet sample counts. A host therefore comes out of an operation with the
-  // containers the operation itself started and removed, above all the
-  // engine's `dashnet-<id>-<host>-render` helper, read in the second it was
-  // being removed. Nothing can prove such a container healthy, so after the
-  // hold it took QUIET_SAMPLES to drop it: ten minutes, while triage counts a
-  // fault after three. A host in order was filed as a critical incident 23
-  // minutes after the operation that built it (three times in nine days).
-  // `heldFaults` are the container faults of a case that were read under a
-  // hold and never outside one. The first valid observation after the hold
-  // decides about them: one it reports is a fault like any other from then
-  // on, and one whose container Docker no longer lists is dropped at once. A
-  // probe that could not list the containers drops nothing, a container that
-  // was read outside a hold takes its quiet samples as before, and no other
+  // engine's helper container (engineHelper, above), read in the second it
+  // was being removed. Nothing can prove a container that is gone healthy, so
+  // after the hold it took QUIET_SAMPLES to drop it: ten minutes, while
+  // triage counts a fault after three. A host in order was filed as a
+  // critical incident 23 minutes after the operation that built it (three
+  // times in nine days). `heldFaults` are the faults of a case that are such
+  // a helper, read under a hold and never outside one. The first valid
+  // observation after the hold decides about them: a helper it reports is a
+  // fault like any other from then on, and one that Docker no longer lists
+  // is dropped at once. A probe that could not list the containers drops
+  // nothing. Every other container takes its quiet samples as before, also
+  // one that stopped under the hold and was removed: a service that is gone
+  // and not replaced has no other rule that would report it. And no other
   // kind of fault is touched: a report without it need not have looked.
   const heldOnly = (issue) => (Array.isArray(issue?.heldFaults) ? issue.heldFaults.filter(text) : []);
   const lapsed = (issue, check) => new Set(Array.isArray(check?.listed) && positive(issue, check) ? heldOnly(issue).filter((f) => !check.listed.includes(f)) : []);
-  const containerFault = (f) => f.startsWith('["container",');
   // Why an open case is over although nothing recovered. Checked before holds
   // and exclusions: neither keeps alive a case whose subject no longer exists.
   // (A network's own collector and discovery cases always have a check while
@@ -803,14 +808,16 @@ export function reconcile(previous, derived, now = Date.now()) {
       lastFaultAt: observedAt, suppressed: maintenance || awaitingPostMaintenance };
     delete issue.resolutionEvidence; // a reopened fault cannot retain an earlier classification correction
     delete issue.missingSince; delete issue.quiet; delete issue.absentAt; delete issue.heldFaults;
-    // Container faults read under a hold only, as far as the case still has them (lapsed, above).
+    // The engine's helper, read under a hold only, as far as the case still has it (lapsed, above).
     let under = [];
+    const helpers = Array.isArray(check?.helpers) ? check.helpers : [];
     if (old?.status === 'open' && current.code === 'host_health') {
       const proofs = healthyRules(old, check), incoming = knownFaults(current), oldFaults = knownFaults(old);
       const quiet = quietFaults(old, check, incoming), dropped = settled(quiet), over = lapsed(old, check);
       const retained = oldFaults.filter((f) => !proofs.has(f) && !incoming.includes(f) && !dropped.has(f) && !over.has(f));
-      // Reported outside a hold, it is a fault like any other from now on.
-      under = heldOnly(old).filter((f) => retained.includes(f) || (issue.suppressed && incoming.includes(f)));
+      // Reported outside a hold, it is a fault like any other from now on. So is a container of that name that
+      // is reported under the hold and is no helper any more (a service, or stopped): the name alone is nothing.
+      under = heldOnly(old).filter((f) => retained.includes(f) || (issue.suppressed && incoming.includes(f) && helpers.includes(f)));
       const waiting = Object.fromEntries(retained.map((f) => [f, quiet[f]]));
       if (retained.length) issue.quiet = waiting;
       const faults = [...new Set([...incoming, ...retained])].sort();
@@ -823,7 +830,7 @@ export function reconcile(previous, derived, now = Date.now()) {
     }
     if (current.code === 'host_health' && issue.suppressed) {
       const had = old?.status === 'open' ? knownFaults(old) : [];
-      under = [...new Set([...under, ...knownFaults(current).filter((f) => containerFault(f) && !had.includes(f))])];
+      under = [...new Set([...under, ...knownFaults(current).filter((f) => helpers.includes(f) && !had.includes(f))])];
     }
     if (under.length) issue.heldFaults = under.sort();
     if (maintenance) issue.suppressedUntil = iso(now);
