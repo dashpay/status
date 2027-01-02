@@ -16,7 +16,7 @@ The observer deployed on the host has the forwarding code;
 | `quorums` | The quorum API's hash set equals the `llmq_100_67` list of the host's own mainnet Core |
 | `insight` | Insight is synced, within 6 blocks of Core, serves a block and a transaction, and agrees with Core on the block hash. Its tip is the newest block of `/blocks`, which lists one UTC day: while today's list is still empty after 00:00, the tip is the newest block of the day before, accepted only if it is at the height `/sync` reports as indexed |
 | `explorer` | The Platform Explorer's site (`explorer.mainnet.networks.dash.org`) answers 200; its API's `/status` answers 200 for the chain `evo1`; what it has indexed is within 10 blocks of its own node's tip and of the Platform height in the console's mainnet report |
-| `seed-1`, `seed-2`, `seed-3` | Trusted TLS with more than 36 hours left, then a `@dashevo/dapi-client` bootstrap through that seed alone |
+| `seed-1`, `seed-2`, `seed-3` | Trusted TLS with more than 36 hours left, then a `@dashevo/dapi-client` bootstrap through that seed alone, then the seed's Core height, read over DAPI, within 6 blocks of the host's own mainnet Core. A seed that has stopped still passes the first two |
 | `bootstrap` | A `@dashevo/dapi-client` bootstrap with the client's default seeds |
 | `quorums-tls`, `insight-tls` | Trusted TLS with more than 36 hours left |
 | `observer` | The console's mainnet report is younger than 4 minutes and Core answered |
@@ -38,6 +38,7 @@ before the console that lists it is deployed.
 ## What it needs on the host
 
 - Python 3, standard library only.
+- `curl` with HTTP/2, for the seeds' height.
 - Docker, and the mainnet Core container `dashmate_dbb2a15d_mainnet-core-1` for
   the reference chain and quorum list (`docker exec … dash-cli`).
 - The npm tree from `mainnet-services-runtime/` in

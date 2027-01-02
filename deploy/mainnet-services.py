@@ -22,6 +22,8 @@ CHANNEL = 'C0AMAE6E82F'
 EXPLORER = 'explorer.mainnet.networks.dash.org'
 # Platform blocks the Explorer may be behind; the console's default platformLagBlocks.
 EXPLORER_LAG = 10
+# Core blocks a seed may be away from the reference; the same as for Insight.
+SEED_LAG = 6
 
 def atomic(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -129,10 +131,30 @@ def explorer(platform_height):
     ok = platform_height-indexed <= EXPLORER_LAG
     return {'ok': ok, 'reason': 'healthy' if ok else 'stale-data', 'height': indexed}
 
-def seed(host):
-    expires = tls(host); count = bootstrap(host)
-    return {'ok': expires-time.time() > 36*3600, 'reason': 'healthy' if expires-time.time() > 36*3600 else 'certificate-expiring',
-            'count': count, 'expiresAt': expires}
+def seed_height(host):
+    # The seed's own Core height over DAPI. curl, because urllib does not speak HTTP/2.
+    raw = subprocess.run(['curl', '-sS', '--fail', '--http2', '-m', '15', '--max-filesize', '4096',
+                          '-H', 'content-type: application/grpc', '-H', 'te: trailers', '--data-binary', '@-',
+                          f'https://{host}/org.dash.platform.dapi.v0.Core/getBestBlockHeight'],
+                         input=bytes(5), timeout=20, check=True, capture_output=True).stdout
+    # One uncompressed gRPC message whose only field is the height, number 1, a varint of a uint32: at
+    # most five bytes, and all but the last have the high bit set. Anything after it would be read into the height and hide a stop.
+    if not 7 <= len(raw) <= 11 or raw[0] != 0 or int.from_bytes(raw[1:5], 'big') != len(raw)-5 or raw[5] != 8 \
+            or raw[-1] > 127 or any(byte < 128 for byte in raw[6:-1]):
+        raise ValueError('height unavailable')
+    height = sum((byte & 127) << 7*n for n, byte in enumerate(raw[6:]))
+    if height >= 2**32: raise ValueError('height unavailable')
+    return height
+
+def seed(host, reference):
+    expires = tls(host); count = bootstrap(host); height = seed_height(host)
+    result = {'count': count, 'expiresAt': expires, 'height': height}
+    if expires-time.time() <= 36*3600: return dict(result, ok=False, reason='certificate-expiring')
+    if not reference: return dict(result, ok=None, reason='reference-unavailable')
+    # A seed that stands still goes on answering, with the masternode list of the day it stopped.
+    # Both ways, as for Insight: a height far ahead is no height of this chain.
+    ok = abs(reference['blocks']-height) <= SEED_LAG
+    return dict(result, ok=ok, reason='healthy' if ok else 'stale-data')
 
 def sampled(label, fn):
     started = time.monotonic()
@@ -154,7 +176,7 @@ def collect():
     reference = core_reference()
     jobs ={'quorums': lambda: quorum(reference), 'insight': lambda: insight(reference),
             'bootstrap': lambda: {'ok': True, 'reason': 'healthy', 'count': bootstrap()}}
-    for n, host in enumerate(SEEDS,1): jobs[f'seed-{n}'] = lambda host=host: seed(host)
+    for n, host in enumerate(SEEDS,1): jobs[f'seed-{n}'] = lambda host=host: seed(host, reference)
     for name, host in [('quorums-tls','quorums.mainnet.networks.dash.org'),('insight-tls','insight.dash.org')]:
         def cert(host=host):
             expiry=tls(host); good=expiry-time.time()>36*3600
